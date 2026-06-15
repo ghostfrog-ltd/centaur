@@ -31,6 +31,7 @@ class HistoricalBarsStatusReport:
         end_at: datetime | None = None,
         equity_symbols: tuple[str, ...] | None = None,
         crypto_symbols: tuple[str, ...] | None = None,
+        include_inventory: bool = True,
     ) -> dict[str, Any]:
         as_of = end_at or datetime.now().astimezone()
         resolved_timeframe = (
@@ -44,7 +45,18 @@ class HistoricalBarsStatusReport:
         resolved_crypto_symbols = crypto_symbols or self.config.discovery_crypto_symbols
         symbol_filters = list(resolved_equity_symbols) + list(resolved_crypto_symbols)
         expected_sources = ["alpaca_market_data", "alpaca_crypto_data"]
-        inventory = self.usage_ledger.summarize_historical_bars(as_of=as_of)
+        if include_inventory:
+            inventory = self.usage_ledger.summarize_historical_bars(as_of=as_of)
+            backend = inventory.get("backend")
+            backend_detail = inventory.get("backend_detail")
+            historical = inventory.get("historical", {})
+            latest = inventory.get("latest", {})
+        else:
+            inventory = {}
+            backend = getattr(self.usage_ledger, "backend", "unknown")
+            backend_detail = getattr(self.usage_ledger, "backend_detail", "")
+            historical = {}
+            latest = {}
 
         supported_windows = _supported_checkpoint_windows(
             timeframe=resolved_timeframe,
@@ -52,61 +64,94 @@ class HistoricalBarsStatusReport:
         )
         lookahead_minutes = _max_checkpoint_window_minutes(supported_windows)
         data_end_at = resolved_end_at + timedelta(minutes=lookahead_minutes)
-        rows = self.usage_ledger.list_historical_bars(
-            timeframe=resolved_timeframe,
-            sources=expected_sources,
-            start_at=resolved_start_at,
-            end_at=data_end_at,
-            symbols=symbol_filters,
-        )
-        ordered_timestamps = sorted(
-            {
-                row["bar_timestamp"]
-                for row in rows
-                if isinstance(row.get("bar_timestamp"), datetime)
-            }
-        )
-        replay_timestamps = [
-            timestamp
-            for timestamp in ordered_timestamps
-            if resolved_start_at <= timestamp < resolved_end_at
-        ]
-        eligible_timestamps = _eligible_replay_timestamps(
-            timestamps=ordered_timestamps,
-            replay_timestamps=replay_timestamps,
-            supported_windows=supported_windows,
-            max_timestamps=0,
-        )
+        summarize_range = getattr(self.usage_ledger, "summarize_historical_bars_range", None)
+        if callable(summarize_range):
+            range_summary = summarize_range(
+                timeframe=resolved_timeframe,
+                sources=expected_sources,
+                start_at=resolved_start_at,
+                end_at=data_end_at,
+                symbols=symbol_filters,
+            )
+            matching_rows = int(range_summary.get("matching_rows", 0) or 0)
+            replay_timestamps_count = int(range_summary.get("distinct_timestamps", 0) or 0)
+            latest_bar_timestamp = range_summary.get("latest_bar_timestamp")
+            eligible_timestamps_count = 0
+            if isinstance(latest_bar_timestamp, datetime):
+                eligible_cutoff = min(
+                    resolved_end_at,
+                    latest_bar_timestamp - timedelta(minutes=lookahead_minutes),
+                )
+                if eligible_cutoff >= resolved_start_at:
+                    eligible_summary = summarize_range(
+                        timeframe=resolved_timeframe,
+                        sources=expected_sources,
+                        start_at=resolved_start_at,
+                        end_at=eligible_cutoff,
+                        symbols=symbol_filters,
+                    )
+                    eligible_timestamps_count = int(
+                        eligible_summary.get("distinct_timestamps", 0) or 0
+                    )
+        else:
+            rows = self.usage_ledger.list_historical_bars(
+                timeframe=resolved_timeframe,
+                sources=expected_sources,
+                start_at=resolved_start_at,
+                end_at=data_end_at,
+                symbols=symbol_filters,
+            )
+            ordered_timestamps = sorted(
+                {
+                    row["bar_timestamp"]
+                    for row in rows
+                    if isinstance(row.get("bar_timestamp"), datetime)
+                }
+            )
+            replay_timestamps = [
+                timestamp
+                for timestamp in ordered_timestamps
+                if resolved_start_at <= timestamp < resolved_end_at
+            ]
+            eligible_timestamps = _eligible_replay_timestamps(
+                timestamps=ordered_timestamps,
+                replay_timestamps=replay_timestamps,
+                supported_windows=supported_windows,
+                max_timestamps=0,
+            )
+            matching_rows = len(rows)
+            replay_timestamps_count = len(replay_timestamps)
+            eligible_timestamps_count = len(eligible_timestamps)
 
         available_timeframes = {
             str(item.get("timeframe", "") or "")
-            for item in inventory.get("historical", {}).get("rows_by_timeframe", [])
+            for item in historical.get("rows_by_timeframe", [])
         }
         available_sources = {
             str(item.get("source", "") or "")
-            for item in inventory.get("historical", {}).get("rows_by_source", [])
+            for item in historical.get("rows_by_source", [])
         }
-        if not rows:
+        if matching_rows <= 0:
             if resolved_timeframe not in available_timeframes:
                 replay_reason = "timeframe_not_present_in_historical_store"
             elif not (available_sources & set(expected_sources)):
                 replay_reason = "expected_replay_sources_missing_from_historical_store"
             else:
                 replay_reason = "no_matching_historical_rows_for_requested_range"
-        elif not replay_timestamps:
+        elif replay_timestamps_count <= 0:
             replay_reason = "no_timestamps_inside_requested_window"
-        elif not eligible_timestamps:
+        elif eligible_timestamps_count <= 0:
             replay_reason = "not_enough_future_data_for_checkpoint_windows"
         else:
             replay_reason = "ok"
 
         return {
             "status": "ok",
-            "backend": inventory.get("backend"),
-            "backend_detail": inventory.get("backend_detail"),
+            "backend": backend,
+            "backend_detail": backend_detail,
             "as_of": as_of,
-            "historical": inventory.get("historical", {}),
-            "latest": inventory.get("latest", {}),
+            "historical": historical,
+            "latest": latest,
             "replay_readiness": {
                 "requested_timeframe": resolved_timeframe,
                 "requested_days": resolved_days,
@@ -118,10 +163,10 @@ class HistoricalBarsStatusReport:
                 "requested_symbol_count": len(symbol_filters),
                 "requested_equity_symbols": list(resolved_equity_symbols),
                 "requested_crypto_symbols": list(resolved_crypto_symbols),
-                "matching_rows": len(rows),
-                "replay_timestamps": len(replay_timestamps),
-                "eligible_timestamps": len(eligible_timestamps),
-                "can_replay_requested_range": bool(eligible_timestamps),
+                "matching_rows": matching_rows,
+                "replay_timestamps": replay_timestamps_count,
+                "eligible_timestamps": eligible_timestamps_count,
+                "can_replay_requested_range": eligible_timestamps_count > 0,
                 "reason": replay_reason,
                 "historical_sources_present": sorted(available_sources),
                 "historical_timeframes_present": sorted(available_timeframes),

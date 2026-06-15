@@ -16,6 +16,7 @@ from app.framework.reporting.strategy_variant_research import (
     StrategyVariantResearchReport,
     StrategyVariantResearchService,
 )
+from app.framework.engine.technicals import compute_volatility_breakout_context
 from app.framework.runtime.settings import load_runtime_config
 from app.framework.storage.usage import UsageLedger
 
@@ -48,6 +49,7 @@ class _FakeVariantLedger:
             "created_by": kwargs["created_by"],
             "generation_reason": kwargs["generation_reason"],
             "parent_variant_id": kwargs.get("parent_variant_id", ""),
+            "enabled": kwargs.get("enabled", False),
             "evaluation_status": kwargs.get("evaluation_status", "pending"),
             "latest_evaluation_at": kwargs.get("latest_evaluation_at"),
             "notes": kwargs.get("notes", ""),
@@ -99,6 +101,16 @@ class StrategyVariantResearchTests(unittest.TestCase):
             "snapback",
             "--timeframe",
             "1Hour",
+            "--max-symbols",
+            "3",
+            "--max-variants",
+            "2",
+            "--max-replay-days",
+            "7",
+            "--max-runtime-seconds",
+            "120",
+            "--existing-data-only",
+            "--skip-coverage-scan",
         ]
         captured: list[dict[str, object]] = []
 
@@ -126,7 +138,18 @@ class StrategyVariantResearchTests(unittest.TestCase):
 
         self.assertEqual(
             captured,
-            [{"base_strategy_id": "mean_reversion.snapback", "profile_id": "snapback", "timeframe": "1Hour"}],
+            [{
+                "base_strategy_id": "mean_reversion.snapback",
+                "profile_id": "snapback",
+                "timeframe": "1Hour",
+                "max_symbols": 3,
+                "max_variants": 2,
+                "max_replay_days": 7,
+                "max_runtime_seconds": 120,
+                "smoke_mode": False,
+                "existing_data_only": True,
+                "skip_coverage_scan": True,
+            }],
         )
         self.assertIn("Strategy Variant Research Run", stdout.getvalue())
         self.assertIn("Research-only. No paper or live approval has been changed.", stdout.getvalue())
@@ -201,7 +224,7 @@ class StrategyVariantResearchTests(unittest.TestCase):
             profile_id="range_breakout",
             timeframe="15Min",
         )
-        self.assertEqual(summary["symbols_processed"], 0)
+        self.assertEqual(summary["symbols_processed"], 8)
         self.assertEqual(summary["bars_read"], 4400)
         self.assertEqual(summary["coverage_symbols_seen"], 8)
         self.assertEqual(summary["eligible_symbols_after_filters"], 3)
@@ -253,6 +276,256 @@ class StrategyVariantResearchTests(unittest.TestCase):
         self.assertEqual(summary["next_required_action"], "compute_crypto_15Min_vwap_features")
         self.assertEqual(summary["missing_required_fields"], ["atr_pct_20", "volume_ratio_20", "vwap"])
 
+    def test_missing_vwap_is_precise_feature_blocker_not_strict_filter(self) -> None:
+        service = StrategyVariantResearchService.__new__(StrategyVariantResearchService)
+        service.config = load_runtime_config()
+        service.usage_ledger = _FakeVariantLedger()
+        service.logger = object()
+        profile = service._resolve_profile(
+            base_strategy_id="crypto_research.liquidation_wick_reclaim",
+            profile_id="liquidation_wick_reclaim",
+            timeframe="1Hour",
+        )
+        required_fields = service._required_fields_for_profile(profile)
+        parity = service._empty_feature_parity_check(
+            profile=profile,
+            timeframe="1Hour",
+            required_fields=required_fields,
+        )
+        candidate = {
+            "asset_class": "crypto",
+            "symbol": "BTC/USD",
+            "movement_pct": -1.2,
+            "discovery_score": 4.0,
+            "trade_count": 100,
+            "close_price": 100.0,
+            "volume": 1000,
+            "open_price": 102.0,
+            "high_price": 103.0,
+            "low_price": 98.0,
+            "technical_context_ready": True,
+            "volume_ratio_20": 2.0,
+            "atr_pct_20": 0.5,
+        }
+
+        service._update_feature_parity_check(
+            feature_parity=parity,
+            required_fields=required_fields,
+            candidates=[candidate],
+        )
+        finalized = service._finalize_feature_parity_check(
+            feature_parity=parity,
+            observed_candidate_count=1,
+            generated_signal_count=0,
+        )
+        zero_reason = service._zero_outcome_reason(
+            history={
+                "requested_symbols": ["BTC/USD"],
+                "supported_windows": [{"checkpoint_minutes": 120}],
+                "total_bars": 21,
+                "eligible_timestamps": [datetime.now()],
+            },
+            diagnostics={
+                "observed_candidate_count": 1,
+                "generated_signal_count": 0,
+                "missing_required_fields": finalized["missing_features"],
+            },
+            outcomes_recorded=0,
+        )
+
+        self.assertIn("vwap", finalized["missing_features"])
+        self.assertEqual(finalized["missing_features_caused_zero_setups"], "yes")
+        self.assertEqual(zero_reason, "blocked_by_missing_replay_feature:vwap")
+
+    def test_replay_technicals_compute_session_vwap_when_store_vwap_missing(self) -> None:
+        started = datetime(2026, 6, 13, 8, 0)
+        rows = []
+        for index in range(21):
+            rows.append(
+                {
+                    "bar_timestamp": started + timedelta(hours=index),
+                    "open_price": 100.0 + index,
+                    "high_price": 101.0 + index,
+                    "low_price": 99.0 + index,
+                    "close_price": 100.5 + index,
+                    "volume": 1000 + index,
+                    "vwap": None,
+                }
+            )
+
+        context = compute_volatility_breakout_context(bars=rows, lookback_periods=20)
+
+        self.assertTrue(context["technical_context_ready"])
+        self.assertIsNotNone(context["vwap"])
+        self.assertEqual(context["vwap_source"], "computed_session_typical_price_volume")
+
+    def test_liquidation_wick_reclaim_grid_includes_stage_follow_ons(self) -> None:
+        service = StrategyVariantResearchService.__new__(StrategyVariantResearchService)
+        service.config = load_runtime_config()
+        service.logger = object()
+        service.usage_ledger = _FakeVariantLedger()
+        profile = service._resolve_profile(
+            base_strategy_id="crypto_research.liquidation_wick_reclaim",
+            profile_id="liquidation_wick_reclaim",
+            timeframe="1Hour",
+        )
+
+        specs = service._variant_specs_for_profile(profile)
+        reasons = {reason for reason, _overrides in specs}
+        params = [overrides for _reason, overrides in specs]
+
+        self.assertIn("reclaim_body_min_035", reasons)
+        self.assertTrue(any(item.get("reclaim_mode") == "close_price_reclaim" for item in params))
+        self.assertTrue(any(item.get("reclaim_mode") == "partial_reclaim" for item in params))
+        self.assertTrue(any(item.get("reclaim_mode") == "wick_midpoint_reclaim" for item in params))
+        self.assertTrue(any(item.get("reclaim_mode") == "next_bar_reclaim" for item in params))
+
+    def test_reclaim_zero_stage_creates_follow_on_variants_before_template_rejection(self) -> None:
+        service = StrategyVariantResearchService.__new__(StrategyVariantResearchService)
+        service.config = load_runtime_config()
+        service.logger = object()
+        ledger = _FakeVariantLedger()
+        service.usage_ledger = ledger
+        created_at = datetime.now().astimezone()
+        baseline = ledger.ensure_strategy_variant_definition(
+            variant_id="baseline",
+            base_strategy_id="crypto_research.liquidation_wick_reclaim",
+            profile_id="liquidation_wick_reclaim",
+            timeframe="1Hour",
+            params={
+                "min_body_reclaim_ratio": 0.55,
+                "min_close_to_high_ratio": 0.7,
+                "max_close_below_vwap_pct": 0.2,
+                "min_volume_ratio": 1.5,
+                "min_atr_pct": 0.35,
+                "max_atr_pct": 4.0,
+                "min_discovery_score": 3.2,
+                "min_trade_count": 1,
+                "min_volume_gbp": 50000.0,
+                "max_spread_pct": 0.25,
+                "stop_loss_pct": 0.02,
+                "target_multiple": 2.25,
+                "holding_window_minutes": 120,
+            },
+            created_at=created_at,
+            created_by="test",
+            generation_reason="baseline_profile",
+            evaluation_status="evaluated",
+        )
+        ledger.record_strategy_variant_evaluation(
+            evaluation_id="eval-1",
+            variant_id=str(baseline["variant_id"]),
+            base_strategy_id="crypto_research.liquidation_wick_reclaim",
+            profile_id="liquidation_wick_reclaim",
+            timeframe="1Hour",
+            replay_id="replay-1",
+            dataset_id="bars",
+            asset_class="crypto",
+            symbols_tested=[],
+            sample_size=0,
+            gross_return=0.0,
+            net_return_after_costs=0.0,
+            fees_cost=0.0,
+            spread_cost=0.0,
+            slippage_cost=0.0,
+            win_rate=0.0,
+            drawdown=None,
+            baseline_variant_id="baseline",
+            baseline_strategy_key="crypto_research.liquidation_wick_reclaim/liquidation_wick_reclaim/1Hour",
+            baseline_net_return_after_costs=0.0,
+            baseline_win_rate=0.0,
+            beats_baseline=False,
+            beats_thresholds=False,
+            recommended_status="evaluated_no_samples",
+            evaluated_at=created_at,
+            raw={
+                "generation_reason": "baseline_profile",
+                "params_json": dict(baseline["params_json"]),
+                "diagnostics": {
+                    "signal_funnel": {
+                        "first_zero_stage": "reclaim_condition",
+                        "initial_wick_liquidation_condition": 62,
+                        "reclaim_condition": 0,
+                    },
+                    "data_adequacy": {"zero_decision_reason": "strategy_filters_too_strict"},
+                },
+            },
+        )
+
+        plan = service.plan_next_variant_research(
+            base_strategy_id="crypto_research.liquidation_wick_reclaim",
+            profile_id="liquidation_wick_reclaim",
+            timeframe="1Hour",
+            max_new_variants=6,
+        )
+
+        self.assertEqual(plan["next_automatic_research_action"], "evaluate_new_failure_diagnosis_variants")
+        self.assertIn("reclaim_condition_zero_stage", plan["best_failed_variant_failure_reasons"])
+        created_params = [item["params_json"] for item in plan["next_variants_selected_or_created"]]
+        self.assertTrue(any(float(item.get("min_body_reclaim_ratio", 1.0) or 1.0) < 0.55 for item in created_params))
+        self.assertTrue(any(item.get("reclaim_mode") == "close_price_reclaim" for item in created_params))
+
+    def test_reclaim_distribution_and_template_health_wait_for_follow_on_grid(self) -> None:
+        service = StrategyVariantResearchService.__new__(StrategyVariantResearchService)
+        service.config = load_runtime_config()
+        service.logger = object()
+        service.usage_ledger = _FakeVariantLedger()
+        distribution = service._summarize_initial_condition_distribution(
+            [
+                {
+                    "body_reclaim_ratio": 0.2,
+                    "close_reclaim_ratio": 0.6,
+                    "lower_wick_pct": 1.1,
+                    "atr_pct_20": 0.4,
+                    "volume_ratio_20": 1.8,
+                    "distance_from_vwap_pct": -0.1,
+                },
+                {
+                    "body_reclaim_ratio": 0.4,
+                    "close_reclaim_ratio": 0.8,
+                    "lower_wick_pct": 1.7,
+                    "atr_pct_20": 0.5,
+                    "volume_ratio_20": 2.0,
+                    "distance_from_vwap_pct": 0.2,
+                },
+            ]
+        )
+        summary = service._filter_stage_follow_on_research_summary(
+            evaluations=[
+                {
+                    "variant_id": "baseline",
+                    "sample_size": 0,
+                    "raw": {
+                        "generation_reason": "baseline_profile",
+                        "params_json": {},
+                        "diagnostics": {},
+                    },
+                }
+            ],
+            base_strategy_id="crypto_research.liquidation_wick_reclaim",
+            profile_id="liquidation_wick_reclaim",
+            timeframe="1Hour",
+            baseline_signal_funnel={"first_zero_stage": "reclaim_condition"},
+            replay_coverage={"full_available_history_used": "yes"},
+        )
+
+        self.assertEqual(distribution["body_reclaim_ratio"]["median"], 0.3)
+        self.assertEqual(distribution["relaxed_threshold_pass_counts"]["body_reclaim_ratio>=0.35"], 1)
+        self.assertEqual(
+            summary["template_health_result"],
+            "reclaim_relaxation_grid_required_before_family_rejection",
+        )
+        blocker = service._specific_zero_stage_blocker(
+            {
+                "first_zero_stage": "reclaim_condition",
+                "stage_rejection_counts": {
+                    "body_reclaim_below_min": 62,
+                    "flush_below_min": 149,
+                },
+            }
+        )
+        self.assertEqual(blocker, "body_reclaim_below_min")
+
     def test_runtime_summary_nonzero_samples_route_to_diagnosis(self) -> None:
         report = StrategyVariantResearchService.__new__(StrategyVariantResearchService)
         report.config = load_runtime_config()
@@ -283,6 +556,176 @@ class StrategyVariantResearchTests(unittest.TestCase):
         self.assertEqual(summary["no_progress_classification"], "variant_research_not_consumed")
         self.assertEqual(summary["next_required_action"], "send_to_diagnosis")
         self.assertIn("--diagnose-next-best-strategy", summary["next_recommended_command"])
+
+    def test_failed_variant_produces_clear_failure_reasons(self) -> None:
+        service = StrategyVariantResearchService.__new__(StrategyVariantResearchService)
+        service.config = load_runtime_config()
+
+        reasons = service.explain_variant_failure(
+            {
+                "sample_size": 3,
+                "net_return_after_costs": -0.4,
+                "win_rate": 0.2,
+                "drawdown": 0.8,
+                "target_hit_count": 0,
+                "stop_hit_count": 5,
+                "time_exit_count": 1,
+                "beats_thresholds": False,
+                "raw_json": {
+                    "diagnostics": {
+                        "symbols_with_decisions": ["AAPL"],
+                        "data_adequacy": {"zero_decision_reason": ""},
+                    }
+                },
+            }
+        )
+
+        self.assertIn("sample_size_too_small", reasons)
+        self.assertIn("net_return_below_threshold", reasons)
+        self.assertIn("win_rate_below_threshold", reasons)
+        self.assertIn("max_drawdown_too_high", reasons)
+        self.assertIn("too_many_stop_hits", reasons)
+        self.assertIn("concentration_fragility", reasons)
+        self.assertIn("score_below_threshold", reasons)
+
+    def test_failure_plan_creates_bounded_follow_on_variants(self) -> None:
+        service = StrategyVariantResearchService.__new__(StrategyVariantResearchService)
+        service.config = load_runtime_config()
+        service.logger = object()
+        ledger = _FakeVariantLedger()
+        service.usage_ledger = ledger
+        created_at = datetime.now().astimezone()
+        baseline = ledger.ensure_strategy_variant_definition(
+            variant_id="baseline",
+            base_strategy_id="mean_reversion.snapback",
+            profile_id="snapback",
+            timeframe="15Min",
+            params={
+                "max_movement_pct": -0.2,
+                "min_discovery_score": 4.0,
+                "min_trade_count": 5,
+                "stop_loss_pct": 0.02,
+                "target_multiple": 2.0,
+                "holding_window_minutes": 60,
+            },
+            created_at=created_at,
+            created_by="test",
+            generation_reason="baseline_profile",
+            evaluation_status="evaluated",
+        )
+        ledger.record_strategy_variant_evaluation(
+            evaluation_id="eval-1",
+            variant_id=str(baseline["variant_id"]),
+            base_strategy_id="mean_reversion.snapback",
+            profile_id="snapback",
+            timeframe="15Min",
+            replay_id="replay-1",
+            dataset_id="bars",
+            asset_class="equity",
+            symbols_tested=["AAPL"],
+            sample_size=2,
+            gross_return=-0.3,
+            net_return_after_costs=-0.4,
+            fees_cost=0.1,
+            spread_cost=0.05,
+            slippage_cost=0.05,
+            win_rate=0.2,
+            drawdown=0.7,
+            baseline_variant_id="baseline",
+            baseline_strategy_key="mean_reversion.snapback/snapback/15Min",
+            baseline_net_return_after_costs=-0.4,
+            baseline_win_rate=0.2,
+            beats_baseline=False,
+            beats_thresholds=False,
+            recommended_status="evaluated",
+            evaluated_at=created_at,
+            raw={"diagnostics": {"symbols_with_decisions": ["AAPL"], "data_adequacy": {"zero_decision_reason": ""}}},
+        )
+
+        plan = service.plan_next_variant_research(
+            base_strategy_id="mean_reversion.snapback",
+            profile_id="snapback",
+            timeframe="15Min",
+            max_new_variants=2,
+        )
+
+        self.assertEqual(plan["next_automatic_research_action"], "evaluate_new_failure_diagnosis_variants")
+        self.assertEqual(plan["best_failed_variant"]["variant_id"], "baseline")
+        self.assertIn("net_return_below_threshold", plan["best_failed_variant_failure_reasons"])
+        self.assertLessEqual(len(plan["next_variants_selected_or_created"]), 2)
+        self.assertTrue(all(item["created"] for item in plan["next_variants_selected_or_created"]))
+        self.assertGreater(len(ledger.definitions), 1)
+
+    def test_near_miss_metadata_creates_win_rate_follow_on_variants(self) -> None:
+        service = StrategyVariantResearchService.__new__(StrategyVariantResearchService)
+        service.config = load_runtime_config()
+        service.logger = object()
+        ledger = _FakeVariantLedger()
+        service.usage_ledger = ledger
+        created_at = datetime.now().astimezone()
+        candidate_id = "generated.mean_reversion.snapback.snapback_generated_equity_6ac8a2d355.1Hour.v1"
+        metadata = {
+            "candidate_id": candidate_id,
+            "source_profile_id": "snapback",
+            "status": "near_miss_research_candidate",
+            "lifecycle_status": "near_miss_research_candidate",
+            "research_status": "near_miss_research_candidate",
+            "near_miss_diagnostics": {
+                "sample_size": 1500,
+                "net_return_after_costs": 0.11,
+                "win_rate": 0.52,
+                "full_available_history_used": "yes",
+            },
+            "paper_trading_allowed": "no",
+            "promotion_policy_state": "unchanged",
+        }
+        ledger.ensure_strategy_variant_definition(
+            variant_id=candidate_id,
+            base_strategy_id="mean_reversion.snapback",
+            profile_id="snapback_generated_equity_6ac8a2d355",
+            timeframe="1Hour",
+            params={
+                "__research_candidate_metadata__": metadata,
+                "min_discovery_score": 1.2,
+                "min_volume_ratio": 1.3,
+                "min_trade_count": 3,
+                "stop_loss_pct": 0.02,
+                "target_multiple": 2.0,
+                "holding_window_minutes": 60,
+            },
+            created_at=created_at,
+            created_by="research_expansion_planner",
+            generation_reason="research_expansion_candidate",
+            evaluation_status="evaluated",
+            notes=json.dumps(metadata),
+        )
+
+        plan = service.plan_next_variant_research(
+            base_strategy_id="mean_reversion.snapback",
+            profile_id="snapback_generated_equity_6ac8a2d355",
+            timeframe="1Hour",
+            max_new_variants=6,
+        )
+
+        self.assertEqual(plan["next_automatic_research_action"], "evaluate_new_failure_diagnosis_variants")
+        self.assertIn("win_rate_below_threshold", plan["best_failed_variant_failure_reasons"])
+        created = plan["next_variants_selected_or_created"]
+        self.assertGreaterEqual(len(created), 1)
+        self.assertTrue(all(item["created"] for item in created))
+        self.assertTrue(
+            any(
+                str(row["generation_reason"]).startswith("win_rate_")
+                for row in ledger.definitions
+                if row["variant_id"] != candidate_id
+            )
+        )
+        self.assertTrue(
+            all(
+                "__research_candidate_metadata__" not in dict(row["params_json"])
+                for row in ledger.definitions
+                if row["variant_id"] != candidate_id
+            )
+        )
 
     def test_crypto_research_dip_rebound_safe_variable_params_are_supported(self) -> None:
         service = StrategyVariantResearchService.__new__(StrategyVariantResearchService)
@@ -780,7 +1223,8 @@ class StrategyVariantResearchTests(unittest.TestCase):
             def list_historical_bars(self, **_kwargs):
                 raise TimeoutError("canceling statement due to lock timeout")
 
-        service = StrategyVariantResearchService(config=_service_config(), usage_ledger=_Ledger())
+        ledger = _Ledger()
+        service = StrategyVariantResearchService(config=_service_config(), usage_ledger=ledger)
         result = service.run_research(
             base_strategy_id="crypto_research.range_breakout",
             profile_id="range_breakout",
@@ -789,7 +1233,59 @@ class StrategyVariantResearchTests(unittest.TestCase):
 
         self.assertEqual(result["runtime_status"], "runtime_blocked")
         self.assertEqual(result["runtime_blocker"], "historical_bar_read_timeout")
+        self.assertEqual(result["coverage_status"], "coverage_unproven")
+        self.assertEqual(result["needs_replay_after_dataset_precompute"], "yes")
         self.assertEqual(result["next_required_action"], "precompute_specific_range_breakout_15Min_replay_cache")
+        self.assertTrue(ledger.evaluations)
+        self.assertTrue(
+            all(row["recommended_status"] == "runtime_blocked" for row in ledger.evaluations)
+        )
+        first_raw = dict(ledger.evaluations[0]["raw"])
+        diagnostics = dict(first_raw["diagnostics"])
+        self.assertEqual(diagnostics["coverage_status"], "coverage_unproven")
+        self.assertEqual(diagnostics["needs_replay_after_dataset_precompute"], "yes")
+
+    def test_crypto_only_variant_history_filters_explicit_equity_symbols_for_all_crypto_profiles(self) -> None:
+        captured_calls: list[dict[str, object]] = []
+
+        class _Ledger(_FakeVariantLedger):
+            def list_historical_bars(self, **kwargs):
+                captured_calls.append(dict(kwargs))
+                return []
+
+        service = StrategyVariantResearchService(config=_service_config(), usage_ledger=_Ledger())
+        targets = [
+            ("crypto_momentum.trend", "trend"),
+            ("crypto_pullback.downside_reversal_watch", "downside_reversal_watch"),
+            ("crypto_research.range_breakout", "range_breakout"),
+            ("crypto_research.dip_rebound", "dip_rebound"),
+        ]
+
+        for base_strategy_id, profile_id in targets:
+            profile = service._resolve_profile(
+                base_strategy_id=base_strategy_id,
+                profile_id=profile_id,
+                timeframe="15Min",
+            )
+            history = service._load_variant_history(
+                profile=profile,
+                timeframe="15Min",
+                symbols=["AAPL", "NVDA", "BTC/USD", "SOL/USD"],
+                skip_coverage_scan=True,
+            )
+            self.assertEqual(history["asset_class_filter"], "crypto")
+            self.assertTrue(history["requested_symbols"])
+            self.assertTrue(all("/USD" in symbol for symbol in history["requested_symbols"]))
+            self.assertNotIn("AAPL", history["requested_symbols"])
+            self.assertNotIn("NVDA", history["requested_symbols"])
+
+        self.assertEqual(len(captured_calls), 4)
+        for call in captured_calls:
+            self.assertEqual(call["sources"], ["alpaca_crypto_data"])
+            self.assertNotIn("AAPL", call["symbols"])
+            self.assertNotIn("NVDA", call["symbols"])
+            self.assertTrue(call["symbols"])
+            self.assertTrue(all("/USD" in symbol for symbol in call["symbols"]))
 
     def test_resolve_profile_accepts_1hour_for_research_only_replay(self) -> None:
         ledger = _FakeVariantLedger()

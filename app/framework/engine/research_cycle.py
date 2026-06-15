@@ -25,7 +25,7 @@ from app.framework.runtime.attention_alerts import (
     create_attention_alert,
     send_due_attention_alerts,
 )
-from app.framework.storage.usage import UsageLedger
+from app.framework.storage.usage import RuntimeDatabaseReadBlockedError, UsageLedger
 from app.framework.strategies.registry import build_strategy_registry
 
 
@@ -53,6 +53,38 @@ class TimeframePlan:
 
 class ResearchCycleAlreadyRunningError(RuntimeError):
     """Raised when a second research cycle would overlap an active one."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        owner_metadata: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.owner_metadata = dict(owner_metadata or {})
+
+
+class ResearchCycleRuntimeBlockedError(RuntimeError):
+    """Raised when runtime safety bounds prevent a research cycle from finishing."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        research_cycle_id: str,
+        runtime_phase: str,
+        db_operation: str,
+        elapsed_seconds: float,
+        retry_count: int,
+        details: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.research_cycle_id = research_cycle_id
+        self.runtime_phase = runtime_phase
+        self.db_operation = db_operation
+        self.elapsed_seconds = elapsed_seconds
+        self.retry_count = retry_count
+        self.details = details
 
 
 class ResearchCycleRunner:
@@ -98,6 +130,10 @@ class ResearchCycleRunner:
             config=self.config,
             usage_ledger=self.usage_ledger,
         )
+        self._historical_bar_coverage_cache: dict[
+            tuple[str, tuple[str, ...], tuple[str, ...]],
+            list[dict[str, Any]],
+        ] = {}
 
     def run(self) -> TickReport:
         lock_state = self._acquire_research_cycle_singleton()
@@ -105,12 +141,40 @@ class ResearchCycleRunner:
         started_perf = perf_counter()
         cycle_id = f"researchcycle-{started_at.strftime('%Y%m%d-%H%M%S-%f')}"
         os.environ["CENTAUR_RESEARCH_CYCLE_ID_IF_KNOWN"] = cycle_id
+        self._update_lock_runtime_progress(
+            {
+                "research_cycle_id": cycle_id,
+                "started_at": started_at.isoformat(),
+                "last_progress_at": started_at.isoformat(),
+                "status": "running",
+                "source": self.source,
+                "cycle_origin": self.cycle_origin,
+                "command_source": self.command_source,
+                "parent_tick_id": self.parent_tick_id,
+            }
+        )
+        observer_state = getattr(self.usage_ledger, "_runtime_db_diagnostic_observer", None)
+        self.usage_ledger._runtime_db_diagnostic_observer = self._update_lock_runtime_progress
         try:
-            pre_replay_refresh = self._run_pre_replay_historical_refresh(as_of=started_at)
-            diagnostics = self.build_historical_replay_diagnostics(
-                end_at=started_at,
-                pre_replay_refresh=pre_replay_refresh,
-            )
+            try:
+                pre_replay_refresh = self._run_pre_replay_historical_refresh(as_of=started_at)
+                diagnostics = self.build_historical_replay_diagnostics(
+                    end_at=started_at,
+                    pre_replay_refresh=pre_replay_refresh,
+                )
+            except RuntimeDatabaseReadBlockedError as exc:
+                raise ResearchCycleRuntimeBlockedError(
+                    str(exc),
+                    research_cycle_id=exc.research_cycle_id or cycle_id,
+                    runtime_phase=exc.runtime_phase,
+                    db_operation=exc.db_operation,
+                    elapsed_seconds=max(
+                        float(exc.elapsed_seconds or 0.0),
+                        perf_counter() - started_perf,
+                    ),
+                    retry_count=int(exc.retry_count or 0),
+                    details=exc.details,
+                ) from exc
             inventory = diagnostics["inventory"]
             plans = diagnostics["plans"]
             selected_windows_by_bucket = dict(diagnostics.get("_selected_windows_by_bucket", {}) or {})
@@ -119,10 +183,21 @@ class ResearchCycleRunner:
 
             replay_runs_by_timeframe: dict[str, list[dict[str, Any]]] = defaultdict(list)
             replay_run_ids: list[str] = []
+            forced_one_shot_replay_completed = False
             for plan in plans:
                 if plan.status != "ready":
                     continue
                 for window in plan.windows:
+                    self._update_lock_runtime_progress(
+                        {
+                            "last_progress_at": datetime.now().astimezone().isoformat(),
+                            "status": "running_replay_execution",
+                            "reached_replay_execution": "yes",
+                            "current_replay_timeframe": plan.timeframe,
+                            "current_replay_window_start": window.start_at.isoformat(),
+                            "current_replay_window_end": window.end_at.isoformat(),
+                        }
+                    )
                     replay = self.replay_runner.run(
                         days=self.config.research_replay_days,
                         timeframe=plan.timeframe,
@@ -140,7 +215,10 @@ class ResearchCycleRunner:
                     replay_evidence_new_rows_inserted += int(training_state.get("outcomes_recorded", 0) or 0)
                     replay_evidence_new_rows_inserted += int(fitness_state.get("summaries_saved", 0) or 0)
                     replay_runs_by_timeframe[plan.timeframe].append(
-                        self.summary_report.build_report(replay_run_id=replay.tick_id)
+                        self._required_replay_run_summary(
+                            replay_run_id=replay.tick_id,
+                            replay_snapshot=replay_snapshot,
+                        )
                     )
                     if bool(getattr(self.config, "rolling_replay_cursor_enabled", False)):
                         bucket = str(plan.bucket_id or "").strip()
@@ -153,12 +231,21 @@ class ResearchCycleRunner:
                                 "last_selected_window_hash": selected_hash,
                             }
                         )
+                    if self.force_mode:
+                        forced_one_shot_replay_completed = True
+                        diagnostics["forced_one_shot_replay_handoff_priority"] = "yes"
+                        diagnostics["forced_one_shot_replay_completed_timeframe"] = plan.timeframe
+                        diagnostics["forced_one_shot_replay_completed_window_start"] = (
+                            window.start_at.isoformat()
+                        )
+                        diagnostics["forced_one_shot_replay_completed_window_end"] = (
+                            window.end_at.isoformat()
+                        )
+                        break
+                if forced_one_shot_replay_completed:
+                    break
 
-            comparison = (
-                self.comparison_report.build_report(replay_limit=max(1, len(replay_run_ids)))
-                if replay_run_ids
-                else {"status": "not_run", "reason": "no_replay_runs"}
-            )
+            comparison = self._build_optional_comparison_report(replay_run_ids=replay_run_ids)
             decisions = self._build_research_decisions(
                 cycle_id=cycle_id,
                 created_at=started_at,
@@ -190,6 +277,12 @@ class ResearchCycleRunner:
             diagnostics["replay_evidence_new_rows_inserted"] = replay_evidence_new_rows_inserted
             diagnostics["replay_evidence_duplicate_rows_skipped"] = int(
                 diagnostics.get("duplicate_replay_windows_skipped_count", 0) or 0
+            )
+            diagnostics["optional_reporting_status"] = str(
+                comparison.get("status", "not_run") or "not_run"
+            )
+            diagnostics["optional_reporting_reason"] = str(
+                comparison.get("reason", "") or ""
             )
             for decision in decisions:
                 self.promotion_gate.record_research_evidence(
@@ -311,10 +404,47 @@ class ResearchCycleRunner:
                 report.persisted_tick_run = self.usage_ledger.record_tick_run(report)
             except Exception as exc:
                 report.persistence_error = f"{type(exc).__name__}: {exc}"
+            self._update_lock_runtime_progress(
+                {
+                    "last_progress_at": ended_at.isoformat(),
+                    "status": "completed",
+                    "completed_at": ended_at.isoformat(),
+                    "result_status": report.status,
+                    "persisted_tick_run": "yes" if report.persisted_tick_run else "no",
+                }
+            )
             return report
         finally:
+            self.usage_ledger._runtime_db_diagnostic_observer = observer_state
             os.environ.pop("CENTAUR_RESEARCH_CYCLE_ID_IF_KNOWN", None)
             self._release_research_cycle_singleton(lock_state)
+
+    def _required_replay_run_summary(
+        self,
+        *,
+        replay_run_id: str,
+        replay_snapshot: dict[str, Any],
+    ) -> dict[str, Any]:
+        training_state = dict(replay_snapshot.get("historical_replay_training", {}) or {})
+        return {
+            "replay_run_id": replay_run_id,
+            "candidates_evaluated": int(training_state.get("candidates_evaluated", 0) or 0),
+        }
+
+    def _build_optional_comparison_report(
+        self,
+        *,
+        replay_run_ids: list[str],
+    ) -> dict[str, Any]:
+        if not replay_run_ids:
+            return {"status": "not_run", "reason": "no_replay_runs"}
+        if self.force_mode:
+            return {
+                "status": "deferred",
+                "reason": "forced_one_shot_prioritises_variant_handoff_before_optional_reporting",
+                "replay_limit": max(1, len(replay_run_ids)),
+            }
+        return self.comparison_report.build_report(replay_limit=max(1, len(replay_run_ids)))
 
     def build_historical_replay_diagnostics(
         self,
@@ -338,13 +468,6 @@ class ResearchCycleRunner:
         selection_anchor_end_at = self._diagnostic_selection_anchor_end_at(
             plans=plans,
             fallback_end_at=resolved_end_at,
-        )
-        inventory = self.bars_report.build_report(
-            days=self.config.research_replay_days,
-            timeframe=self.config.research_replay_timeframe,
-            crypto_symbols=self.config.discovery_crypto_symbols,
-            equity_symbols=self.config.discovery_equity_symbols,
-            end_at=selection_anchor_end_at,
         )
         requested_windows = max(1, int(self.config.research_min_windows or 1))
         replay_window_candidates: list[dict[str, Any]] = []
@@ -675,16 +798,34 @@ class ResearchCycleRunner:
             selector_diagnostics[
                 "reason_latest_bars_not_used_for_replay"
             ] = "selection_anchor_is_newer_than_latest_available_historical_bar"
-        asset_class_freshness_status = {
-            "equity": self._historical_asset_class_freshness(
-                asset_class="equity",
-                as_of=as_of,
-            ),
-            "crypto": self._historical_asset_class_freshness(
-                asset_class="crypto",
-                as_of=as_of,
-            ),
-        }
+        if self.force_mode:
+            asset_class_freshness_status = {
+                "equity": {
+                    "latest_available_historical_bar_at": "",
+                    "age": "deferred",
+                    "fresh": "unknown",
+                    "threshold_used": "",
+                    "reason": "deferred_until_after_variant_handoff",
+                },
+                "crypto": {
+                    "latest_available_historical_bar_at": "",
+                    "age": "deferred",
+                    "fresh": "unknown",
+                    "threshold_used": "",
+                    "reason": "deferred_until_after_variant_handoff",
+                },
+            }
+        else:
+            asset_class_freshness_status = {
+                "equity": self._historical_asset_class_freshness(
+                    asset_class="equity",
+                    as_of=as_of,
+                ),
+                "crypto": self._historical_asset_class_freshness(
+                    asset_class="crypto",
+                    as_of=as_of,
+                ),
+            }
         return {
             **merged_refresh_state,
             "ingestion_ran_this_cycle": (
@@ -723,6 +864,12 @@ class ResearchCycleRunner:
         latest_after: datetime | None,
         selection_anchor_end_at: datetime,
     ) -> dict[str, Any]:
+        if self.force_mode:
+            return self._build_forced_one_shot_selector_diagnostics(
+                plans=plans,
+                latest_after=latest_after,
+                selection_anchor_end_at=selection_anchor_end_at,
+            )
         latest_available_by_asset_class = self._latest_available_bar_per_asset_class(
             plans=plans
         )
@@ -990,6 +1137,185 @@ class ResearchCycleRunner:
             ),
         }
 
+    def _build_forced_one_shot_selector_diagnostics(
+        self,
+        *,
+        plans: list[TimeframePlan],
+        latest_after: datetime | None,
+        selection_anchor_end_at: datetime,
+    ) -> dict[str, Any]:
+        candidate_replay_windows_considered: list[dict[str, Any]] = []
+        candidate_replay_windows_rejected: list[dict[str, Any]] = []
+        selected_replay_windows: list[dict[str, Any]] = []
+        selected_reasons: list[str] = []
+        selected_end_times: list[datetime] = []
+        requested_windows = max(1, int(self.config.research_min_windows or 1))
+        max_future_horizon = max(
+            (
+                (plan.historical_coverage or {}).get("max_required_future_horizon")
+                for plan in plans
+                if isinstance(
+                    (plan.historical_coverage or {}).get("max_required_future_horizon"),
+                    timedelta,
+                )
+            ),
+            default=timedelta(0),
+        )
+        for plan in plans:
+            asset_class = str(plan.asset_class or "").strip()
+            coverage = dict(plan.historical_coverage or {})
+            plan_anchor_end_at = self._plan_anchor_end_at(
+                plan=plan,
+                fallback_end_at=selection_anchor_end_at,
+            )
+            candidate_windows = list(plan.windows) or self._candidate_windows_for_rejection(
+                anchor_end_at=plan_anchor_end_at,
+                count=requested_windows,
+            )
+            for index, window in enumerate(candidate_windows, start=1):
+                row = {
+                    "bucket": plan.bucket_id or f"{asset_class}/{plan.timeframe}",
+                    "asset_class": asset_class,
+                    "timeframe": plan.timeframe,
+                    "window_index": index,
+                    "start_at": window.start_at.isoformat(),
+                    "end_at": window.end_at.isoformat(),
+                    "status": plan.status,
+                    "reason": plan.reason,
+                    "latest_available_historical_bar_at": self._iso_or_blank(
+                        coverage.get("latest_available_historical_bar_at")
+                    ),
+                    "latest_valid_replay_window_end": self._iso_or_blank(
+                        coverage.get("latest_valid_replay_window_end")
+                    ),
+                }
+                candidate_replay_windows_considered.append(row)
+                if plan.status == "ready":
+                    selected_replay_windows.append(row)
+                    selected_reasons.append(str(plan.reason or "ok"))
+                    selected_end_times.append(window.end_at)
+                else:
+                    candidate_replay_windows_rejected.append(row)
+        latest_replay_eligible_bar_at = max(selected_end_times) if selected_end_times else None
+        if latest_after is None:
+            replay_windows_selected_from_latest_available_data = "no"
+            reason_latest_bars_not_used = (
+                "no_historical_bars_available_for_requested_symbol_universe"
+            )
+        elif selected_end_times and max(selected_end_times) == latest_after:
+            replay_windows_selected_from_latest_available_data = "yes"
+            reason_latest_bars_not_used = (
+                "latest_available_bar_timestamp_is_itself_replay_eligible"
+            )
+        elif selected_end_times:
+            replay_windows_selected_from_latest_available_data = "no"
+            reason_latest_bars_not_used = (
+                "forced_one_shot_deferred_detailed_freshness_explanation_until_after_variant_handoff"
+            )
+        else:
+            replay_windows_selected_from_latest_available_data = "no"
+            reason_latest_bars_not_used = "no_replay_windows_selected"
+        return {
+            "latest_raw_bar_at": self._iso_or_blank(latest_after),
+            "max_future_outcome_horizon": self._format_timedelta(max_future_horizon),
+            "latest_replay_eligible_bar_at": self._iso_or_blank(latest_replay_eligible_bar_at),
+            "latest_available_bar_per_asset_class": {},
+            "latest_available_bar_per_symbol": {},
+            "latest_replay_eligible_bar_per_timeframe": self._selected_replay_window_end_by_timeframe(
+                rows=selected_replay_windows
+            ),
+            "latest_replay_eligible_bar_per_asset_class": self._selected_replay_window_end_by_asset_class(
+                rows=selected_replay_windows
+            ),
+            "candidate_replay_windows_considered": candidate_replay_windows_considered,
+            "candidate_replay_windows_rejected": candidate_replay_windows_rejected,
+            "selected_replay_windows": selected_replay_windows,
+            "selected_replay_window_reason": self._join_reasons(selected_reasons)
+            or "no_replay_windows_selected",
+            "max_allowed_replay_window_end": self._iso_or_blank(selection_anchor_end_at),
+            "global_anchor_enabled": "yes" if len(plans) > 1 else "no",
+            "global_anchor_time": self._iso_or_blank(selection_anchor_end_at),
+            "global_anchor_constrained_by_asset_class": "",
+            "global_anchor_constrained_by_timeframe": "",
+            "global_anchor_constrained_by_symbol": "",
+            "freshness_lost_to_future_outcome_horizon": "deferred",
+            "freshness_lost_to_global_anchor": "deferred",
+            "selected_replay_window_end_by_timeframe": self._selected_replay_window_end_by_timeframe(
+                rows=selected_replay_windows
+            ),
+            "selected_replay_window_end_by_asset_class": self._selected_replay_window_end_by_asset_class(
+                rows=selected_replay_windows
+            ),
+            "selected_replay_window_end_by_bucket": self._selected_replay_window_end_by_bucket(
+                rows=selected_replay_windows
+            ),
+            "accepted_replay_window_count_by_timeframe": self._accepted_replay_window_count_by_timeframe(
+                rows=selected_replay_windows
+            ),
+            "accepted_replay_window_count_by_asset_class": self._accepted_replay_window_count_by_asset_class(
+                rows=selected_replay_windows
+            ),
+            "selected_anchor_time_by_bucket": self._selected_anchor_time_by_bucket(
+                rows=selected_replay_windows
+            ),
+            "candidate_anchor_time_by_bucket": self._candidate_anchor_time_by_bucket(plans=plans),
+            "rejected_bucket_anchor_time_by_bucket": self._rejected_bucket_anchor_time_by_bucket(
+                plans=plans
+            ),
+            "freshness_gain_vs_global_by_bucket": {},
+            "windows_selected_by_bucket": self._accepted_replay_window_count_by_bucket(
+                rows=selected_replay_windows
+            ),
+            "windows_rejected_by_bucket": self._accepted_replay_window_count_by_bucket(
+                rows=candidate_replay_windows_rejected
+            ),
+            "bucket_rejection_reasons": self._bucket_rejection_reasons(plans=plans),
+            "replay_selection_mode": str(
+                getattr(self.config, "replay_window_selection_mode", "global") or "global"
+            ),
+            "alternative_replay_selection_modes_available": "deferred",
+            "simulated_asset_class_anchor_time": {},
+            "simulated_asset_class_and_timeframe_anchor_time": {},
+            "simulated_freshness_gain_by_asset_class": {},
+            "simulated_freshness_gain_by_asset_class_and_timeframe": {},
+            "strategies_helped_by_isolated_replay": [],
+            "strategies_unaffected_by_isolated_replay": [],
+            "strategies_blocked_by_mixed_global_anchor": [],
+            "minimum_required_window_completeness": (
+                "full_replay_window_plus_all_supported_checkpoint_outcomes"
+            ),
+            "lookback_window_policy": (
+                f"{requested_windows}_windows_spanning_"
+                f"{max(1, int(self.config.research_replay_days or 1))}_days"
+            ),
+            "warmup_buffer_policy": (
+                "no_extra_selector_warmup_buffer_beyond_requested_window_start"
+            ),
+            "market_hours_policy": (
+                "uses_persisted_bars_only_no_synthetic_market_hours_padding"
+            ),
+            "weekend_policy": "weekend_bars_allowed_if_present_no_weekend_backfill_padding",
+            "asset_class_window_policy": (
+                "bucket_isolated_by_asset_class_and_timeframe"
+                if str(getattr(self.config, "replay_window_selection_mode", "global") or "global")
+                == "asset_class_and_timeframe"
+                else (
+                    "bucket_isolated_by_asset_class"
+                    if str(getattr(self.config, "replay_window_selection_mode", "global") or "global")
+                    == "asset_class"
+                    else "single_global_anchor_across_requested_symbol_universe"
+                )
+            ),
+            "reason_latest_bars_not_used_for_replay": reason_latest_bars_not_used,
+            "plain_english_replay_anchor_explanation": (
+                "Forced one-shot deferred the detailed replay-anchor explanation until after "
+                "variant handoff so bounded research can finish first."
+            ),
+            "replay_windows_selected_from_latest_available_data": (
+                replay_windows_selected_from_latest_available_data
+            ),
+        }
+
     def _latest_available_bar_per_asset_class(
         self,
         *,
@@ -1011,16 +1337,31 @@ class ResearchCycleRunner:
         return latest_by_asset_class
 
     def _latest_available_bar_per_symbol(self) -> dict[str, str]:
+        latest_by_symbol: dict[str, datetime] = {}
+        symbols = [*self.config.discovery_equity_symbols, *self.config.discovery_crypto_symbols]
+        rows = self._summarize_historical_bar_coverage_cached(
+            symbols=symbols,
+            timeframes=self._diagnostic_timeframes(),
+        )
+        if rows:
+            for row in rows:
+                symbol = str(row.get("symbol", "") or "").strip()
+                timestamp = self._coerce_datetime(row.get("latest_bar_timestamp"))
+                if not symbol or not isinstance(timestamp, datetime):
+                    continue
+                current = latest_by_symbol.get(symbol)
+                if current is None or timestamp > current:
+                    latest_by_symbol[symbol] = timestamp
+            return {symbol: timestamp.isoformat() for symbol, timestamp in sorted(latest_by_symbol.items())}
         list_historical_bars = getattr(self.usage_ledger, "list_historical_bars", None)
         if not callable(list_historical_bars):
             return {}
-        latest_by_symbol: dict[str, datetime] = {}
-        symbols = [*self.config.discovery_equity_symbols, *self.config.discovery_crypto_symbols]
         for timeframe in self._diagnostic_timeframes():
-            rows = list_historical_bars(
+            rows = self._list_historical_bars_with_optional_symbol_cap(
                 timeframe=timeframe,
                 sources=["alpaca_market_data", "alpaca_crypto_data"],
                 symbols=symbols,
+                per_symbol_limit=1,
             )
             for row in rows:
                 symbol = str(row.get("symbol", "") or "").strip()
@@ -1249,28 +1590,52 @@ class ResearchCycleRunner:
         plan: TimeframePlan,
         latest_valid: datetime,
     ) -> str:
-        list_historical_bars = getattr(self.usage_ledger, "list_historical_bars", None)
-        if not callable(list_historical_bars):
-            return ""
-        rows = list_historical_bars(
-            timeframe=plan.timeframe,
-            sources=["alpaca_market_data", "alpaca_crypto_data"],
-            symbols=[*self.config.discovery_equity_symbols, *self.config.discovery_crypto_symbols],
-        )
         horizon = (plan.historical_coverage or {}).get("max_required_future_horizon")
         if not isinstance(horizon, timedelta):
             return ""
         target_latest = latest_valid + horizon
+        rows = self._summarize_historical_bar_coverage_cached(
+            symbols=[*self.config.discovery_equity_symbols, *self.config.discovery_crypto_symbols],
+            timeframes=[plan.timeframe],
+        )
+        if not rows:
+            return ""
         matching_symbols = sorted(
-            {
-                str(row.get("symbol", "") or "").strip()
-                for row in rows
-                if isinstance(row.get("bar_timestamp"), datetime)
-                and row.get("bar_timestamp") == target_latest
-                and str(row.get("symbol", "") or "").strip()
-            }
+            str(row.get("symbol", "") or "").strip()
+            for row in rows
+            if self._coerce_datetime(row.get("latest_bar_timestamp")) == target_latest
+            and str(row.get("symbol", "") or "").strip()
         )
         return matching_symbols[0] if matching_symbols else ""
+
+    def _summarize_historical_bar_coverage_cached(
+        self,
+        *,
+        asset_class: str | None = None,
+        symbols: list[str] | None = None,
+        timeframes: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        summarize_coverage = getattr(self.usage_ledger, "summarize_historical_bar_coverage", None)
+        if not callable(summarize_coverage):
+            return []
+        key = (
+            str(asset_class or "").strip(),
+            tuple(sorted(str(item).strip() for item in (symbols or []) if str(item).strip())),
+            tuple(sorted(str(item).strip() for item in (timeframes or []) if str(item).strip())),
+        )
+        cached = self._historical_bar_coverage_cache.get(key)
+        if cached is not None:
+            return cached
+        rows = list(
+            summarize_coverage(
+                asset_class=asset_class,
+                symbols=list(key[1]),
+                timeframes=list(key[2]),
+            )
+            or []
+        )
+        self._historical_bar_coverage_cache[key] = rows
+        return rows
 
     def _simulated_replay_selection_modes(
         self,
@@ -1377,30 +1742,67 @@ class ResearchCycleRunner:
         max_future_horizon = timedelta(
             minutes=max(0, self._max_checkpoint_window_minutes_for_timeframe(timeframe=timeframe))
         )
-        list_historical_bars = getattr(self.usage_ledger, "list_historical_bars", None)
-        if not callable(list_historical_bars):
-            return {
-                "supported_checkpoint_windows": list(supported_windows),
-                "max_required_future_horizon": max_future_horizon,
-                "earliest_available_historical_bar_at": None,
-                "latest_available_historical_bar_at": None,
-                "latest_valid_replay_window_end": None,
-                "window_anchor_mode": "latest_historical_bar_minus_future_horizon",
-                "has_historical_bars": False,
-                "fallback_mode": "no_usage_ledger_historical_bar_listing",
-            }
-        rows = list_historical_bars(
-            timeframe=timeframe,
-            sources=sources,
+        rows = self._summarize_historical_bar_coverage_cached(
             symbols=symbols,
+            timeframes=[timeframe],
         )
-        timestamps = sorted(
-            row["bar_timestamp"]
-            for row in rows
-            if isinstance(row.get("bar_timestamp"), datetime)
-        )
-        earliest = timestamps[0] if timestamps else None
-        latest = timestamps[-1] if timestamps else None
+        if rows:
+            earliest_candidates = [
+                self._coerce_datetime(row.get("earliest_bar_timestamp"))
+                for row in rows
+                if isinstance(self._coerce_datetime(row.get("earliest_bar_timestamp")), datetime)
+            ]
+            latest_candidates = [
+                self._coerce_datetime(row.get("latest_bar_timestamp"))
+                for row in rows
+                if isinstance(self._coerce_datetime(row.get("latest_bar_timestamp")), datetime)
+            ]
+            earliest = min(earliest_candidates) if earliest_candidates else None
+            latest = max(latest_candidates) if latest_candidates else None
+            has_historical_bars = bool(rows)
+            fallback_mode = ""
+            available_row_count = sum(int(row.get("row_count", 0) or 0) for row in rows)
+            available_distinct_bar_days = max(
+                (int(row.get("distinct_bar_days", 0) or 0) for row in rows),
+                default=0,
+            )
+        else:
+            list_historical_bars = getattr(self.usage_ledger, "list_historical_bars", None)
+            if not callable(list_historical_bars):
+                return {
+                    "supported_checkpoint_windows": list(supported_windows),
+                    "max_required_future_horizon": max_future_horizon,
+                    "earliest_available_historical_bar_at": None,
+                    "latest_available_historical_bar_at": None,
+                    "latest_valid_replay_window_end": None,
+                    "window_anchor_mode": "latest_historical_bar_minus_future_horizon",
+                    "has_historical_bars": False,
+                    "fallback_mode": "no_usage_ledger_historical_bar_listing",
+                    "available_row_count": 0,
+                    "available_distinct_bar_days": 0,
+                }
+            rows = list_historical_bars(
+                timeframe=timeframe,
+                sources=sources,
+                symbols=symbols,
+            )
+            timestamps = sorted(
+                row["bar_timestamp"]
+                for row in rows
+                if isinstance(row.get("bar_timestamp"), datetime)
+            )
+            earliest = timestamps[0] if timestamps else None
+            latest = timestamps[-1] if timestamps else None
+            has_historical_bars = bool(timestamps)
+            fallback_mode = ""
+            available_row_count = len(rows)
+            available_distinct_bar_days = len(
+                {
+                    timestamp.date()
+                    for timestamp in timestamps
+                    if isinstance(timestamp, datetime)
+                }
+            )
         latest_valid_end = None
         if isinstance(latest, datetime):
             latest_valid_end = latest - max_future_horizon
@@ -1413,7 +1815,10 @@ class ResearchCycleRunner:
             "latest_available_historical_bar_at": latest,
             "latest_valid_replay_window_end": latest_valid_end,
             "window_anchor_mode": "latest_historical_bar_minus_future_horizon",
-            "has_historical_bars": bool(timestamps),
+            "has_historical_bars": has_historical_bars,
+            "fallback_mode": fallback_mode,
+            "available_row_count": available_row_count,
+            "available_distinct_bar_days": available_distinct_bar_days,
         }
 
     def _freshness_gain_map(
@@ -1740,14 +2145,27 @@ class ResearchCycleRunner:
         sources: list[str] | None = None,
     ) -> datetime | None:
         latest_timestamp: datetime | None = None
+        rows = self._summarize_historical_bar_coverage_cached(
+            symbols=symbols,
+            timeframes=timeframes or self._diagnostic_timeframes(),
+        )
+        if rows:
+            for row in rows:
+                timestamp = self._coerce_datetime(row.get("latest_bar_timestamp"))
+                if isinstance(timestamp, datetime) and (
+                    latest_timestamp is None or timestamp > latest_timestamp
+                ):
+                    latest_timestamp = timestamp
+            return latest_timestamp
         list_historical_bars = getattr(self.usage_ledger, "list_historical_bars", None)
         if not callable(list_historical_bars):
             return None
         for timeframe in (timeframes or self._diagnostic_timeframes()):
-            rows = list_historical_bars(
+            rows = self._list_historical_bars_with_optional_symbol_cap(
                 timeframe=timeframe,
                 sources=sources or ["alpaca_market_data", "alpaca_crypto_data"],
                 symbols=symbols,
+                per_symbol_limit=1,
             )
             timestamps = [
                 row.get("bar_timestamp")
@@ -1789,23 +2207,37 @@ class ResearchCycleRunner:
                 ),
             ]
         )
-        list_historical_bars = getattr(self.usage_ledger, "list_historical_bars", None)
-        if callable(list_historical_bars):
-            for timeframe in timeframes:
-                rows = list_historical_bars(
-                    timeframe=timeframe,
-                    sources=expected_sources.get(asset_class, []),
-                    symbols=expected_symbols.get(asset_class, []),
-                )
-                timestamps = [
-                    row.get("bar_timestamp")
-                    for row in rows
-                    if isinstance(row.get("bar_timestamp"), datetime)
-                ]
-                if timestamps:
-                    candidate = max(timestamps)
-                    if latest_timestamp is None or candidate > latest_timestamp:
-                        latest_timestamp = candidate
+        rows = self._summarize_historical_bar_coverage_cached(
+            asset_class=asset_class,
+            symbols=expected_symbols.get(asset_class, []),
+            timeframes=timeframes,
+        )
+        if rows:
+            for row in rows:
+                timestamp = self._coerce_datetime(row.get("latest_bar_timestamp"))
+                if isinstance(timestamp, datetime) and (
+                    latest_timestamp is None or timestamp > latest_timestamp
+                ):
+                    latest_timestamp = timestamp
+        else:
+            list_historical_bars = getattr(self.usage_ledger, "list_historical_bars", None)
+            if callable(list_historical_bars):
+                for timeframe in timeframes:
+                    rows = self._list_historical_bars_with_optional_symbol_cap(
+                        timeframe=timeframe,
+                        sources=expected_sources.get(asset_class, []),
+                        symbols=expected_symbols.get(asset_class, []),
+                        per_symbol_limit=1,
+                    )
+                    timestamps = [
+                        row.get("bar_timestamp")
+                        for row in rows
+                        if isinstance(row.get("bar_timestamp"), datetime)
+                    ]
+                    if timestamps:
+                        candidate = max(timestamps)
+                        if latest_timestamp is None or candidate > latest_timestamp:
+                            latest_timestamp = candidate
         if latest_timestamp is None:
             return {
                 "latest_available_historical_bar_at": "",
@@ -1852,6 +2284,62 @@ class ResearchCycleRunner:
                 "source": (
                     "env"
                     if str(os.getenv("RESEARCH_MAX_REPLAY_TIMESTAMPS", "") or "").strip()
+                    else "default"
+                ),
+            },
+            "historical_replay_default_days": {
+                "value": int(getattr(self.config, "historical_replay_default_days", 30) or 30),
+                "env_var": "HISTORICAL_REPLAY_DEFAULT_DAYS",
+                "raw_value": str(os.getenv("HISTORICAL_REPLAY_DEFAULT_DAYS", "") or ""),
+                "source": (
+                    "env"
+                    if str(os.getenv("HISTORICAL_REPLAY_DEFAULT_DAYS", "") or "").strip()
+                    else "default"
+                ),
+            },
+            "historical_replay_max_timestamps": {
+                "value": int(getattr(self.config, "historical_replay_max_timestamps", 0) or 0),
+                "env_var": "HISTORICAL_REPLAY_MAX_TIMESTAMPS",
+                "raw_value": str(os.getenv("HISTORICAL_REPLAY_MAX_TIMESTAMPS", "") or ""),
+                "source": (
+                    "env"
+                    if str(os.getenv("HISTORICAL_REPLAY_MAX_TIMESTAMPS", "") or "").strip()
+                    else "default"
+                ),
+            },
+            "forced_one_shot_research_max_runtime_seconds": {
+                "value": int(
+                    getattr(self.config, "forced_one_shot_research_max_runtime_seconds", 120)
+                    or 120
+                ),
+                "env_var": "FORCED_ONE_SHOT_RESEARCH_MAX_RUNTIME_SECONDS",
+                "raw_value": str(os.getenv("FORCED_ONE_SHOT_RESEARCH_MAX_RUNTIME_SECONDS", "") or ""),
+                "source": (
+                    "env"
+                    if str(os.getenv("FORCED_ONE_SHOT_RESEARCH_MAX_RUNTIME_SECONDS", "") or "").strip()
+                    else "default"
+                ),
+            },
+            "autonomous_runtime_phase_max_iterations": {
+                "value": int(
+                    getattr(self.config, "autonomous_runtime_phase_max_iterations", 24)
+                    or 24
+                ),
+                "env_var": "AUTONOMOUS_RUNTIME_PHASE_MAX_ITERATIONS",
+                "raw_value": str(os.getenv("AUTONOMOUS_RUNTIME_PHASE_MAX_ITERATIONS", "") or ""),
+                "source": (
+                    "env"
+                    if str(os.getenv("AUTONOMOUS_RUNTIME_PHASE_MAX_ITERATIONS", "") or "").strip()
+                    else "default"
+                ),
+            },
+            "postgres_read_retry_max_attempts": {
+                "value": int(getattr(self.config, "postgres_read_retry_max_attempts", 3) or 3),
+                "env_var": "POSTGRES_READ_RETRY_MAX_ATTEMPTS",
+                "raw_value": str(os.getenv("POSTGRES_READ_RETRY_MAX_ATTEMPTS", "") or ""),
+                "source": (
+                    "env"
+                    if str(os.getenv("POSTGRES_READ_RETRY_MAX_ATTEMPTS", "") or "").strip()
                     else "default"
                 ),
             },
@@ -1909,6 +2397,31 @@ class ResearchCycleRunner:
             },
         }
 
+    def _list_historical_bars_with_optional_symbol_cap(
+        self,
+        *,
+        timeframe: str,
+        sources: list[str],
+        symbols: list[str],
+        per_symbol_limit: int,
+    ) -> list[dict[str, Any]]:
+        list_historical_bars = getattr(self.usage_ledger, "list_historical_bars", None)
+        if not callable(list_historical_bars):
+            return []
+        try:
+            return list_historical_bars(
+                timeframe=timeframe,
+                sources=sources,
+                symbols=symbols,
+                per_symbol_limit=per_symbol_limit,
+            )
+        except TypeError:
+            return list_historical_bars(
+                timeframe=timeframe,
+                sources=sources,
+                symbols=symbols,
+            )
+
     def _research_cycle_singleton_dir(self) -> Path:
         configured = str(getattr(self.config, "research_cycle_singleton_dir", "") or "").strip()
         if configured:
@@ -1949,7 +2462,8 @@ class ResearchCycleRunner:
                     "yes" if self.cycle_origin == "forced_one_shot" else "no"
                 )
                 raise ResearchCycleAlreadyRunningError(
-                    "Another research cycle is already running; skipping overlapping forced one-shot."
+                    "Another research cycle is already running; skipping overlapping forced one-shot.",
+                    owner_metadata=self._lock_owner_summary(existing_lock),
                 )
             pid_file.unlink(missing_ok=True)
             lock_dir.rmdir()
@@ -1993,6 +2507,7 @@ class ResearchCycleRunner:
         payload = {
             "pid": os.getpid(),
             "process_started_at": self._process_started_at_signature(os.getpid()),
+            "owner_command": self._command_for_pid(os.getpid()),
         }
         pid_file.write_text(json.dumps(payload), encoding="utf-8")
 
@@ -2011,6 +2526,20 @@ class ResearchCycleRunner:
         return {
             "pid": str(decoded.get("pid", "") or ""),
             "process_started_at": str(decoded.get("process_started_at", "") or ""),
+            "owner_command": str(decoded.get("owner_command", "") or ""),
+            "research_cycle_id": str(decoded.get("research_cycle_id", "") or ""),
+            "started_at": str(decoded.get("started_at", "") or ""),
+            "last_progress_at": str(decoded.get("last_progress_at", "") or ""),
+            "runtime_phase": str(decoded.get("runtime_phase", "") or ""),
+            "db_operation": str(decoded.get("db_operation", "") or ""),
+            "status": str(decoded.get("status", "") or ""),
+            "source": str(decoded.get("source", "") or ""),
+            "cycle_origin": str(decoded.get("cycle_origin", "") or ""),
+            "command_source": str(decoded.get("command_source", "") or ""),
+            "parent_tick_id": str(decoded.get("parent_tick_id", "") or ""),
+            "reached_replay_execution": str(decoded.get("reached_replay_execution", "") or ""),
+            "reached_variant_research_handoff": str(decoded.get("reached_variant_research_handoff", "") or ""),
+            "result_status": str(decoded.get("result_status", "") or ""),
         }
 
     def _lock_matches_running_process(self, lock_metadata: dict[str, str]) -> bool:
@@ -2040,6 +2569,75 @@ class ResearchCycleRunner:
         if result.returncode != 0:
             return f"pid:{int(pid)}:unverified"
         return result.stdout.strip() or f"pid:{int(pid)}:unverified"
+
+    def _command_for_pid(self, pid: int) -> str:
+        try:
+            result = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "command="],
+                capture_output=True,
+                check=False,
+                text=True,
+            )
+        except (OSError, PermissionError):
+            return ""
+        if result.returncode != 0:
+            return ""
+        return result.stdout.strip()
+
+    def _update_lock_runtime_progress(self, fields: dict[str, Any]) -> None:
+        lock_dir = self._research_cycle_singleton_dir()
+        pid_file = lock_dir / "pid"
+        if not pid_file.exists():
+            return
+        metadata = self._read_lock_metadata(pid_file)
+        if str(metadata.get("pid", "") or "") != str(os.getpid()):
+            return
+        updated = dict(metadata)
+        for key, value in dict(fields or {}).items():
+            if value is None:
+                continue
+            updated[key] = value
+        updated["pid"] = str(os.getpid())
+        updated["process_started_at"] = str(
+            updated.get("process_started_at") or self._process_started_at_signature(os.getpid())
+        )
+        updated["owner_command"] = str(
+            updated.get("owner_command") or self._command_for_pid(os.getpid())
+        )
+        pid_file.write_text(json.dumps(updated), encoding="utf-8")
+
+    def _lock_owner_summary(self, lock_metadata: dict[str, str]) -> dict[str, Any]:
+        owner_pid = str(lock_metadata.get("pid", "") or "")
+        owner_started_at = str(lock_metadata.get("started_at", "") or "")
+        last_progress_at = str(lock_metadata.get("last_progress_at", "") or "")
+        elapsed_seconds = 0.0
+        started_at_dt = self._coerce_datetime(owner_started_at)
+        if isinstance(started_at_dt, datetime):
+            elapsed_seconds = max(
+                0.0,
+                (datetime.now().astimezone() - started_at_dt).total_seconds(),
+            )
+        return {
+            "owner_pid": owner_pid,
+            "owner_command": str(lock_metadata.get("owner_command", "") or ""),
+            "owner_research_cycle_id": str(lock_metadata.get("research_cycle_id", "") or ""),
+            "owner_started_at": owner_started_at,
+            "owner_elapsed_seconds": round(elapsed_seconds, 3),
+            "owner_runtime_phase": str(lock_metadata.get("runtime_phase", "") or ""),
+            "owner_db_operation": str(lock_metadata.get("db_operation", "") or ""),
+            "owner_last_progress_at": last_progress_at,
+            "owner_status": str(lock_metadata.get("status", "") or ""),
+            "owner_reached_replay_execution": str(
+                lock_metadata.get("reached_replay_execution", "") or "no"
+            ),
+            "owner_reached_variant_research_handoff": str(
+                lock_metadata.get("reached_variant_research_handoff", "") or "no"
+            ),
+            "owner_making_progress": "yes"
+            if last_progress_at and owner_started_at and last_progress_at >= owner_started_at
+            else "unknown",
+            "owner_persisted_result_hint": "Inspect the latest heartbeat tick and matching research_cycle tick run.",
+        }
 
     def _create_attention_alerts_for_decision(
         self,
@@ -2222,6 +2820,7 @@ class ResearchCycleRunner:
                 timeframe=timeframe,
                 crypto_symbols=self.config.discovery_crypto_symbols,
                 equity_symbols=self.config.discovery_equity_symbols,
+                include_inventory=False,
                 end_at=self._plan_anchor_end_at(
                     plan=TimeframePlan(
                         timeframe=timeframe,
@@ -2498,6 +3097,7 @@ class ResearchCycleRunner:
             timeframe=timeframe,
             equity_symbols=equity_symbols,
             crypto_symbols=crypto_symbols,
+            include_inventory=False,
             end_at=self._plan_anchor_end_at(
                 plan=TimeframePlan(
                     timeframe=timeframe,
@@ -2626,9 +3226,14 @@ class ResearchCycleRunner:
         if eligible_timestamps <= 0:
             return []
         window_count = max(1, self.config.research_min_windows)
-        total_span = timedelta(days=max(1, self.config.research_replay_days))
+        total_span = timedelta(
+            days=self._effective_replay_days(
+                end_at=end_at,
+                earliest_start_at=earliest_start_at,
+            )
+        )
         if isinstance(earliest_start_at, datetime) and (end_at - total_span) < earliest_start_at:
-            return []
+            total_span = max(end_at - earliest_start_at, timedelta(days=1))
         window_span = total_span / window_count
         windows: list[ResearchWindow] = []
         cursor = end_at - total_span
@@ -2637,6 +3242,21 @@ class ResearchCycleRunner:
             windows.append(ResearchWindow(start_at=cursor, end_at=window_end))
             cursor = window_end
         return windows
+
+    def _effective_replay_days(
+        self,
+        *,
+        end_at: datetime,
+        earliest_start_at: datetime | None,
+    ) -> int:
+        requested_days = max(1, int(self.config.research_replay_days or 1))
+        if self.force_mode or not isinstance(earliest_start_at, datetime):
+            return requested_days
+        available_days = max(
+            1,
+            int((end_at - earliest_start_at).total_seconds() // 86400),
+        )
+        return max(requested_days, available_days)
 
     def _candidate_windows_for_rejection(
         self,
@@ -2875,13 +3495,20 @@ class ResearchCycleRunner:
             if plan.status != "ready":
                 continue
             for profile in profiles:
+                profile_asset_classes = {
+                    str(asset_class).strip().lower()
+                    for asset_class in tuple(getattr(profile, "asset_classes", ()) or ())
+                    if str(asset_class).strip()
+                }
+                plan_asset_class = str(plan.asset_class or "").strip().lower()
+                if plan_asset_class and profile_asset_classes and plan_asset_class not in profile_asset_classes:
+                    continue
                 runs = list(replay_runs_by_timeframe.get(plan.timeframe, []))
                 decision = self._evaluate_profile(
                     cycle_id=cycle_id,
                     created_at=created_at,
+                    plan=plan,
                     profile=profile,
-                    timeframe=plan.timeframe,
-                    windows=plan.windows,
                     runs=runs,
                     skipped_timeframes=skipped_timeframes,
                     timeframes_used=timeframes_used,
@@ -2894,13 +3521,14 @@ class ResearchCycleRunner:
         *,
         cycle_id: str,
         created_at: datetime,
+        plan: TimeframePlan,
         profile: Any,
-        timeframe: str,
-        windows: tuple[ResearchWindow, ...],
         runs: list[dict[str, Any]],
         skipped_timeframes: list[dict[str, str]],
         timeframes_used: list[str],
     ) -> dict[str, Any]:
+        timeframe = plan.timeframe
+        windows = plan.windows
         gross_returns: list[float] = []
         net_returns: list[float] = []
         win_rates: list[float] = []
@@ -2957,6 +3585,43 @@ class ResearchCycleRunner:
         win_rate_avg = self._mean(win_rates)
         return_ok = net_avg >= self.config.research_min_net_return_pct
         win_ok = win_rate_avg >= self.config.research_min_net_win_rate
+        coverage = dict(plan.historical_coverage or {})
+        available_start = coverage.get("earliest_available_historical_bar_at")
+        available_end = coverage.get("latest_available_historical_bar_at")
+        available_rows = int(coverage.get("available_row_count", 0) or 0)
+        available_days = int(coverage.get("available_distinct_bar_days", 0) or 0)
+        profile_asset_classes = {
+            str(asset_class).strip().lower()
+            for asset_class in tuple(getattr(profile, "asset_classes", ()) or ())
+            if str(asset_class).strip()
+        }
+        requested_symbol_pool: list[str] = []
+        if "equity" in profile_asset_classes:
+            requested_symbol_pool.extend(list(plan.equity_symbols))
+        if "crypto" in profile_asset_classes:
+            requested_symbol_pool.extend(list(plan.crypto_symbols))
+        if not requested_symbol_pool:
+            requested_symbol_pool = [*list(plan.equity_symbols), *list(plan.crypto_symbols)]
+        requested_symbols = sorted(
+            {
+                str(symbol).strip()
+                for symbol in requested_symbol_pool
+                if str(symbol).strip()
+            }
+        )
+        tested_replay_days = 0
+        if windows:
+            tested_replay_days = max(
+                1,
+                int((windows[-1].end_at - windows[0].start_at).total_seconds() // 86400),
+            )
+        subset_reason = "full_available_history_tested"
+        if available_rows <= 0 or available_days <= 0:
+            subset_reason = "data_gap"
+        elif tested_replay_days < available_days:
+            subset_reason = "latest_cycle_only_tested_bounded_replay_slice"
+        elif windows_with_data < self.config.research_min_windows:
+            subset_reason = "available_history_tested_but_strategy_produced_too_few_windows_with_data"
         blocker_reasons = list(skipped_timeframes)
         paper_blocker_labels: list[str] = []
         live_blocker_labels: list[str] = []
@@ -2977,6 +3642,18 @@ class ResearchCycleRunner:
             paper_policy_notes.append("paper_allocation_excludes_backtest_evidence")
         if not self.config.include_backtest_evidence_in_live_fitness:
             live_blocker_labels.append("live_allocation_excludes_backtest_evidence")
+        next_action = ""
+        if (
+            "insufficient_replay_windows" in paper_blocker_labels
+            and available_days > tested_replay_days
+            and available_rows > 0
+        ):
+            next_action = "run_wider_replay_using_available_history"
+        evidence_status = "ready"
+        if available_rows <= 0 or available_days <= 0:
+            evidence_status = "data_gap"
+        elif next_action:
+            evidence_status = "under_tested_not_data_missing"
 
         recommendation = "research_only"
         if windows_ok and sample_ok and return_ok and win_ok:
@@ -3000,8 +3677,20 @@ class ResearchCycleRunner:
             "strategy_id": str(profile.strategy_id),
             "profile_id": str(profile.profile_id),
             "asset_class": str(profile.asset_classes[0] if profile.asset_classes else ""),
+            "asset_class_resolved": str(profile.asset_classes[0] if profile.asset_classes else ""),
             "symbol_universe": sorted(symbol_universe),
             "timeframe": timeframe,
+            "available_data_start": available_start,
+            "available_data_end": available_end,
+            "available_data_days": available_days,
+            "available_rows": available_rows,
+            "tested_replay_days": tested_replay_days,
+            "tested_replay_windows": len(windows),
+            "tested_symbols": requested_symbols,
+            "tested_symbols_source": "plan_asset_class_filtered",
+            "small_subset_test_reason": subset_reason,
+            "evidence_status": evidence_status,
+            "next_automatic_research_action": next_action,
             "replay_window_start": windows[0].start_at if windows else created_at,
             "replay_window_end": windows[-1].end_at if windows else created_at,
             "windows_tested_count": len(windows),

@@ -187,6 +187,7 @@ class CryptoPullbackStrategy(StrategyDefinition):
             strategy_id=profile.strategy_id,
             strategy_family=profile.family,
             profile_id=profile.profile_id,
+            variant_id=str(profile.variant_id or ""),
             source=str(candidate.get("source", "")),
             symbol=normalized_symbol(candidate),
             asset_class=asset_class,

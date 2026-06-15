@@ -456,7 +456,7 @@ class RuntimeLiveBoundaryTests(unittest.TestCase):
 
         class FakeUsageLedger:
             def get_strategy_promotion(self, *, strategy_id: str, profile_id: str):
-                if strategy_id != "mean_reversion.snapback" or profile_id != "":
+                if strategy_id != "mean_reversion.snapback" or profile_id != "snapback":
                     return None
                 return {
                     "strategy_id": strategy_id,
@@ -470,6 +470,43 @@ class RuntimeLiveBoundaryTests(unittest.TestCase):
                     "paper_execution_profile": True,
                     "research_only_profile": False,
                 }
+
+            def list_strategy_variant_definitions(
+                self,
+                *,
+                base_strategy_id: str = "",
+                profile_id: str = "",
+                timeframe: str = "",
+            ):
+                rows = [
+                    {
+                        "variant_id": "v-enabled",
+                        "base_strategy_id": "mean_reversion.snapback",
+                        "profile_id": "snapback",
+                        "timeframe": "15Min",
+                        "enabled": True,
+                        "params_json": {
+                            "stop_loss_pct": 0.01,
+                            "target_multiple": 3.0,
+                            "holding_window_minutes": 60,
+                        },
+                    }
+                ]
+                if base_strategy_id:
+                    rows = [
+                        row
+                        for row in rows
+                        if str(row.get("base_strategy_id", "")) == base_strategy_id
+                    ]
+                if profile_id:
+                    rows = [
+                        row for row in rows if str(row.get("profile_id", "")) == profile_id
+                    ]
+                if timeframe:
+                    rows = [
+                        row for row in rows if str(row.get("timeframe", "")) == timeframe
+                    ]
+                return rows
 
             def list_recent_paper_trade_orders(self, *, limit: int = 250):
                 return []
@@ -494,6 +531,9 @@ class RuntimeLiveBoundaryTests(unittest.TestCase):
             "symbol": "VOD",
             "asset_class": "equity",
             "strategy_id": "mean_reversion.snapback",
+            "profile_id": "snapback",
+            "variant_id": "v-enabled",
+            "timeframe": "15Min",
             "direction": "long",
             "entry_price": 100.0,
             "stop_loss_price": 95.0,
@@ -1246,6 +1286,149 @@ class RuntimeLiveBoundaryTests(unittest.TestCase):
         self.assertEqual(audit["faded_from_high_pct"], 1.3)
         self.assertTrue(audit["target_touch_flags"]["1.75"])
         self.assertFalse(audit["target_touch_flags"]["2.00"])
+
+    def test_exact_candidate_contract_target_ignores_paper_profit_capture(self) -> None:
+        class FakeExecutionAdapter:
+            def build_exit_order_request(self, **kwargs):
+                return {
+                    "symbol": kwargs["symbol"],
+                    "side": "sell",
+                    "qty": kwargs["qty"],
+                    "client_order_id": kwargs["client_order_id"],
+                }
+
+        started_at = datetime(2026, 6, 2, 12, 10, tzinfo=ZoneInfo("America/New_York"))
+        context = TickContext(
+            tick_id="test",
+            started_at=started_at,
+            config=SimpleNamespace(
+                market_timezone="America/New_York",
+                paper_execution_equity_no_weekend_carry_enabled=True,
+                paper_execution_profit_capture_pct=0.005,
+            ),
+            usage_ledger=SimpleNamespace(),
+            state={
+                "market_gate": {"next_close": "2026-06-02T16:00:00-04:00"},
+                "fx_gbp_reference": {},
+            },
+        )
+        original = heartbeat_support.get_execution_adapter
+        heartbeat_support.get_execution_adapter = lambda _context, _broker_id: FakeExecutionAdapter()
+        try:
+            exit_request, skip_reason = heartbeat_support._build_exit_order_request(
+                context=context,
+                tick_id="test",
+                position={"symbol": "WDC", "qty": "0.1", "current_price": "101.15"},
+                entry_order={
+                    "order_id": "entry-1",
+                    "broker_id": "alpaca_paper",
+                    "symbol": "WDC",
+                    "asset_class": "equity",
+                    "strategy_id": "mean_reversion.snapback",
+                    "submitted_at": started_at - timedelta(minutes=10),
+                    "filled_avg_price": 100.0,
+                    "raw_json": {
+                        "planned_execution_contract_policy": "exact_variant_replay_contract",
+                        "planned_stop_loss_price": 99.0,
+                        "planned_take_profit_price": 101.1,
+                        "planned_holding_window_code": "240m",
+                        "planned_holding_window_minutes": 240,
+                        "planned_managed_exit_policy": "time_exit",
+                        "planned_profit_exit_window_minutes": 0,
+                        "planned_max_hold_window_minutes": 240,
+                        "planned_profit_capture_pct": None,
+                    },
+                },
+                latest_bar={
+                    "t": started_at.isoformat(),
+                    "l": 100.8,
+                    "h": 101.15,
+                    "c": 101.12,
+                },
+                bar_history=[],
+                as_of=started_at,
+                limit_buffer_bps=5.0,
+            )
+        finally:
+            heartbeat_support.get_execution_adapter = original
+
+        self.assertIsNone(skip_reason)
+        self.assertIsNotNone(exit_request)
+        self.assertEqual(exit_request["exit_reason"], "take_profit_hit")
+        self.assertIsNone(exit_request["planned_profit_capture_pct"])
+        self.assertIsNone(exit_request["planned_profit_capture_price"])
+        self.assertEqual(exit_request["planned_take_profit_price"], 101.1)
+
+    def test_exact_candidate_contract_holding_window_ignores_generic_max_hold(self) -> None:
+        class FakeExecutionAdapter:
+            def build_exit_order_request(self, **kwargs):
+                return {
+                    "symbol": kwargs["symbol"],
+                    "side": "sell",
+                    "qty": kwargs["qty"],
+                    "client_order_id": kwargs["client_order_id"],
+                }
+
+        started_at = datetime(2026, 6, 2, 12, 10, tzinfo=ZoneInfo("America/New_York"))
+        context = TickContext(
+            tick_id="test",
+            started_at=started_at,
+            config=SimpleNamespace(
+                market_timezone="America/New_York",
+                paper_execution_equity_no_weekend_carry_enabled=True,
+                paper_execution_profit_capture_pct=0.005,
+            ),
+            usage_ledger=SimpleNamespace(),
+            state={
+                "market_gate": {"next_close": "2026-06-02T16:00:00-04:00"},
+                "fx_gbp_reference": {},
+            },
+        )
+        original = heartbeat_support.get_execution_adapter
+        heartbeat_support.get_execution_adapter = lambda _context, _broker_id: FakeExecutionAdapter()
+        try:
+            exit_request, skip_reason = heartbeat_support._build_exit_order_request(
+                context=context,
+                tick_id="test",
+                position={"symbol": "WDC", "qty": "0.1", "current_price": "100.2"},
+                entry_order={
+                    "order_id": "entry-1",
+                    "broker_id": "alpaca_paper",
+                    "symbol": "WDC",
+                    "asset_class": "equity",
+                    "strategy_id": "mean_reversion.snapback",
+                    "submitted_at": started_at - timedelta(minutes=241),
+                    "filled_avg_price": 100.0,
+                    "raw_json": {
+                        "planned_execution_contract_policy": "exact_variant_replay_contract",
+                        "planned_stop_loss_price": 99.0,
+                        "planned_take_profit_price": 101.1,
+                        "planned_holding_window_code": "240m",
+                        "planned_holding_window_minutes": 240,
+                        "planned_managed_exit_policy": "time_exit",
+                        "planned_profit_exit_window_minutes": 0,
+                        "planned_max_hold_window_minutes": 240,
+                        "planned_profit_capture_pct": None,
+                    },
+                },
+                latest_bar={
+                    "t": started_at.isoformat(),
+                    "l": 100.0,
+                    "h": 100.4,
+                    "c": 100.2,
+                },
+                bar_history=[],
+                as_of=started_at,
+                limit_buffer_bps=5.0,
+            )
+        finally:
+            heartbeat_support.get_execution_adapter = original
+
+        self.assertIsNone(skip_reason)
+        self.assertIsNotNone(exit_request)
+        self.assertEqual(exit_request["exit_reason"], "holding_window_elapsed")
+        self.assertEqual(exit_request["planned_holding_window_minutes"], 240)
+        self.assertEqual(exit_request["planned_max_hold_window_minutes"], 240)
 
     def test_current_profit_capture_overrides_stale_entry_target(self) -> None:
         class FakeExecutionAdapter:

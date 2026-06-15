@@ -10,12 +10,17 @@ from datetime import timedelta
 from zoneinfo import ZoneInfo
 
 import app.framework.runtime.autonomous_learning as autonomous_learning_module
+import app.framework.runtime.autonomous_learning_worker as autonomous_learning_worker_module
 import app.framework.engine.research_cycle as research_cycle_module
 from app.framework.runtime.autonomous_learning import run_autonomous_learning_cycle
 from app.framework.runtime.models import TickContext
 from app.framework.engine.research_cycle import (
     ResearchCycleAlreadyRunningError,
     ResearchCycleRunner,
+    ResearchCycleRuntimeBlockedError,
+)
+from app.framework.reporting.variant_research_cycle import (
+    VariantResearchCycleAlreadyRunningError,
 )
 
 control_step_main = import_module(
@@ -26,8 +31,12 @@ control_step_main = import_module(
 class AutonomousLearningTests(unittest.TestCase):
     def test_autonomous_learning_skips_cleanly_when_disabled(self) -> None:
         original_runner = autonomous_learning_module.ResearchCycleRunner
+        original_variant_runner = autonomous_learning_module.VariantResearchCycleRunner
         autonomous_learning_module.ResearchCycleRunner = lambda **_kwargs: (_ for _ in ()).throw(
             AssertionError("research cycle should not run when disabled")
+        )
+        autonomous_learning_module.VariantResearchCycleRunner = lambda **_kwargs: (_ for _ in ()).throw(
+            AssertionError("variant research cycle should not run when disabled")
         )
         try:
             context = TickContext(
@@ -46,6 +55,7 @@ class AutonomousLearningTests(unittest.TestCase):
             result = run_autonomous_learning_cycle(context)
         finally:
             autonomous_learning_module.ResearchCycleRunner = original_runner
+            autonomous_learning_module.VariantResearchCycleRunner = original_variant_runner
 
         self.assertEqual(result["status"], "disabled")
         self.assertFalse(result["triggered"])
@@ -59,6 +69,7 @@ class AutonomousLearningTests(unittest.TestCase):
     def test_autonomous_learning_runs_one_safe_cycle_without_manual_intervention(self) -> None:
         calls: list[str] = []
         original_runner = autonomous_learning_module.ResearchCycleRunner
+        original_variant_runner = autonomous_learning_module.VariantResearchCycleRunner
         original_discover = autonomous_learning_module._discover_strategy_profiles
 
         class _FakeRunner:
@@ -87,7 +98,19 @@ class AutonomousLearningTests(unittest.TestCase):
                     },
                 )
 
+        class _FakeVariantRunner:
+            def __init__(self, *, config=None, usage_ledger=None) -> None:
+                _ = (config, usage_ledger)
+
+            def run(self):
+                calls.append("variant")
+                return {
+                    "promotion_happened": "no",
+                    "paper_execution_has_enabled_exact_variant": "yes",
+                }
+
         autonomous_learning_module.ResearchCycleRunner = _FakeRunner
+        autonomous_learning_module.VariantResearchCycleRunner = _FakeVariantRunner
         autonomous_learning_module._discover_strategy_profiles = lambda **_kwargs: [
             {
                 "strategy_id": "s1",
@@ -120,9 +143,10 @@ class AutonomousLearningTests(unittest.TestCase):
             result = run_autonomous_learning_cycle(context)
         finally:
             autonomous_learning_module.ResearchCycleRunner = original_runner
+            autonomous_learning_module.VariantResearchCycleRunner = original_variant_runner
             autonomous_learning_module._discover_strategy_profiles = original_discover
 
-        self.assertEqual(calls, ["run"])
+        self.assertEqual(calls, ["run", "variant"])
         self.assertEqual(result["status"], "ok")
         self.assertTrue(result["triggered"])
         self.assertTrue(result["manual_approval_required"])
@@ -138,6 +162,7 @@ class AutonomousLearningTests(unittest.TestCase):
         heartbeat = context.state["heartbeat"]["autonomous_learning"]
         self.assertTrue(heartbeat["autonomous_learning_called"])
         self.assertEqual(heartbeat["research_cycle_id"], "researchcycle-proof")
+        self.assertTrue(heartbeat["variant_research_cycle_completed"])
 
     def test_autonomous_learning_skips_when_real_cycle_is_not_due(self) -> None:
         context = TickContext(
@@ -171,6 +196,7 @@ class AutonomousLearningTests(unittest.TestCase):
     def test_autonomous_learning_force_only_bypasses_interval_gate(self) -> None:
         calls: list[str] = []
         original_runner = autonomous_learning_module.ResearchCycleRunner
+        original_variant_runner = autonomous_learning_module.VariantResearchCycleRunner
         original_discover = autonomous_learning_module._discover_strategy_profiles
 
         class _ForcedRunner:
@@ -195,7 +221,19 @@ class AutonomousLearningTests(unittest.TestCase):
                     },
                 )
 
+        class _ForcedVariantRunner:
+            def __init__(self, *, config=None, usage_ledger=None) -> None:
+                _ = (config, usage_ledger)
+
+            def run(self):
+                calls.append("variant")
+                return {
+                    "promotion_happened": "no",
+                    "paper_execution_has_enabled_exact_variant": "no",
+                }
+
         autonomous_learning_module.ResearchCycleRunner = _ForcedRunner
+        autonomous_learning_module.VariantResearchCycleRunner = _ForcedVariantRunner
         autonomous_learning_module._discover_strategy_profiles = lambda **_kwargs: []
         try:
             context = TickContext(
@@ -215,17 +253,431 @@ class AutonomousLearningTests(unittest.TestCase):
             result = run_autonomous_learning_cycle(context)
         finally:
             autonomous_learning_module.ResearchCycleRunner = original_runner
+            autonomous_learning_module.VariantResearchCycleRunner = original_variant_runner
             autonomous_learning_module._discover_strategy_profiles = original_discover
 
-        self.assertEqual(calls, ["run"])
+        self.assertEqual(calls, ["run", "variant"])
         self.assertEqual(result["status"], "ok")
         self.assertTrue(result["research_cycle_due"])
         self.assertTrue(result["forced_research_cycle"])
+
+    def test_autonomous_learning_continues_after_no_promotion_cycle(self) -> None:
+        original_runner = autonomous_learning_module.ResearchCycleRunner
+        original_variant_runner = autonomous_learning_module.VariantResearchCycleRunner
+        original_discover = autonomous_learning_module._discover_strategy_profiles
+
+        class _Runner:
+            def __init__(self, *, config=None, usage_ledger=None) -> None:
+                _ = (config, usage_ledger)
+
+            def run(self):
+                return SimpleNamespace(
+                    tick_id="researchcycle-no-promotion",
+                    persisted_tick_run=True,
+                    persistence_error="",
+                    state_snapshot={
+                        "run": {"source": "real_heartbeat"},
+                        "research_cycle": {
+                            "decisions": [],
+                            "research_decisions_written": 0,
+                            "timeframes_used": ["15Min"],
+                            "timeframes_skipped": [],
+                            "live_execution_remains_disabled": True,
+                        },
+                    },
+                )
+
+        class _VariantRunner:
+            def __init__(self, *, config=None, usage_ledger=None) -> None:
+                _ = (config, usage_ledger)
+
+            def run(self):
+                return {
+                    "promotion_happened": "no",
+                    "if_no_promotion_why_not": "best_disabled_variant_failed_thresholds",
+                    "next_automatic_research_action": "evaluate_new_failure_diagnosis_variants",
+                    "next_variants_selected_or_created": [{"variant_id": "v-next", "selection_reason": "diagnosis_driven_follow_on_variant"}],
+                    "paper_execution_has_enabled_exact_variant_available": "no",
+                }
+
+        autonomous_learning_module.ResearchCycleRunner = _Runner
+        autonomous_learning_module.VariantResearchCycleRunner = _VariantRunner
+        autonomous_learning_module._discover_strategy_profiles = lambda **_kwargs: []
+        try:
+            context = TickContext(
+                tick_id="tick-no-promotion",
+                started_at=datetime.now().astimezone(),
+                config=SimpleNamespace(research_cycle_enabled=True),
+                usage_ledger=SimpleNamespace(),
+                state={},
+            )
+            result = run_autonomous_learning_cycle(context)
+        finally:
+            autonomous_learning_module.ResearchCycleRunner = original_runner
+            autonomous_learning_module.VariantResearchCycleRunner = original_variant_runner
+            autonomous_learning_module._discover_strategy_profiles = original_discover
+
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result["variant_research_cycle_completed"])
+        self.assertEqual(
+            result["variant_research_cycle"]["next_automatic_research_action"],
+            "evaluate_new_failure_diagnosis_variants",
+        )
+        self.assertEqual(
+            result["variant_research_cycle"]["if_no_promotion_why_not"],
+            "best_disabled_variant_failed_thresholds",
+        )
         self.assertEqual(result["research_cycle_skipped_reason"], "no_usable_decisions")
         self.assertEqual(result["broker_orders_created"], 0)
         self.assertEqual(result["live_orders_created"], 0)
         self.assertEqual(result["auto_paper_approved"], 0)
         self.assertEqual(result["auto_live_approved"], 0)
+
+    def test_autonomous_learning_automatically_replans_and_runs_next_identity(self) -> None:
+        original_runner = autonomous_learning_module.ResearchCycleRunner
+        original_variant_runner = autonomous_learning_module.VariantResearchCycleRunner
+        original_discover = autonomous_learning_module._discover_strategy_profiles
+        original_planner = autonomous_learning_module.StrategyPortfolioResearchPlannerReport
+
+        variant_calls: list[dict[str, object]] = []
+        parked_calls: list[list[str]] = []
+        recorded_payloads: list[dict[str, object]] = []
+
+        class _Runner:
+            def __init__(self, *, config=None, usage_ledger=None) -> None:
+                _ = (config, usage_ledger)
+
+            def run(self):
+                return SimpleNamespace(
+                    tick_id="researchcycle-auto-loop",
+                    persisted_tick_run=True,
+                    persistence_error="",
+                    state_snapshot={
+                        "run": {"source": "real_heartbeat"},
+                        "research_cycle": {
+                            "decisions": [],
+                            "research_decisions_written": 0,
+                            "timeframes_used": ["15Min"],
+                            "timeframes_skipped": [],
+                            "live_execution_remains_disabled": True,
+                        },
+                    },
+                )
+
+        class _VariantRunner:
+            def __init__(self, *, config=None, usage_ledger=None) -> None:
+                _ = (config, usage_ledger)
+
+            def run(self, **kwargs):
+                variant_calls.append(dict(kwargs))
+                if len(variant_calls) == 1:
+                    return {
+                        "promotion_happened": "no",
+                        "next_automatic_research_action": "move_to_another_strategy_profile_timeframe",
+                        "paper_execution_has_enabled_exact_variant_available": "no",
+                        "strategy_summaries": [
+                            {
+                                "base_strategy_id": "mean_reversion.snapback",
+                                "profile_id": "snapback",
+                                "timeframe": "15Min",
+                                "next_automatic_research_action": "move_to_another_strategy_profile_timeframe",
+                                "failed_promotion_gate_reasons": ["net_return_below_threshold"],
+                                "best_failed_variant": "mean_reversion.snapback/snapback/15Min/v-bad",
+                                "best_failed_variant_score": 0.42,
+                                "best_failed_variant_net_return": -0.31,
+                                "best_failed_variant_win_rate": 0.47,
+                                "best_failed_variant_sample_size": 18,
+                                "best_challenger_net_return": -0.31,
+                            }
+                        ],
+                    }
+                return {
+                    "promotion_happened": "no",
+                    "next_automatic_research_action": "evaluate_new_failure_diagnosis_variants",
+                    "paper_execution_has_enabled_exact_variant_available": "yes",
+                }
+
+        class _Planner:
+            def __init__(self, *, config=None, usage_ledger=None, operator_mode=True) -> None:
+                _ = (config, usage_ledger, operator_mode)
+
+            def build_report(self, *, parked_candidate_keys_this_run=None):
+                parked = list(parked_candidate_keys_this_run or [])
+                parked_calls.append(parked)
+                if parked:
+                    return {
+                        "next_actionable_research_candidate": {
+                            "base_strategy_id": "crypto_momentum.trend",
+                            "profile_id": "trend",
+                            "timeframe": "1Hour",
+                        },
+                        "reason": "Next safe alternative is a different strategy family/timeframe.",
+                        "ranked_strategies": [],
+                    }
+                return {
+                    "ranked_strategies": [
+                        {
+                            "base_strategy_id": "mean_reversion.snapback",
+                            "profile_id": "snapback",
+                            "timeframe": "15Min",
+                        }
+                    ]
+                }
+
+            def _proposed_next_command(self, item, ranked):
+                _ = ranked
+                return (
+                    ".venv-mac/bin/python main.py --variant-research-cycle "
+                    f"--base-strategy {item.get('base_strategy_id', '')} "
+                    f"--profile-id {item.get('profile_id', '')} "
+                    f"--timeframe {item.get('timeframe', '')}"
+                )
+
+            def _next_portfolio_action(self, item, ranked):
+                _ = (item, ranked)
+                return "run_bounded_variant_research_cycle"
+
+            def _command_flag_value(self, command_text, flag):
+                _ = flag
+                return "v-bad" if "--variant-research-cycle" in command_text else ""
+
+            def _command_type(self, command_text):
+                return "variant-research-cycle" if "--variant-research-cycle" in command_text else ""
+
+        autonomous_learning_module.ResearchCycleRunner = _Runner
+        autonomous_learning_module.VariantResearchCycleRunner = _VariantRunner
+        autonomous_learning_module.StrategyPortfolioResearchPlannerReport = _Planner
+        autonomous_learning_module._discover_strategy_profiles = lambda **_kwargs: []
+        try:
+            context = TickContext(
+                tick_id="tick-auto-loop",
+                started_at=datetime.now().astimezone(),
+                config=SimpleNamespace(research_cycle_enabled=True),
+                usage_ledger=SimpleNamespace(
+                    record_strategy_variant_evaluation=lambda **kwargs: recorded_payloads.append(kwargs),
+                ),
+                state={},
+            )
+            result = run_autonomous_learning_cycle(context)
+        finally:
+            autonomous_learning_module.ResearchCycleRunner = original_runner
+            autonomous_learning_module.VariantResearchCycleRunner = original_variant_runner
+            autonomous_learning_module.StrategyPortfolioResearchPlannerReport = original_planner
+            autonomous_learning_module._discover_strategy_profiles = original_discover
+
+        self.assertEqual(len(variant_calls), 2)
+        self.assertEqual(
+            variant_calls[1],
+            {
+                "base_strategy_id": "crypto_momentum.trend",
+                "profile_id": "trend",
+                "timeframe": "1Hour",
+            },
+        )
+        self.assertEqual(
+            parked_calls[-1],
+            ["mean_reversion.snapback/snapback/15Min"],
+        )
+        self.assertEqual(len(recorded_payloads), 1)
+        self.assertEqual(
+            recorded_payloads[0]["raw"]["classification_reason"],
+            "variant_research_identity_exhausted_after_failed_promotion_gate",
+        )
+        follow_up = result["variant_research_cycle"]["autonomous_research_follow_up"]
+        self.assertEqual(
+            follow_up["previous_identity_exhausted"],
+            "mean_reversion.snapback/snapback/15Min",
+        )
+        self.assertEqual(
+            follow_up["next_identity_selected"],
+            "crypto_momentum.trend/trend/1Hour",
+        )
+        self.assertEqual(follow_up["next_identity_ran"], "yes")
+        self.assertEqual(
+            result["variant_research_next_identity_selected"],
+            "crypto_momentum.trend/trend/1Hour",
+        )
+
+    def test_autonomous_learning_reports_when_no_safe_follow_up_candidate_exists(self) -> None:
+        original_runner = autonomous_learning_module.ResearchCycleRunner
+        original_variant_runner = autonomous_learning_module.VariantResearchCycleRunner
+        original_discover = autonomous_learning_module._discover_strategy_profiles
+        original_planner = autonomous_learning_module.StrategyPortfolioResearchPlannerReport
+
+        class _Runner:
+            def __init__(self, *, config=None, usage_ledger=None) -> None:
+                _ = (config, usage_ledger)
+
+            def run(self):
+                return SimpleNamespace(
+                    tick_id="researchcycle-no-next",
+                    persisted_tick_run=True,
+                    persistence_error="",
+                    state_snapshot={
+                        "run": {"source": "real_heartbeat"},
+                        "research_cycle": {
+                            "decisions": [],
+                            "research_decisions_written": 0,
+                            "timeframes_used": ["15Min"],
+                            "timeframes_skipped": [],
+                            "live_execution_remains_disabled": True,
+                        },
+                    },
+                )
+
+        class _VariantRunner:
+            def __init__(self, *, config=None, usage_ledger=None) -> None:
+                _ = (config, usage_ledger)
+
+            def run(self, **kwargs):
+                _ = kwargs
+                return {
+                    "promotion_happened": "no",
+                    "next_automatic_research_action": "move_to_another_strategy_profile_timeframe",
+                    "paper_execution_has_enabled_exact_variant_available": "no",
+                    "strategy_summaries": [
+                        {
+                            "base_strategy_id": "mean_reversion.snapback",
+                            "profile_id": "snapback",
+                            "timeframe": "15Min",
+                            "next_automatic_research_action": "move_to_another_strategy_profile_timeframe",
+                            "failed_promotion_gate_reasons": ["sample_size_too_small"],
+                            "best_failed_variant": "mean_reversion.snapback/snapback/15Min/v-thin",
+                            "best_failed_variant_score": 0.1,
+                            "best_failed_variant_net_return": -0.02,
+                            "best_failed_variant_win_rate": 0.5,
+                            "best_failed_variant_sample_size": 4,
+                            "best_challenger_net_return": -0.02,
+                        }
+                    ],
+                }
+
+        class _Planner:
+            def __init__(self, *, config=None, usage_ledger=None, operator_mode=True) -> None:
+                _ = (config, usage_ledger, operator_mode)
+
+            def build_report(self, *, parked_candidate_keys_this_run=None):
+                _ = parked_candidate_keys_this_run
+                return {
+                    "ranked_strategies": [],
+                    "next_actionable_research_candidate": {},
+                    "no_actionable_reason": "All current and generated candidates are exhausted, blocked, or zero-sample.",
+                    "minimum_new_data_required": "fresh 1Hour bars",
+                    "next_safe_operator_action": "collect_more_data",
+                    "reason": "Nothing safe remains to run automatically.",
+                }
+
+            def _proposed_next_command(self, item, ranked):
+                _ = (item, ranked)
+                return ""
+
+            def _next_portfolio_action(self, item, ranked):
+                _ = (item, ranked)
+                return ""
+
+            def _command_flag_value(self, command_text, flag):
+                _ = (command_text, flag)
+                return ""
+
+            def _command_type(self, command_text):
+                _ = command_text
+                return ""
+
+        autonomous_learning_module.ResearchCycleRunner = _Runner
+        autonomous_learning_module.VariantResearchCycleRunner = _VariantRunner
+        autonomous_learning_module.StrategyPortfolioResearchPlannerReport = _Planner
+        autonomous_learning_module._discover_strategy_profiles = lambda **_kwargs: []
+        try:
+            context = TickContext(
+                tick_id="tick-no-next",
+                started_at=datetime.now().astimezone(),
+                config=SimpleNamespace(research_cycle_enabled=True),
+                usage_ledger=SimpleNamespace(
+                    record_strategy_variant_evaluation=lambda **_kwargs: {},
+                ),
+                state={},
+            )
+            result = run_autonomous_learning_cycle(context)
+        finally:
+            autonomous_learning_module.ResearchCycleRunner = original_runner
+            autonomous_learning_module.VariantResearchCycleRunner = original_variant_runner
+            autonomous_learning_module.StrategyPortfolioResearchPlannerReport = original_planner
+            autonomous_learning_module._discover_strategy_profiles = original_discover
+
+        follow_up = result["variant_research_cycle"]["autonomous_research_follow_up"]
+        self.assertEqual(follow_up["status"], "no_actionable_research_candidate")
+        self.assertEqual(
+            follow_up["why_not"],
+            "All current and generated candidates are exhausted, blocked, or zero-sample.",
+        )
+        self.assertEqual(follow_up["more_data_needed"], "yes")
+        self.assertEqual(follow_up["operator_action_needed"], "yes")
+        self.assertEqual(result["variant_research_next_identity_ran"], "no")
+
+    def test_autonomous_learning_persists_handoff_before_optional_post_handoff_work(self) -> None:
+        original_runner = autonomous_learning_module.ResearchCycleRunner
+        original_variant_runner = autonomous_learning_module.VariantResearchCycleRunner
+        original_discover = autonomous_learning_module._discover_strategy_profiles
+
+        class _Runner:
+            def __init__(self, *, config=None, usage_ledger=None) -> None:
+                _ = (config, usage_ledger)
+
+            def run(self):
+                return SimpleNamespace(
+                    tick_id="researchcycle-handoff-first",
+                    persisted_tick_run=True,
+                    persistence_error="",
+                    state_snapshot={
+                        "run": {"source": "real_heartbeat"},
+                        "research_cycle": {
+                            "decisions": [],
+                            "research_decisions_written": 0,
+                            "timeframes_used": ["15Min"],
+                            "timeframes_skipped": [],
+                            "live_execution_remains_disabled": True,
+                        },
+                    },
+                )
+
+        class _VariantRunner:
+            def __init__(self, *, config=None, usage_ledger=None) -> None:
+                _ = (config, usage_ledger)
+
+            def run(self, **kwargs):
+                _ = kwargs
+                return {
+                    "promotion_happened": "no",
+                    "next_automatic_research_action": "evaluate_new_failure_diagnosis_variants",
+                    "paper_execution_has_enabled_exact_variant_available": "no",
+                }
+
+        def _raise_after_handoff(**_kwargs):
+            raise RuntimeError("optional post handoff inspection failed")
+
+        autonomous_learning_module.ResearchCycleRunner = _Runner
+        autonomous_learning_module.VariantResearchCycleRunner = _VariantRunner
+        autonomous_learning_module._discover_strategy_profiles = _raise_after_handoff
+        try:
+            context = TickContext(
+                tick_id="tick-handoff-first",
+                started_at=datetime.now().astimezone(),
+                config=SimpleNamespace(research_cycle_enabled=True),
+                usage_ledger=SimpleNamespace(),
+                state={},
+            )
+            result = run_autonomous_learning_cycle(context)
+        finally:
+            autonomous_learning_module.ResearchCycleRunner = original_runner
+            autonomous_learning_module.VariantResearchCycleRunner = original_variant_runner
+            autonomous_learning_module._discover_strategy_profiles = original_discover
+
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result["variant_research_cycle_completed"])
+        self.assertEqual(result["optional_post_handoff_status"], "failed")
+        self.assertIn("optional post handoff inspection failed", result["optional_post_handoff_reason"])
+        heartbeat = context.state["heartbeat"]["autonomous_learning"]
+        self.assertEqual(heartbeat["variant_research_cycle_completed"], True)
 
     def test_forced_one_shot_skips_cleanly_when_research_cycle_already_running(self) -> None:
         original_runner = autonomous_learning_module.ResearchCycleRunner
@@ -236,7 +688,18 @@ class AutonomousLearningTests(unittest.TestCase):
 
             def run(self):
                 raise ResearchCycleAlreadyRunningError(
-                    "Another research cycle is already running; skipping overlapping forced one-shot."
+                    "Another research cycle is already running; skipping overlapping forced one-shot.",
+                    owner_metadata={
+                        "owner_pid": "52915",
+                        "owner_command": "main.py --heartbeat-service --interval-seconds 10",
+                        "owner_research_cycle_id": "researchcycle-live",
+                        "owner_started_at": "2026-06-11T22:27:15+01:00",
+                        "owner_elapsed_seconds": 42.5,
+                        "owner_runtime_phase": "historical_replay_diagnostics",
+                        "owner_db_operation": "list_historical_bars",
+                        "owner_last_progress_at": "2026-06-11T22:27:55+01:00",
+                        "owner_making_progress": "yes",
+                    },
                 )
 
         autonomous_learning_module.ResearchCycleRunner = _BusyRunner
@@ -264,6 +727,294 @@ class AutonomousLearningTests(unittest.TestCase):
         self.assertEqual(result["live_orders_created"], 0)
         self.assertEqual(result["auto_paper_approved"], 0)
         self.assertEqual(result["auto_live_approved"], 0)
+        self.assertEqual(result["lock_owner_pid"], "52915")
+        self.assertEqual(
+            result["lock_owner_command"],
+            "main.py --heartbeat-service --interval-seconds 10",
+        )
+        self.assertEqual(result["lock_owner_research_cycle_id"], "researchcycle-live")
+        self.assertEqual(result["lock_owner_runtime_phase"], "historical_replay_diagnostics")
+        self.assertEqual(result["lock_owner_db_operation"], "list_historical_bars")
+        self.assertEqual(result["lock_owner_making_progress"], "yes")
+
+    def test_autonomous_learning_skips_cleanly_when_variant_cycle_already_running(self) -> None:
+        original_runner = autonomous_learning_module.ResearchCycleRunner
+        original_variant_runner = autonomous_learning_module.VariantResearchCycleRunner
+
+        class _Runner:
+            def __init__(self, *, config=None, usage_ledger=None) -> None:
+                _ = (config, usage_ledger)
+
+            def run(self):
+                return SimpleNamespace(
+                    tick_id="researchcycle-ok",
+                    persisted_tick_run=True,
+                    persistence_error="",
+                    state_snapshot={
+                        "run": {"source": "real_heartbeat"},
+                        "research_cycle": {
+                            "decisions": [],
+                            "research_decisions_written": 0,
+                            "timeframes_used": ["15Min"],
+                            "timeframes_skipped": [],
+                            "live_execution_remains_disabled": True,
+                        },
+                    },
+                )
+
+        class _BusyVariantRunner:
+            def __init__(self, *, config=None, usage_ledger=None) -> None:
+                _ = (config, usage_ledger)
+
+            def run(self):
+                raise VariantResearchCycleAlreadyRunningError(
+                    "Another variant research cycle is already running; skipping overlap."
+                )
+
+        autonomous_learning_module.ResearchCycleRunner = _Runner
+        autonomous_learning_module.VariantResearchCycleRunner = _BusyVariantRunner
+        try:
+            context = TickContext(
+                tick_id="tick-variant-overlap",
+                started_at=datetime.now().astimezone(),
+                config=SimpleNamespace(research_cycle_enabled=True),
+                usage_ledger=SimpleNamespace(latest_real_heartbeat_research_cycle_summary=lambda: {}),
+                state={"diagnostics": {"force_research_cycle": True}},
+            )
+            result = run_autonomous_learning_cycle(context)
+        finally:
+            autonomous_learning_module.ResearchCycleRunner = original_runner
+            autonomous_learning_module.VariantResearchCycleRunner = original_variant_runner
+
+        self.assertEqual(result["status"], "skipped")
+        self.assertFalse(result["triggered"])
+        self.assertEqual(result["research_cycle_skipped_reason"], "variant_research_cycle_already_running")
+
+    def test_autonomous_learning_persists_clean_blocked_result_before_variant_handoff(self) -> None:
+        original_runner = autonomous_learning_module.ResearchCycleRunner
+        recorded_payloads: list[dict[str, object]] = []
+
+        class _BlockedRunner:
+            def __init__(self, *, config=None, usage_ledger=None) -> None:
+                _ = (config, usage_ledger)
+
+            def run(self):
+                raise ResearchCycleRuntimeBlockedError(
+                    "autonomous_forced_one_shot_runtime_phase_iteration_limit_exceeded",
+                    research_cycle_id="researchcycle-blocked",
+                    runtime_phase="historical_replay_diagnostics",
+                    db_operation="list_historical_bars",
+                    elapsed_seconds=121.5,
+                    retry_count=3,
+                    details="deadlock detected while reading historical bars",
+                )
+
+        autonomous_learning_module.ResearchCycleRunner = _BlockedRunner
+        try:
+            context = TickContext(
+                tick_id="tick-blocked",
+                started_at=datetime.now().astimezone(),
+                config=SimpleNamespace(research_cycle_enabled=True),
+                usage_ledger=SimpleNamespace(
+                    record_strategy_variant_evaluation=lambda **kwargs: recorded_payloads.append(kwargs),
+                    latest_runtime_db_diagnostic=lambda: {
+                        "runtime_phase": "historical_replay_diagnostics",
+                        "db_operation": "list_historical_bars",
+                        "retry_count": "3",
+                        "error": "deadlock detected",
+                    },
+                ),
+                state={"diagnostics": {"force_research_cycle": True}},
+            )
+            result = run_autonomous_learning_cycle(context)
+        finally:
+            autonomous_learning_module.ResearchCycleRunner = original_runner
+
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(
+            result["classification_reason"],
+            "autonomous_runtime_blocked_before_variant_handoff",
+        )
+        self.assertEqual(result["research_cycle_id"], "researchcycle-blocked")
+        self.assertEqual(result["runtime_phase"], "historical_replay_diagnostics")
+        self.assertEqual(result["db_operation"], "list_historical_bars")
+        self.assertEqual(result["retry_count"], 3)
+        self.assertEqual(len(recorded_payloads), 1)
+        self.assertEqual(
+            recorded_payloads[0]["raw"]["classification_reason"],
+            "autonomous_runtime_blocked_before_variant_handoff",
+        )
+
+    def test_autonomous_learning_worker_payload_separates_process_and_blocked_job(self) -> None:
+        now = datetime.now().astimezone()
+
+        payload = autonomous_learning_worker_module._completed_status_payload(
+            result={
+                "status": "blocked",
+                "triggered": True,
+                "research_cycle_id": "researchcycle-blocked",
+                "classification_reason": "autonomous_runtime_blocked_before_variant_handoff",
+                "top_blocker": "blocked_before_god_cycle",
+                "blockers": ["blocked_before_god_cycle"],
+            },
+            pid=12345,
+            started_at=now,
+            completed_at=now,
+            parent_tick_id="tick-parent",
+            worker_tick_id="autonomous-worker-test",
+            cycle_origin="launchd_scheduled",
+            log_path=Path("/tmp/autonomous-worker.log"),
+        )
+
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(payload["worker_process_status"], "completed")
+        self.assertEqual(payload["worker_job_status"], "blocked")
+        self.assertEqual(payload["research_cycle_status"], "blocked")
+        self.assertEqual(payload["research_god_cycle_status"], "not_run")
+        self.assertEqual(
+            payload["research_god_cycle_not_run_reason"],
+            "blocked_before_god_cycle",
+        )
+        self.assertEqual(payload["latest_report_path"], "-")
+        self.assertEqual(payload["latest_report_path_reason"], "blocked_before_god_cycle")
+        self.assertEqual(payload["top_blocker"], "blocked_before_god_cycle")
+        self.assertEqual(payload["blockers"], ["blocked_before_god_cycle"])
+
+    def test_heartbeat_handoffs_full_autonomous_learning_worker_before_replay(self) -> None:
+        original_runner = autonomous_learning_module.ResearchCycleRunner
+        original_popen = autonomous_learning_module.subprocess.Popen
+        original_paths_default = autonomous_learning_module.AutonomousLearningWorkerPaths.__dict__["default"]
+        popen_calls: list[dict[str, object]] = []
+
+        class _Runner:
+            def __init__(self, **_kwargs) -> None:
+                pass
+
+            def run(self):
+                raise AssertionError("heartbeat must not run historical replay inline")
+
+        class _FakePopen:
+            def __init__(self, command, cwd=None, stdout=None, stderr=None, start_new_session=False):
+                popen_calls.append(
+                    {
+                        "command": list(command),
+                        "cwd": cwd,
+                        "stdout": stdout,
+                        "stderr": stderr,
+                        "start_new_session": start_new_session,
+                    }
+                )
+                self.pid = 43210
+
+        autonomous_learning_module.ResearchCycleRunner = _Runner
+        autonomous_learning_module.subprocess.Popen = _FakePopen
+        try:
+            with TemporaryDirectory() as temp_dir:
+                paths = autonomous_learning_module.AutonomousLearningWorkerPaths(
+                    root=Path(temp_dir) / "autonomous-worker"
+                )
+                autonomous_learning_module.AutonomousLearningWorkerPaths.default = classmethod(
+                    lambda cls: paths
+                )
+                context = TickContext(
+                    tick_id="tick-async-autonomous",
+                    started_at=datetime.now().astimezone(),
+                    config=SimpleNamespace(
+                        research_cycle_enabled=True,
+                        research_cycle_min_interval_minutes=0,
+                    ),
+                    usage_ledger=SimpleNamespace(
+                        latest_real_heartbeat_research_cycle_summary=lambda: {},
+                    ),
+                    state={},
+                    metadata={
+                        "process_mode": "control_heartbeat_once",
+                        "command_source": "main.py --heartbeat-autonomous-learning-once",
+                    },
+                )
+                result = run_autonomous_learning_cycle(context)
+        finally:
+            autonomous_learning_module.ResearchCycleRunner = original_runner
+            autonomous_learning_module.subprocess.Popen = original_popen
+            autonomous_learning_module.AutonomousLearningWorkerPaths.default = original_paths_default
+
+        self.assertEqual(result["status"], "handoff")
+        self.assertEqual(result["reason"], "autonomous_learning_worker_started")
+        self.assertEqual(result["research_cycle_skipped_reason"], "spawned_as_async_worker")
+        self.assertFalse(result["research_cycle_started"])
+        self.assertEqual(result["autonomous_learning_async"], "yes")
+        self.assertEqual(result["autonomous_learning_worker_status"], "started")
+        self.assertTrue(result["autonomous_learning_worker_started"])
+        self.assertEqual(result["autonomous_learning_worker_pid"], "43210")
+        self.assertEqual(len(popen_calls), 1)
+        command = popen_calls[0]["command"]
+        self.assertIn("app.framework.runtime.autonomous_learning_worker", command)
+        self.assertIn("--parent-tick-id", command)
+        self.assertIn("tick-async-autonomous", command)
+        heartbeat = context.state["heartbeat"]["autonomous_learning"]
+        self.assertEqual(heartbeat["autonomous_learning_async"], "yes")
+        self.assertEqual(heartbeat["autonomous_learning_worker_status"], "started")
+
+    def test_autonomous_learning_worker_skip_if_already_running(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            paths = autonomous_learning_module.AutonomousLearningWorkerPaths(
+                root=Path(temp_dir) / "autonomous-worker"
+            )
+            paths.root.mkdir(parents=True, exist_ok=True)
+            paths.worker_lock_path.write_text(
+                '{"pid": "%s", "status": "started_by_heartbeat"}'
+                % autonomous_learning_module.os.getpid(),
+                encoding="utf-8",
+            )
+
+            result = autonomous_learning_module.start_autonomous_learning_worker_if_idle(
+                parent_tick_id="tick-busy",
+                cycle_origin="launchd_scheduled",
+                force_research_cycle=False,
+                paths=paths,
+            )
+
+        self.assertEqual(result["worker_status"], "already_running")
+        self.assertFalse(result["worker_started"])
+        self.assertEqual(result["worker_pid"], str(autonomous_learning_module.os.getpid()))
+
+    def test_autonomous_learning_worker_recovers_stale_pid_lock(self) -> None:
+        original_popen = autonomous_learning_module.subprocess.Popen
+        popen_calls: list[list[str]] = []
+
+        class _FakePopen:
+            def __init__(self, command, cwd=None, stdout=None, stderr=None, start_new_session=False):
+                _ = (cwd, stdout, stderr, start_new_session)
+                popen_calls.append(list(command))
+                self.pid = 54321
+
+        autonomous_learning_module.subprocess.Popen = _FakePopen
+        try:
+            with TemporaryDirectory() as temp_dir:
+                paths = autonomous_learning_module.AutonomousLearningWorkerPaths(
+                    root=Path(temp_dir) / "autonomous-worker"
+                )
+                paths.root.mkdir(parents=True, exist_ok=True)
+                paths.worker_lock_path.write_text(
+                    '{"pid": "999999999", "status": "started_by_heartbeat"}',
+                    encoding="utf-8",
+                )
+
+                result = autonomous_learning_module.start_autonomous_learning_worker_if_idle(
+                    parent_tick_id="tick-stale",
+                    cycle_origin="launchd_scheduled",
+                    force_research_cycle=False,
+                    paths=paths,
+                )
+        finally:
+            autonomous_learning_module.subprocess.Popen = original_popen
+
+        self.assertEqual(result["worker_status"], "started")
+        self.assertTrue(result["worker_started"])
+        self.assertEqual(result["worker_pid"], "54321")
+        self.assertEqual(result["stale_recovered"], "yes")
+        self.assertEqual(result["stale_pid"], "999999999")
+        self.assertEqual(len(popen_calls), 1)
 
     def test_control_heartbeat_triggers_autonomous_learning_hook(self) -> None:
         calls: list[str] = []
@@ -497,9 +1248,22 @@ class AutonomousLearningTests(unittest.TestCase):
                 return SimpleNamespace(tick_id=run_id)
 
         original_auto_runner = autonomous_learning_module.ResearchCycleRunner
+        original_variant_runner = autonomous_learning_module.VariantResearchCycleRunner
         original_auto_registry = autonomous_learning_module.build_strategy_registry
         original_research_registry = research_cycle_module.build_strategy_registry
+
+        class _NaturalVariantRunner:
+            def __init__(self, *, config=None, usage_ledger=None) -> None:
+                _ = (config, usage_ledger)
+
+            def run(self):
+                return {
+                    "promotion_happened": "no",
+                    "paper_execution_has_enabled_exact_variant": "no",
+                }
+
         autonomous_learning_module.ResearchCycleRunner = _NaturalRunner
+        autonomous_learning_module.VariantResearchCycleRunner = _NaturalVariantRunner
         autonomous_learning_module.build_strategy_registry = lambda: [_FakeStrategy()]
         research_cycle_module.build_strategy_registry = lambda: [_FakeStrategy()]
         try:
@@ -528,6 +1292,7 @@ class AutonomousLearningTests(unittest.TestCase):
             natural_state = natural_row.state_snapshot["research_cycle"]
         finally:
             autonomous_learning_module.ResearchCycleRunner = original_auto_runner
+            autonomous_learning_module.VariantResearchCycleRunner = original_variant_runner
             autonomous_learning_module.build_strategy_registry = original_auto_registry
             research_cycle_module.build_strategy_registry = original_research_registry
             lock_root.cleanup()

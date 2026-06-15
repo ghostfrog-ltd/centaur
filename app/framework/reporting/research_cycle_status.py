@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime
+import json
+from pathlib import Path
 from typing import Any
 
-from app.framework.runtime.settings import RuntimeConfig, load_runtime_config
+from app.framework.runtime.settings import PROJECT_ROOT, RuntimeConfig, load_runtime_config
 from app.framework.storage.usage import UsageLedger
 
 
@@ -16,7 +18,11 @@ class ResearchCycleStatusReport:
         usage_ledger: UsageLedger | None = None,
     ) -> None:
         self.config = config or load_runtime_config()
-        self.usage_ledger = usage_ledger or UsageLedger(config=self.config)
+        self.usage_ledger = usage_ledger or UsageLedger(
+            config=self.config,
+            skip_schema_bootstrap=True,
+            lock_timeout_ms=5_000,
+        )
 
     def render(self) -> str:
         report = self.build_report()
@@ -46,17 +52,85 @@ class ResearchCycleStatusReport:
                     f"research_cycle_parent_process_mode={latest_heartbeat.get('parent_process_mode', '-') or '-'}",
                     f"research_cycle_command_source={latest_heartbeat.get('command_source', '-') or '-'}",
                     f"research_cycle_id={latest_heartbeat.get('research_cycle_id', '-') or '-'}",
+                    f"autonomous_learning_async={latest_heartbeat.get('autonomous_learning_async', '-') or '-'}",
+                    f"autonomous_learning_worker_status={latest_heartbeat.get('autonomous_learning_worker_status', '-') or '-'}",
+                    f"autonomous_learning_worker_process_status={latest_heartbeat.get('autonomous_learning_worker_process_status', '-') or '-'}",
+                    f"autonomous_learning_worker_job_status={latest_heartbeat.get('autonomous_learning_worker_job_status', '-') or '-'}",
+                    f"autonomous_learning_worker_job_status_reason={latest_heartbeat.get('autonomous_learning_worker_job_status_reason', '-') or '-'}",
+                    f"autonomous_learning_worker_research_cycle_status={latest_heartbeat.get('autonomous_learning_worker_research_cycle_status', '-') or '-'}",
+                    f"autonomous_learning_worker_research_cycle_status_reason={latest_heartbeat.get('autonomous_learning_worker_research_cycle_status_reason', '-') or '-'}",
+                    f"autonomous_learning_worker_research_god_cycle_status={latest_heartbeat.get('autonomous_learning_worker_research_god_cycle_status', '-') or '-'}",
+                    f"autonomous_learning_worker_research_god_cycle_not_run_reason={latest_heartbeat.get('autonomous_learning_worker_research_god_cycle_not_run_reason', '-') or '-'}",
+                    f"autonomous_learning_worker_started={'yes' if latest_heartbeat.get('autonomous_learning_worker_started') else 'no'}",
+                    f"autonomous_learning_worker_pid={latest_heartbeat.get('autonomous_learning_worker_pid', '-') or '-'}",
+                    f"autonomous_learning_worker_started_at={latest_heartbeat.get('autonomous_learning_worker_started_at', '-') or '-'}",
+                    f"autonomous_learning_worker_log_path={latest_heartbeat.get('autonomous_learning_worker_log_path', '-') or '-'}",
+                    f"autonomous_learning_worker_latest_report_path={latest_heartbeat.get('autonomous_learning_worker_latest_report_path', '-') or '-'}",
+                    f"autonomous_learning_worker_latest_report_path_reason={latest_heartbeat.get('autonomous_learning_worker_latest_report_path_reason', '-') or '-'}",
+                    f"autonomous_learning_worker_stale_recovered={latest_heartbeat.get('autonomous_learning_worker_stale_recovered', '-') or '-'}",
                     f"research_decisions_written={int(latest_heartbeat.get('research_decisions_written', 0) or 0)}",
                     f"evidence_decisions_count={int(latest_heartbeat.get('usable_decisions_count', 0) or 0)}",
                     f"paper_candidates_created={int(latest_heartbeat.get('paper_candidates_created', 0) or 0)}",
                     f"paper_removal_candidates_created={int(latest_heartbeat.get('paper_removal_candidates_created', 0) or 0)}",
                     f"attention_alerts_resolved={int(latest_heartbeat.get('attention_alerts_resolved', 0) or 0)}",
                     f"attention_alerts_created={int(latest_heartbeat.get('attention_alerts_created', 0) or 0)}",
+                    "variant_research_previous_identity_exhausted="
+                    f"{latest_heartbeat.get('variant_research_previous_identity_exhausted', '-') or '-'}",
+                    "variant_research_next_identity_selected="
+                    f"{latest_heartbeat.get('variant_research_next_identity_selected', '-') or '-'}",
+                    "variant_research_next_identity_ran="
+                    f"{latest_heartbeat.get('variant_research_next_identity_ran', '-') or '-'}",
+                    "variant_research_follow_up_promotion_happened="
+                    f"{latest_heartbeat.get('variant_research_follow_up_promotion_happened', '-') or '-'}",
+                    "variant_research_follow_up_paper_execution_has_enabled_exact_variant="
+                    f"{latest_heartbeat.get('variant_research_follow_up_paper_execution_has_enabled_exact_variant', '-') or '-'}",
+                    f"research_god_cycle_status={latest_heartbeat.get('research_god_cycle_status', '-') or '-'}",
+                    f"research_god_cycle_not_run_reason={latest_heartbeat.get('research_god_cycle_not_run_reason', '-') or '-'}",
+                    f"research_god_cycle_async={latest_heartbeat.get('research_god_cycle_async', '-') or '-'}",
+                    f"research_god_cycle_worker_status={latest_heartbeat.get('research_god_cycle_worker_status', '-') or '-'}",
+                    f"research_god_cycle_worker_started={'yes' if latest_heartbeat.get('research_god_cycle_worker_started') else 'no'}",
+                    f"research_god_cycle_worker_pid={latest_heartbeat.get('research_god_cycle_worker_pid', '-') or '-'}",
+                    f"research_god_cycle_worker_log_path={latest_heartbeat.get('research_god_cycle_worker_log_path', '-') or '-'}",
+                    f"research_god_cycle_max_runtime_minutes={int(latest_heartbeat.get('research_god_cycle_max_runtime_minutes', 0) or 0)}",
+                    f"research_god_cycle_stop_reason={latest_heartbeat.get('research_god_cycle_stop_reason', '-') or '-'}",
+                    f"research_god_cycle_report_artifact_path={latest_heartbeat.get('research_god_cycle_report_artifact_path', '-') or '-'}",
+                    f"research_god_cycle_report_artifact_path_reason={latest_heartbeat.get('research_god_cycle_report_artifact_path_reason', '-') or '-'}",
+                    f"top_blocker={latest_heartbeat.get('top_blocker', '-') or '-'}",
+                    "blockers="
+                    f"{','.join(latest_heartbeat.get('blockers', []) or []) if isinstance(latest_heartbeat.get('blockers', []), list) else latest_heartbeat.get('blockers', '-') or '-'}",
                 ]
             )
             persistence_error = str(latest_heartbeat.get("research_cycle_persistence_error", "") or "")
             if persistence_error:
                 lines.append(f"research_cycle_persistence_error={persistence_error}")
+        worker_status = report.get("latest_autonomous_learning_worker", {}) or {}
+        if worker_status:
+            latest_known_report_path = str(
+                worker_status.get("latest_known_report_path", "")
+                or self._latest_known_research_god_cycle_report_path()
+            )
+            lines.extend(
+                [
+                    f"latest_async_worker_status={worker_status.get('worker_status', worker_status.get('status', '-')) or '-'}",
+                    f"latest_async_worker_process_status={worker_status.get('worker_process_status', '-') or '-'}",
+                    f"latest_async_worker_job_status={worker_status.get('worker_job_status', '-') or '-'}",
+                    f"latest_async_worker_job_status_reason={worker_status.get('worker_job_status_reason', '-') or '-'}",
+                    f"latest_async_worker_pid={worker_status.get('pid', '-') or '-'}",
+                    f"latest_async_worker_started_at={worker_status.get('started_at', '-') or '-'}",
+                    f"latest_async_worker_completed_at={worker_status.get('completed_at', worker_status.get('errored_at', '-')) or '-'}",
+                    f"latest_async_worker_log_path={worker_status.get('log_path', '-') or '-'}",
+                    f"latest_async_worker_research_cycle_status={worker_status.get('research_cycle_status', '-') or '-'}",
+                    f"latest_async_worker_research_cycle_status_reason={worker_status.get('research_cycle_status_reason', '-') or '-'}",
+                    f"latest_async_worker_research_god_cycle_status={worker_status.get('research_god_cycle_status', '-') or '-'}",
+                    f"latest_async_worker_research_god_cycle_not_run_reason={worker_status.get('research_god_cycle_not_run_reason', '-') or '-'}",
+                    f"latest_async_worker_report_path={worker_status.get('latest_report_path', '-') or '-'}",
+                    f"latest_async_worker_report_path_reason={worker_status.get('latest_report_path_reason', '-') or '-'}",
+                    f"latest_async_worker_top_blocker={worker_status.get('top_blocker', '-') or '-'}",
+                    "latest_async_worker_blockers="
+                    f"{','.join(worker_status.get('blockers', []) or []) if isinstance(worker_status.get('blockers', []), list) else worker_status.get('blockers', '-') or '-'}",
+                    f"latest_known_research_god_cycle_report_path={latest_known_report_path or '-'}",
+                ]
+            )
         latest_real_cycle = report.get("latest_real_cycle", {}) or {}
         if latest_real_cycle:
             blockers = ",".join(latest_real_cycle.get("blockers", []) or ["none"])
@@ -105,6 +179,7 @@ class ResearchCycleStatusReport:
     def build_report(self) -> dict[str, Any]:
         latest_real_cycle = self.usage_ledger.latest_real_heartbeat_research_cycle_summary()
         latest_heartbeat = self._latest_heartbeat_autonomous_learning_summary()
+        latest_worker = self._latest_autonomous_learning_worker_status()
         latest_real_cycle_row = self._latest_real_cycle_row()
         real_cycle_analysis = self._analyze_real_cycle(row=latest_real_cycle_row)
         status = "ok" if latest_real_cycle else "not_found"
@@ -116,6 +191,7 @@ class ResearchCycleStatusReport:
             "reason": reason,
             "latest_real_cycle": latest_real_cycle,
             "latest_heartbeat": latest_heartbeat,
+            "latest_autonomous_learning_worker": latest_worker,
             **real_cycle_analysis,
         }
 
@@ -130,12 +206,249 @@ class ResearchCycleStatusReport:
             autonomous = heartbeat.get("autonomous_learning", {})
             if not isinstance(autonomous, dict):
                 continue
-            return {
+            summary = {
                 "heartbeat_tick_id": str(heartbeat.get("tick_id", "") or row.get("tick_id", "")),
                 "started_at": self._fmt_dt(row.get("started_at")),
                 **autonomous,
             }
+            self._normalize_heartbeat_autonomous_learning_summary(summary)
+            return summary
         return {}
+
+    def _normalize_heartbeat_autonomous_learning_summary(self, summary: dict[str, Any]) -> None:
+        worker_status = str(summary.get("autonomous_learning_worker_status", "") or "")
+        if not str(summary.get("autonomous_learning_worker_process_status", "") or "").strip():
+            summary["autonomous_learning_worker_process_status"] = self._worker_process_status(
+                worker_status
+            )
+        if not str(summary.get("autonomous_learning_worker_job_status", "") or "").strip():
+            summary["autonomous_learning_worker_job_status"] = "noop"
+        if not str(summary.get("autonomous_learning_worker_latest_report_path", "") or "").strip():
+            summary["autonomous_learning_worker_latest_report_path"] = "-"
+        if (
+            summary.get("autonomous_learning_worker_latest_report_path") == "-"
+            and not str(
+                summary.get("autonomous_learning_worker_latest_report_path_reason", "") or ""
+            ).strip()
+        ):
+            summary["autonomous_learning_worker_latest_report_path_reason"] = (
+                "no_completed_worker_report_available"
+            )
+
+        raw_god_status = str(summary.get("research_god_cycle_status", "") or "").strip()
+        normalized_god_status = self._normalized_god_cycle_status(raw_god_status)
+        if normalized_god_status == "-":
+            if not bool(summary.get("research_cycle_completed")):
+                normalized_god_status = "not_run"
+            else:
+                normalized_god_status = "-"
+        summary["research_god_cycle_status"] = normalized_god_status
+        if normalized_god_status == "not_run" and not str(
+            summary.get("research_god_cycle_not_run_reason", "") or ""
+        ).strip():
+            summary["research_god_cycle_not_run_reason"] = str(
+                summary.get("research_god_cycle_stop_reason", "")
+                or summary.get("research_cycle_skipped_reason", "")
+                or "research_god_cycle_not_started"
+            )
+        report_path = str(summary.get("research_god_cycle_report_artifact_path", "") or "").strip()
+        summary["research_god_cycle_report_artifact_path"] = report_path or "-"
+        if summary["research_god_cycle_report_artifact_path"] == "-" and not str(
+            summary.get("research_god_cycle_report_artifact_path_reason", "") or ""
+        ).strip():
+            summary["research_god_cycle_report_artifact_path_reason"] = self._missing_report_path_reason(
+                {
+                    "research_god_cycle_status": normalized_god_status,
+                    "research_god_cycle_not_run_reason": summary.get(
+                        "research_god_cycle_not_run_reason", ""
+                    ),
+                    "research_god_cycle_stop_reason": summary.get(
+                        "research_god_cycle_stop_reason", ""
+                    ),
+                }
+            )
+
+    def _latest_autonomous_learning_worker_status(self) -> dict[str, Any]:
+        path = self._autonomous_learning_worker_status_path()
+        if not path.exists():
+            return {}
+        try:
+            decoded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        if not isinstance(decoded, dict):
+            return {}
+        if not str(decoded.get("log_path", "") or "").strip():
+            decoded["log_path"] = str(path.parent / "worker.log")
+        if not str(decoded.get("latest_known_report_path", "") or "").strip():
+            decoded["latest_known_report_path"] = self._latest_known_research_god_cycle_report_path()
+        self._normalize_autonomous_learning_worker_status(decoded)
+        return decoded
+
+    def _normalize_autonomous_learning_worker_status(self, status: dict[str, Any]) -> None:
+        process_status = str(status.get("worker_process_status", "") or "").strip()
+        if not process_status:
+            process_status = self._worker_process_status(str(status.get("worker_status", "") or ""))
+        status["worker_process_status"] = process_status
+
+        legacy_status = str(status.get("status", "") or "").strip()
+        research_cycle_status = str(status.get("research_cycle_status", "") or "").strip()
+        if not research_cycle_status:
+            if legacy_status in {"blocked", "completed", "skipped", "failed"}:
+                research_cycle_status = legacy_status
+            elif legacy_status in {"error"}:
+                research_cycle_status = "failed"
+            elif process_status == "failed":
+                research_cycle_status = "failed"
+        status["research_cycle_status"] = research_cycle_status or "-"
+        if not str(status.get("research_cycle_status_reason", "") or "").strip():
+            if status["research_cycle_status"] == "blocked":
+                status["research_cycle_status_reason"] = str(
+                    status.get("classification_reason", "")
+                    or status.get("reason", "")
+                    or "blocked_before_god_cycle"
+                )
+            elif status["research_cycle_status"] == "failed":
+                status["research_cycle_status_reason"] = str(
+                    status.get("error", "") or status.get("reason", "") or "research_cycle_failed"
+                )
+            elif status["research_cycle_status"] == "skipped":
+                status["research_cycle_status_reason"] = str(
+                    status.get("reason", "") or "research_cycle_skipped"
+                )
+            else:
+                status["research_cycle_status_reason"] = "-"
+
+        god_status = str(status.get("research_god_cycle_status", "") or "").strip()
+        if not god_status or god_status == "-":
+            if status["research_cycle_status"] == "blocked":
+                god_status = "not_run"
+                status["research_god_cycle_not_run_reason"] = str(
+                    status.get("research_god_cycle_not_run_reason", "")
+                    or "blocked_before_god_cycle"
+                )
+            elif status["research_cycle_status"] == "failed":
+                god_status = "not_run"
+                status["research_god_cycle_not_run_reason"] = str(
+                    status.get("research_god_cycle_not_run_reason", "")
+                    or "research_cycle_failed_before_god_cycle"
+                )
+        status["research_god_cycle_status"] = self._normalized_god_cycle_status(god_status)
+        if status["research_god_cycle_status"] == "not_run" and not str(
+            status.get("research_god_cycle_not_run_reason", "") or ""
+        ).strip():
+            status["research_god_cycle_not_run_reason"] = "research_god_cycle_not_started"
+
+        if not str(status.get("worker_job_status", "") or "").strip():
+            status["worker_job_status"] = self._worker_job_status(
+                process_status=status["worker_process_status"],
+                research_cycle_status=status["research_cycle_status"],
+                research_god_cycle_status=status["research_god_cycle_status"],
+            )
+        if not str(status.get("worker_job_status_reason", "") or "").strip():
+            status["worker_job_status_reason"] = str(
+                status.get("research_cycle_status_reason", "") or status["worker_job_status"]
+            )
+
+        report_path = str(status.get("latest_report_path", "") or "").strip()
+        status["latest_report_path"] = report_path or "-"
+        if status["latest_report_path"] == "-" and not str(
+            status.get("latest_report_path_reason", "") or ""
+        ).strip():
+            status["latest_report_path_reason"] = self._missing_report_path_reason(status)
+        elif status["latest_report_path"] != "-" and not str(
+            status.get("latest_report_path_reason", "") or ""
+        ).strip():
+            status["latest_report_path_reason"] = "-"
+
+        blockers = status.get("blockers", [])
+        if status["research_cycle_status"] == "blocked" and not blockers:
+            status["blockers"] = ["blocked_before_god_cycle"]
+        if not str(status.get("top_blocker", "") or "").strip() and status.get("blockers"):
+            status["top_blocker"] = list(status.get("blockers", []) or ["-"])[0]
+
+    def _worker_process_status(self, worker_status: str) -> str:
+        normalized = str(worker_status or "").strip().lower()
+        if normalized in {"started", "running"}:
+            return "running"
+        if normalized in {"completed", "complete"}:
+            return "completed"
+        if normalized in {"failed", "error"}:
+            return "failed"
+        if normalized in {"stale", "stale_lock_recovered"}:
+            return "stale"
+        if normalized == "already_running":
+            return "already_running"
+        return normalized or "-"
+
+    def _worker_job_status(
+        self,
+        *,
+        process_status: str,
+        research_cycle_status: str,
+        research_god_cycle_status: str,
+    ) -> str:
+        if process_status == "failed":
+            return "failed"
+        if process_status in {"running", "already_running", "stale"}:
+            return "noop"
+        if research_cycle_status == "blocked" or research_god_cycle_status == "blocked":
+            return "blocked"
+        if research_cycle_status == "failed" or research_god_cycle_status == "failed":
+            return "failed"
+        if research_cycle_status == "skipped":
+            return "noop"
+        return "completed" if process_status == "completed" else "noop"
+
+    def _normalized_god_cycle_status(self, status: str) -> str:
+        normalized = str(status or "").strip().lower()
+        if normalized in {"started", "started_async", "running", "already_running"}:
+            return "running"
+        if normalized in {"completed", "blocked", "failed", "not_run"}:
+            return normalized
+        if normalized in {"error"}:
+            return "failed"
+        if normalized in {"skipped"}:
+            return "not_run"
+        return normalized or "-"
+
+    def _missing_report_path_reason(self, status: dict[str, Any]) -> str:
+        god_status = str(status.get("research_god_cycle_status", "") or "")
+        if god_status == "not_run":
+            return str(
+                status.get("research_god_cycle_not_run_reason", "")
+                or "research_god_cycle_not_run"
+            )
+        if god_status == "running":
+            return "research_god_cycle_still_running"
+        if god_status == "blocked":
+            return str(
+                status.get("research_god_cycle_stop_reason", "")
+                or "research_god_cycle_blocked_before_report"
+            )
+        if god_status == "failed":
+            return "research_god_cycle_failed_before_report"
+        return "research_god_cycle_report_not_found"
+
+    def _autonomous_learning_worker_status_path(self) -> Path:
+        configured = str(
+            getattr(self.config, "autonomous_learning_worker_status_path", "") or ""
+        ).strip()
+        if configured:
+            return Path(configured)
+        return PROJECT_ROOT / ".runtime" / "autonomous_learning_worker" / "latest_status.json"
+
+    def _latest_known_research_god_cycle_report_path(self) -> str:
+        report_dir = PROJECT_ROOT / "storage" / "reports" / "research_god_cycle"
+        try:
+            matches = sorted(
+                report_dir.glob("research-god-cycle-*.md"),
+                key=lambda path: path.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            return ""
+        return str(matches[0]) if matches else ""
 
     def _latest_real_cycle_row(self) -> dict[str, Any] | None:
         fallback = None
@@ -256,6 +569,13 @@ class ResearchCycleStatusReport:
             return "research_disabled"
         if not bool(latest_heartbeat.get("research_cycle_due")):
             return "not_due_yet"
+        skipped_reason = str(latest_heartbeat.get("research_cycle_skipped_reason", "") or "").strip()
+        if skipped_reason in {
+            "spawned_as_async_worker",
+            "autonomous_learning_worker_already_running",
+            "autonomous_learning_worker_spawn_error",
+        }:
+            return skipped_reason
         if not bool(latest_heartbeat.get("research_cycle_started")):
             return "heartbeat_has_not_called_autonomous_learning"
         source = str(latest_heartbeat.get("research_cycle_source", "") or "")
@@ -263,7 +583,6 @@ class ResearchCycleStatusReport:
             return "wrong_source_tag"
         if str(latest_heartbeat.get("research_cycle_persistence_error", "") or "").strip():
             return "storage_write_failed"
-        skipped_reason = str(latest_heartbeat.get("research_cycle_skipped_reason", "") or "").strip()
         if skipped_reason == "cycle_failed_before_persistence":
             return "cycle_failed_before_persistence"
         if skipped_reason == "wrong_source_tag":

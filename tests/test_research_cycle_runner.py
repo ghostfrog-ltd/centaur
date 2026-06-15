@@ -504,6 +504,272 @@ class ResearchCycleRunnerTests(unittest.TestCase):
         )
         self.assertEqual(diagnostics["strategies_helped_by_isolated_replay"], [])
 
+    def test_normal_research_uses_available_history_instead_of_debug_sized_slice(self) -> None:
+        tz = ZoneInfo("UTC")
+        end_at = datetime(2026, 6, 6, 12, 0, tzinfo=tz)
+        earliest = end_at - timedelta(days=365)
+
+        runner = ResearchCycleRunner(
+            config=self._config(research_replay_timeframe="15Min", historical_replay_default_timeframe="15Min"),
+            usage_ledger=_FakeLedger(),
+            source="real_heartbeat",
+        )
+
+        normal_windows = runner._select_windows(
+            end_at=end_at,
+            earliest_start_at=earliest,
+            eligible_timestamps=100,
+        )
+
+        forced_windows = ResearchCycleRunner(
+            config=self._config(research_replay_timeframe="15Min", historical_replay_default_timeframe="15Min"),
+            usage_ledger=_FakeLedger(),
+            source="real_heartbeat",
+            force_mode=True,
+        )._select_windows(
+            end_at=end_at,
+            earliest_start_at=earliest,
+            eligible_timestamps=100,
+        )
+
+        self.assertEqual(len(normal_windows), 4)
+        self.assertGreaterEqual(
+            (normal_windows[-1].end_at - normal_windows[0].start_at).days,
+            364,
+        )
+        self.assertLessEqual(
+            (forced_windows[-1].end_at - forced_windows[0].start_at).days,
+            5,
+        )
+
+    def test_evaluate_profile_marks_under_tested_when_history_exists_but_cycle_slice_is_tiny(self) -> None:
+        tz = ZoneInfo("UTC")
+        created_at = datetime(2026, 6, 6, 12, 0, tzinfo=tz)
+        runner = ResearchCycleRunner(
+            config=self._config(),
+            usage_ledger=_FakeLedger(),
+            source="real_heartbeat",
+        )
+        plan = research_cycle_module.TimeframePlan(
+            timeframe="1Hour",
+            status="ready",
+            reason="ok",
+            available_symbols=["AVAX/USD"],
+            available_timeframes=["1Hour"],
+            crypto_symbols=("AVAX/USD",),
+            windows=(
+                research_cycle_module.ResearchWindow(
+                    start_at=created_at - timedelta(days=5),
+                    end_at=created_at,
+                ),
+            ),
+            historical_coverage={
+                "earliest_available_historical_bar_at": created_at - timedelta(days=365),
+                "latest_available_historical_bar_at": created_at,
+                "available_row_count": 12000,
+                "available_distinct_bar_days": 365,
+            },
+        )
+
+        decision = runner._evaluate_profile(
+            cycle_id="cycle-1",
+            created_at=created_at,
+            plan=plan,
+            profile=_FakeProfile("mean_reversion.snapback", "snapback", asset_classes=("equity",)),
+            runs=[],
+            skipped_timeframes=[],
+            timeframes_used=["1Hour"],
+        )
+
+        self.assertEqual(decision["evidence_status"], "under_tested_not_data_missing")
+        self.assertEqual(
+            decision["next_automatic_research_action"],
+            "run_wider_replay_using_available_history",
+        )
+
+    def test_evaluate_profile_marks_data_gap_when_matching_history_is_missing(self) -> None:
+        tz = ZoneInfo("UTC")
+        created_at = datetime(2026, 6, 6, 12, 0, tzinfo=tz)
+        runner = ResearchCycleRunner(
+            config=self._config(),
+            usage_ledger=_FakeLedger(),
+            source="real_heartbeat",
+        )
+        plan = research_cycle_module.TimeframePlan(
+            timeframe="1Hour",
+            status="ready",
+            reason="ok",
+            available_symbols=[],
+            available_timeframes=["1Hour"],
+            windows=tuple(),
+            historical_coverage={
+                "available_row_count": 0,
+                "available_distinct_bar_days": 0,
+            },
+        )
+
+        decision = runner._evaluate_profile(
+            cycle_id="cycle-2",
+            created_at=created_at,
+            plan=plan,
+            profile=_FakeProfile("mean_reversion.snapback", "snapback", asset_classes=("equity",)),
+            runs=[],
+            skipped_timeframes=[],
+            timeframes_used=["1Hour"],
+        )
+
+        self.assertEqual(decision["evidence_status"], "data_gap")
+
+    def test_build_research_decisions_filters_crypto_profiles_to_crypto_symbols_only(self) -> None:
+        runner = ResearchCycleRunner.__new__(ResearchCycleRunner)
+        runner.config = SimpleNamespace(
+            research_min_proposals=1,
+            research_min_windows=1,
+            research_min_net_return_pct=0.2,
+            research_min_net_win_rate=0.55,
+            include_backtest_evidence_in_paper_fitness=False,
+            include_backtest_evidence_in_live_fitness=False,
+            simulated_crypto_fee_bps=15.0,
+            simulated_crypto_slippage_bps=5.0,
+            simulated_crypto_spread_bps=10.0,
+        )
+        runner._research_profiles = lambda: [
+            _FakeProfile("crypto_momentum.trend", "trend", asset_classes=("crypto",)),
+            _FakeProfile("crypto_pullback.downside_reversal_watch", "downside_reversal_watch", asset_classes=("crypto",)),
+            _FakeProfile("crypto_research.range_breakout", "range_breakout", asset_classes=("crypto",)),
+            _FakeProfile("crypto_research.dip_rebound", "dip_rebound", asset_classes=("crypto",)),
+        ]
+        runner._replay_proposals = lambda run: list(run.get("proposals", []))
+        runner._replay_outcomes = lambda run: list(run.get("outcomes", []))
+        runner._mean = lambda values: sum(values) / len(values) if values else 0.0
+        runner._numeric_values = lambda rows, key: [float(item.get(key, 0.0) or 0.0) for item in rows]
+        runner._win_rate = lambda rows: 1.0 if rows else 0.0
+        runner._estimated_cost_pct = lambda asset_class: 0.1 if asset_class == "crypto" else 0.05
+        created_at = datetime.now().astimezone().replace(microsecond=0)
+        plan = research_cycle_module.TimeframePlan(
+            timeframe="15Min",
+            status="ready",
+            reason="ok",
+            available_symbols=["AAPL", "BTC/USD", "SOL/USD"],
+            available_timeframes=["15Min"],
+            bucket_id="crypto/15Min",
+            asset_class="crypto",
+            equity_symbols=("AAPL",),
+            crypto_symbols=("BTC/USD", "SOL/USD"),
+            windows=(
+                research_cycle_module.ResearchWindow(
+                    start_at=created_at - timedelta(days=5),
+                    end_at=created_at,
+                ),
+            ),
+            historical_coverage={
+                "earliest_available_historical_bar_at": created_at - timedelta(days=365),
+                "latest_available_historical_bar_at": created_at,
+                "available_row_count": 5000,
+                "available_distinct_bar_days": 365,
+            },
+        )
+        run = {
+            "candidates_evaluated": 4,
+            "proposals": [
+                {"strategy_id": "crypto_momentum.trend", "profile_id": "trend", "symbol": "BTC/USD"},
+                {"strategy_id": "crypto_pullback.downside_reversal_watch", "profile_id": "downside_reversal_watch", "symbol": "SOL/USD"},
+                {"strategy_id": "crypto_research.range_breakout", "profile_id": "range_breakout", "symbol": "BTC/USD"},
+                {"strategy_id": "crypto_research.dip_rebound", "profile_id": "dip_rebound", "symbol": "SOL/USD"},
+            ],
+            "outcomes": [
+                {"strategy_id": "crypto_momentum.trend", "profile_id": "trend", "symbol": "BTC/USD", "realized_return_pct": 0.4, "max_adverse_excursion_pct": -0.1},
+                {"strategy_id": "crypto_pullback.downside_reversal_watch", "profile_id": "downside_reversal_watch", "symbol": "SOL/USD", "realized_return_pct": 0.3, "max_adverse_excursion_pct": -0.2},
+                {"strategy_id": "crypto_research.range_breakout", "profile_id": "range_breakout", "symbol": "BTC/USD", "realized_return_pct": 0.25, "max_adverse_excursion_pct": -0.1},
+                {"strategy_id": "crypto_research.dip_rebound", "profile_id": "dip_rebound", "symbol": "SOL/USD", "realized_return_pct": 0.2, "max_adverse_excursion_pct": -0.1},
+            ],
+        }
+
+        decisions = runner._build_research_decisions(
+            cycle_id="researchcycle-crypto-only",
+            created_at=created_at,
+            plans=[plan],
+            replay_runs_by_timeframe={"15Min": [run]},
+        )
+
+        self.assertEqual(len(decisions), 4)
+        for decision in decisions:
+            self.assertTrue(decision["strategy_id"].startswith("crypto_"))
+            self.assertEqual(decision["asset_class"], "crypto")
+            self.assertEqual(decision["asset_class_resolved"], "crypto")
+            self.assertEqual(decision["tested_symbols_source"], "plan_asset_class_filtered")
+            self.assertTrue(all("/USD" in symbol for symbol in decision["tested_symbols"]))
+            self.assertNotIn("AAPL", decision["tested_symbols"])
+
+    def test_tiny_replay_slice_cannot_become_paper_candidate_before_wider_evidence(self) -> None:
+        tz = ZoneInfo("UTC")
+        created_at = datetime(2026, 6, 6, 12, 0, tzinfo=tz)
+        runner = ResearchCycleRunner(
+            config=self._config(research_min_proposals=10),
+            usage_ledger=_FakeLedger(),
+            source="real_heartbeat",
+        )
+        plan = research_cycle_module.TimeframePlan(
+            timeframe="1Hour",
+            status="ready",
+            reason="ok",
+            available_symbols=["AVAX/USD"],
+            available_timeframes=["1Hour"],
+            crypto_symbols=("AVAX/USD",),
+            windows=(
+                research_cycle_module.ResearchWindow(
+                    start_at=created_at - timedelta(days=5),
+                    end_at=created_at,
+                ),
+            ),
+            historical_coverage={
+                "earliest_available_historical_bar_at": created_at - timedelta(days=365),
+                "latest_available_historical_bar_at": created_at,
+                "available_row_count": 12000,
+                "available_distinct_bar_days": 365,
+            },
+        )
+        runs = [
+            {
+                "candidates_evaluated": 20,
+                "replay_proposals": [
+                    {
+                        "strategy_id": "mean_reversion.snapback",
+                        "profile_id": "snapback",
+                        "symbol": "AVAX/USD",
+                    }
+                ]
+                * 12,
+                "replay_outcomes": [
+                    {
+                        "strategy_id": "mean_reversion.snapback",
+                        "profile_id": "snapback",
+                        "symbol": "AVAX/USD",
+                        "realized_return_pct": 1.2,
+                        "max_adverse_excursion_pct": -0.2,
+                    }
+                ]
+                * 12,
+            }
+        ]
+
+        decision = runner._evaluate_profile(
+            cycle_id="cycle-3",
+            created_at=created_at,
+            plan=plan,
+            profile=_FakeProfile("mean_reversion.snapback", "snapback", asset_classes=("equity",)),
+            runs=runs,
+            skipped_timeframes=[],
+            timeframes_used=["1Hour"],
+        )
+
+        self.assertEqual(decision["recommendation"], "research_only")
+        self.assertTrue(decision["paper_path_blocked"])
+        self.assertEqual(
+            decision["next_automatic_research_action"],
+            "run_wider_replay_using_available_history",
+        )
+
     def test_write_mode_calls_existing_historical_backfill_path(self) -> None:
         original_backfill_runner = research_cycle_module.HistoricalBackfillRunner
         calls: list[dict[str, object]] = []
@@ -1001,6 +1267,48 @@ class ResearchCycleRunnerTests(unittest.TestCase):
         finally:
             research_cycle_module.build_strategy_registry = original_registry_builder
 
+    def test_forced_one_shot_defers_optional_reporting_until_after_variant_handoff_boundary(self) -> None:
+        original_registry_builder = research_cycle_module.build_strategy_registry
+        research_cycle_module.build_strategy_registry = lambda: [_FakeStrategy()]
+        try:
+            ledger = _FakeLedger()
+            runner = ResearchCycleRunner(
+                config=self._config(),
+                usage_ledger=ledger,
+                source="real_heartbeat",
+                parent_tick_id="heartbeat-1",
+                force_mode=True,
+            )
+            runner.bars_report = SimpleNamespace(build_report=self._bars_report)
+            runner.replay_runner = SimpleNamespace(
+                run=lambda **kwargs: self._replay_run([], **kwargs)
+            )
+            summary_calls: list[str] = []
+            comparison_calls: list[int] = []
+            runner.summary_report = SimpleNamespace(
+                build_report=lambda replay_run_id: summary_calls.append(replay_run_id) or {}
+            )
+            runner.comparison_report = SimpleNamespace(
+                build_report=lambda replay_limit: comparison_calls.append(replay_limit) or {}
+            )
+
+            report = runner.run()
+
+            self.assertEqual(report.status, "ok")
+            self.assertEqual(summary_calls, [])
+            self.assertEqual(comparison_calls, [])
+            snapshot = report.state_snapshot["research_cycle"]
+            self.assertEqual(
+                snapshot["comparison"].get("status"),
+                "deferred",
+            )
+            self.assertEqual(
+                snapshot["comparison"].get("reason"),
+                "forced_one_shot_prioritises_variant_handoff_before_optional_reporting",
+            )
+        finally:
+            research_cycle_module.build_strategy_registry = original_registry_builder
+
     def test_research_cycle_resolves_previous_no_usable_decisions_alert_when_later_cycle_succeeds(self) -> None:
         original_registry_builder = research_cycle_module.build_strategy_registry
         research_cycle_module.build_strategy_registry = lambda: [_FakeStrategy()]
@@ -1423,6 +1731,30 @@ class StartupDeadlockHardeningTests(unittest.TestCase):
 
         self.assertEqual(len(attempts), 1)
 
+    def test_bootstrap_lock_timeout_allows_existing_schema_verification(self) -> None:
+        ledger = UsageLedger.__new__(UsageLedger)
+        diagnostics: list[dict[str, object]] = []
+
+        def _attempt() -> None:
+            raise RuntimeError("canceling statement due to lock timeout")
+
+        verification_calls: list[str] = []
+        ledger._ensure_postgres_schema_once = _attempt  # type: ignore[method-assign]
+        ledger._verify_postgres_startup_without_bootstrap = lambda: verification_calls.append("verified")  # type: ignore[method-assign]
+        ledger._is_postgres_bootstrap_lock_timeout = lambda exc: "lock timeout" in str(exc).lower()  # type: ignore[method-assign]
+        ledger._is_postgres_deadlock_error = lambda exc: True  # type: ignore[method-assign]
+        ledger._log_startup_db_diagnostic = lambda **kwargs: diagnostics.append(kwargs)  # type: ignore[method-assign]
+
+        ledger._ensure_postgres_schema()
+
+        self.assertEqual(verification_calls, ["verified"])
+        self.assertTrue(
+            any(
+                item.get("transaction_boundary") == "lock_timeout_verified_existing_schema"
+                for item in diagnostics
+            )
+        )
+
     def test_deadlock_during_latest_bars_read_is_retried(self) -> None:
         ledger = UsageLedger.__new__(UsageLedger)
         attempts: list[str] = []
@@ -1494,6 +1826,67 @@ class StartupDeadlockHardeningTests(unittest.TestCase):
             usage_module.sleep = original_sleep
 
         self.assertEqual(len(attempts), 3)
+
+    def test_forced_one_shot_runtime_phase_iteration_limit_fails_cleanly(self) -> None:
+        ledger = UsageLedger.__new__(UsageLedger)
+        diagnostics: list[dict[str, object]] = []
+        ledger.config = SimpleNamespace(
+            postgres_read_retry_max_attempts=3,
+            autonomous_runtime_phase_max_iterations=2,
+            forced_one_shot_research_max_runtime_seconds=120,
+        )
+        ledger._runtime_phase_invocations = {}
+        ledger._forced_one_shot_runtime_started_at = usage_module.monotonic()
+        ledger._latest_runtime_db_diagnostic_fields = {}
+        ledger._is_postgres_deadlock_error = lambda exc: False  # type: ignore[method-assign]
+        ledger._log_runtime_db_diagnostic = lambda **kwargs: diagnostics.append(kwargs)  # type: ignore[method-assign]
+
+        original = os.environ.get("CENTAUR_CURRENT_PROCESS_IS_FORCED_ONE_SHOT")
+        os.environ["CENTAUR_CURRENT_PROCESS_IS_FORCED_ONE_SHOT"] = "yes"
+        try:
+            ledger._run_postgres_read_with_deadlock_retry(
+                startup_phase="runtime_historical_bar_read",
+                runtime_phase="historical_replay_diagnostics",
+                db_operation="list_historical_bars",
+                db_table="market_data_historical_bars",
+                query_purpose="replay_window_selection_and_freshness_diagnostics",
+                transaction_boundary="transaction_open",
+                operation=lambda: {"ok": True},
+                research_cycle_id_if_known="researchcycle-test",
+            )
+            ledger._run_postgres_read_with_deadlock_retry(
+                startup_phase="runtime_historical_bar_read",
+                runtime_phase="historical_replay_diagnostics",
+                db_operation="list_historical_bars",
+                db_table="market_data_historical_bars",
+                query_purpose="replay_window_selection_and_freshness_diagnostics",
+                transaction_boundary="transaction_open",
+                operation=lambda: {"ok": True},
+                research_cycle_id_if_known="researchcycle-test",
+            )
+            with self.assertRaises(usage_module.RuntimeDatabaseReadBlockedError) as raised:
+                ledger._run_postgres_read_with_deadlock_retry(
+                    startup_phase="runtime_historical_bar_read",
+                    runtime_phase="historical_replay_diagnostics",
+                    db_operation="list_historical_bars",
+                    db_table="market_data_historical_bars",
+                    query_purpose="replay_window_selection_and_freshness_diagnostics",
+                    transaction_boundary="transaction_open",
+                    operation=lambda: {"ok": True},
+                    research_cycle_id_if_known="researchcycle-test",
+                )
+        finally:
+            if original is None:
+                os.environ.pop("CENTAUR_CURRENT_PROCESS_IS_FORCED_ONE_SHOT", None)
+            else:
+                os.environ["CENTAUR_CURRENT_PROCESS_IS_FORCED_ONE_SHOT"] = original
+
+        self.assertEqual(
+            str(raised.exception),
+            "autonomous_forced_one_shot_runtime_phase_iteration_limit_exceeded",
+        )
+        self.assertEqual(raised.exception.runtime_phase, "historical_replay_diagnostics")
+        self.assertEqual(raised.exception.db_operation, "list_historical_bars")
 
     def test_non_deadlock_read_errors_are_not_swallowed(self) -> None:
         ledger = UsageLedger.__new__(UsageLedger)

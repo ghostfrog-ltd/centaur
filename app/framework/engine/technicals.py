@@ -74,6 +74,8 @@ def compute_volatility_breakout_context(
         "atr_pct_20": None,
         "current_price": None,
         "current_volume": None,
+        "vwap": None,
+        "vwap_source": "",
         "volume_ratio_20": None,
         "breakout_margin_pct_20": None,
         "price_trigger_20": False,
@@ -92,6 +94,14 @@ def compute_volatility_breakout_context(
     lookback_rows = ordered[-(lookback_periods + 1) : -1]
     current_price = _to_float(current_bar.get("close_price"))
     current_volume = _to_float(current_bar.get("volume"))
+    stored_vwap = _to_float(current_bar.get("vwap"))
+    computed_vwap = _session_vwap(ordered)
+    vwap = stored_vwap if stored_vwap is not None else computed_vwap
+    vwap_source = (
+        "stored"
+        if stored_vwap is not None
+        else ("computed_session_typical_price_volume" if computed_vwap is not None else "")
+    )
     breakout_high = _max_value(lookback_rows, "high_price")
     avg_volume = _average_value(lookback_rows, "volume")
     atr_value = _average_true_range(lookback_rows)
@@ -121,6 +131,8 @@ def compute_volatility_breakout_context(
             "atr_pct_20": atr_pct,
             "current_price": current_price,
             "current_volume": current_volume,
+            "vwap": vwap,
+            "vwap_source": vwap_source,
             "volume_ratio_20": volume_ratio,
             "breakout_margin_pct_20": breakout_margin_pct,
             "price_trigger_20": bool(
@@ -133,6 +145,33 @@ def compute_volatility_breakout_context(
         }
     )
     return result
+
+
+def _session_vwap(rows: list[dict[str, Any]]) -> float | None:
+    if not rows:
+        return None
+    current_timestamp = _bar_sort_key(rows[-1])
+    if current_timestamp is None:
+        return None
+    current_session = current_timestamp.date()
+    numerator = 0.0
+    denominator = 0.0
+    for row in rows:
+        timestamp = _bar_sort_key(row)
+        if timestamp is None or timestamp.date() != current_session:
+            continue
+        high = _to_float(row.get("high_price"))
+        low = _to_float(row.get("low_price"))
+        close = _to_float(row.get("close_price"))
+        volume = _to_float(row.get("volume"))
+        if high is None or low is None or close is None or volume in (None, 0):
+            continue
+        typical_price = (high + low + close) / 3.0
+        numerator += typical_price * volume
+        denominator += volume
+    if denominator <= 0:
+        return None
+    return round(numerator / denominator, 8)
 
 
 def _average_true_range(rows: list[dict[str, Any]]) -> float | None:

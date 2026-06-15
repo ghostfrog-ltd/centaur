@@ -24,10 +24,16 @@ from app.framework.reporting.evidence_report import EvidenceReport
 from app.framework.reporting.generated_candidate_state_report import (
     GeneratedCandidateStateReport,
 )
+from app.framework.reporting.generated_candidate_replay_coverage import (
+    GeneratedCandidateReplayCoverageReport,
+)
 from app.framework.reporting.historical_bars_status import HistoricalBarsStatusReport
 from app.framework.reporting.historical_coverage_report import HistoricalCoverageReport
 from app.framework.reporting.historical_replay_coverage import HistoricalReplayCoverageReport
 from app.framework.reporting.holding_window_advisor import HoldingWindowAdvisor
+from app.framework.reporting.momentum_breakout_replay_funnel import (
+    MomentumBreakoutReplayFunnelReport,
+)
 from app.framework.reporting.overnight_giveback_report import OvernightGivebackReport
 from app.framework.reporting.operator_summary import OperatorSummaryReport
 from app.framework.reporting.paper_exit_review import PaperExitReview
@@ -45,7 +51,12 @@ from app.framework.reporting.research_cycle_last_comparison import (
     ResearchCycleLastComparisonReport,
 )
 from app.framework.reporting.research_autopilot import ResearchAutopilotRunner
+from app.framework.reporting.research_god_cycle import ResearchGodCycleRunner
 from app.framework.reporting.research_expansion_planner import ResearchExpansionPlannerReport
+from app.framework.reporting.research_profile_branch import (
+    ResearchProfileBranchOptions,
+    ResearchProfileBranchRunner,
+)
 from app.framework.reporting.real_learning_proof import RealLearningProofReport
 from app.framework.reporting.research_proof_vs_real import ResearchProofVsRealReport
 from app.framework.reporting.replay_summary import ReplayComparisonReport, ReplaySummaryReport
@@ -73,7 +84,7 @@ from app.framework.reporting.outcome_recording_status import OutcomeRecordingSta
 from app.framework.reporting.paper_candidate_decision_report import (
     PaperCandidateDecisionReport,
 )
-from app.framework.reporting.paper_canary import PaperCanaryReport
+from app.framework.reporting.promotion_blocker_report import PromotionBlockerReport
 from app.framework.reporting.replay_dataset_preparation import ReplayDatasetPreparationReport
 from app.framework.reporting.specific_replay_cache_precompute import (
     SpecificReplayCachePrecomputeReport,
@@ -84,6 +95,10 @@ from app.framework.reporting.signal_generation_diagnosis import (
 from app.framework.reporting.bounded_dip_rebound_precompute import (
     BoundedDipReboundPrecomputeReport,
 )
+from app.framework.reporting.candidate_paper_readiness import CandidatePaperReadinessReport
+from app.framework.reporting.candidate_slot_replay import CandidateSlotReplayReport
+from app.framework.reporting.centaur_ai_context import CentaurAIContextReport
+from app.framework.reporting.variant_research_cycle import VariantResearchCycleRunner
 from app.framework.runtime.control import ControlPipelineRunner
 from app.framework.runtime.email import SmtpEmailClient
 from app.framework.runtime.settings import load_runtime_config
@@ -155,6 +170,21 @@ def parse_args() -> argparse.Namespace:
         "--replay-comparison",
         action="store_true",
         help="Show a read-only comparison across multiple persisted historical replay runs.",
+    )
+    parser.add_argument(
+        "--momentum-breakout-replay-funnel",
+        action="store_true",
+        help="Read-only diagnostic funnel for momentum.volatility_breakout replay attrition.",
+    )
+    parser.add_argument(
+        "--momentum-breakout-sensitivity-sweep",
+        action="store_true",
+        help="Read-only parameter sensitivity sweep for momentum.volatility_breakout replay filters.",
+    )
+    parser.add_argument(
+        "--persist-momentum-breakout-sweep-rejection",
+        action="store_true",
+        help="Persist completed negative momentum.volatility_breakout sensitivity sweep evidence as rejected/parked research-only state.",
     )
     parser.add_argument(
         "--research-cycle",
@@ -359,19 +389,29 @@ def parse_args() -> argparse.Namespace:
         help="Show a read-only decision report for whether any strategy is currently allowed to paper trade.",
     )
     parser.add_argument(
-        "--paper-canary-start",
+        "--candidate-paper-readiness",
         action="store_true",
-        help="Manually activate operator-approved paper canary mode for a single strategy/profile/timeframe.",
+        help="Show a read-only exact-variant paper readiness report before manual paper approval.",
     )
     parser.add_argument(
-        "--paper-canary-status",
+        "--promotion-blocker-report",
         action="store_true",
-        help="Show the current paper canary activation state, limits, and recent activity.",
+        help="Show one read-only report listing every current candidate, its hard promotion gates, and the next unblock action.",
+    )
+    parser.add_argument(
+        "--variant-research-cycle",
+        action="store_true",
+        help="Run research, update variant scores, and flip the single enabled variant when evidence wins.",
     )
     parser.add_argument(
         "--paper-candidate-audit",
         action="store_true",
         help="Run a read-only audit for a replay-only paper-candidate strategy variant without approving paper or enabling live.",
+    )
+    parser.add_argument(
+        "--candidate-slot-replay-report",
+        action="store_true",
+        help="Run a research-only exact-variant replay and fixed-slot account profitability report.",
     )
     parser.add_argument(
         "--diagnose-next-best-strategy",
@@ -382,6 +422,26 @@ def parse_args() -> argparse.Namespace:
         "--research-autopilot",
         action="store_true",
         help="Run a bounded research-only autopilot that executes only allowlisted next research commands and stops before any paper or live action.",
+    )
+    parser.add_argument(
+        "--research-god-cycle",
+        action="store_true",
+        help="Run the reusable full safe research loop and send/save a human operator report without changing paper/live gates.",
+    )
+    parser.add_argument(
+        "--research-profile-branch",
+        action="store_true",
+        help="Run a focused research-only mutation branch for one strategy/profile/timeframe without approving paper/live.",
+    )
+    parser.add_argument(
+        "--research-profile-branch-param-report",
+        action="store_true",
+        help="Show accepted branch CLI args and supported consumed params for one strategy/profile/timeframe without running replay.",
+    )
+    parser.add_argument(
+        "--show-params-only",
+        action="store_true",
+        help="With --research-profile-branch, show the param report instead of running replay.",
     )
     parser.add_argument(
         "--research-expansion-planner",
@@ -397,6 +457,11 @@ def parse_args() -> argparse.Namespace:
         "--generated-candidate-state-report",
         action="store_true",
         help="Show a read-only trace of persisted generated research candidates and whether the portfolio planner currently treats them as actionable.",
+    )
+    parser.add_argument(
+        "--generated-candidate-replay-coverage-report",
+        action="store_true",
+        help="Prove whether generated candidates used full available history/universe or a bounded variant-research slice.",
     )
     parser.add_argument(
         "--signal-generation-diagnosis",
@@ -494,6 +559,17 @@ def parse_args() -> argparse.Namespace:
         help="Run a read-only PostgreSQL runtime diagnostics report without printing secrets.",
     )
     parser.add_argument(
+        "--centaur-ai-context",
+        action="store_true",
+        help="Generate the pasteable Centaur AI context markdown and JSON reports without trading or changing approvals.",
+    )
+    parser.add_argument(
+        "--lane",
+        choices=("current", "paper", "live", "both"),
+        default="current",
+        help="Reporting focus for --centaur-ai-context; distinct from CENTAUR_MODE runtime environment.",
+    )
+    parser.add_argument(
         "--trading212-instruments",
         action="store_true",
         help="Fetch Trading 212 instrument metadata and report UK symbol/ticker readiness.",
@@ -574,12 +650,6 @@ def parse_args() -> argparse.Namespace:
         help="Reason for auditable rejection or manual promotion notes.",
     )
     parser.add_argument(
-        "--operator-override",
-        type=str,
-        default="",
-        help="Required explicit operator approval note for manual paper canary execution.",
-    )
-    parser.add_argument(
         "--event-id",
         type=str,
         default="",
@@ -637,6 +707,71 @@ def parse_args() -> argparse.Namespace:
         help="Historical backfill lookback window in years for dedicated multi-timeframe equity backfills.",
     )
     parser.add_argument(
+        "--lookback-years",
+        type=int,
+        default=3,
+        help="Lookback window in years for --candidate-slot-replay-report.",
+    )
+    parser.add_argument(
+        "--starting-bankroll",
+        type=float,
+        default=100.0,
+        help="Starting bankroll in USD for --candidate-slot-replay-report.",
+    )
+    parser.add_argument(
+        "--slot-size",
+        type=float,
+        default=10.0,
+        help="Fixed per-trade slot size in USD for --candidate-slot-replay-report.",
+    )
+    parser.add_argument(
+        "--max-slots",
+        type=int,
+        default=10,
+        help="Maximum fixed slots for --candidate-slot-replay-report.",
+    )
+    parser.add_argument(
+        "--slot-count-sweep",
+        type=str,
+        default="",
+        help="Optional comma-separated what-if slot counts for --candidate-slot-replay-report.",
+    )
+    parser.add_argument(
+        "--compound-slots",
+        action="store_true",
+        help="Report-only mode that unlocks an additional slot per realised slot-size profit.",
+    )
+    parser.add_argument(
+        "--max-compound-slots",
+        type=int,
+        default=100,
+        help="Cap for report-only compounded slots.",
+    )
+    parser.add_argument(
+        "--stop-loss-pct",
+        type=float,
+        default=None,
+        help="Report-only stop-loss decimal ratio override for --candidate-slot-replay-report.",
+    )
+    parser.add_argument(
+        "--profit-target-pct",
+        type=float,
+        default=None,
+        help="Report-only profit-target decimal ratio override for --candidate-slot-replay-report.",
+    )
+    parser.add_argument(
+        "--target-multiple",
+        type=float,
+        default=None,
+        help="Report-only target multiple override for --candidate-slot-replay-report.",
+    )
+    parser.add_argument(
+        "--holding-window-minutes",
+        type=int,
+        default=None,
+        help="Report-only holding window override for --candidate-slot-replay-report.",
+    )
+    parser.add_argument(
         "--symbols-from-strategies",
         action="store_true",
         help="Use the current equity strategy universe / discovery_equity_symbols for dedicated Alpaca equity backfill.",
@@ -679,8 +814,84 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-steps",
         type=int,
+        default=None,
+        help="Maximum research steps. Defaults to 3 for --research-autopilot and 50 for --research-god-cycle.",
+    )
+    parser.add_argument(
+        "--max-runtime-minutes",
+        type=int,
+        default=None,
+        help="Maximum research runtime in minutes for --research-god-cycle or --research-profile-branch.",
+    )
+    parser.add_argument(
+        "--max-generations",
+        type=int,
+        default=50,
+        help="Maximum research-only branch generations for --research-profile-branch.",
+    )
+    parser.add_argument(
+        "--children-per-generation",
+        type=int,
+        default=10,
+        help="Maximum child mutations to create per --research-profile-branch generation.",
+    )
+    parser.add_argument(
+        "--patience-generations",
+        type=int,
         default=3,
-        help="Maximum research autopilot steps. Required to be greater than zero for --research-autopilot.",
+        help="Stop --research-profile-branch after this many generations without enough improvement.",
+    )
+    parser.add_argument(
+        "--min-improvement-score",
+        type=float,
+        default=0.01,
+        help="Minimum score improvement required for --research-profile-branch continuation.",
+    )
+    parser.add_argument(
+        "--min-net-return-improvement",
+        type=float,
+        default=0.0,
+        help="Optional minimum net-return improvement required for --research-profile-branch continuation.",
+    )
+    parser.add_argument(
+        "--min-win-rate-improvement",
+        type=float,
+        default=0.0,
+        help="Optional minimum win-rate improvement required for --research-profile-branch continuation.",
+    )
+    parser.add_argument(
+        "--set-param",
+        action="append",
+        default=[],
+        help="Research-only branch param override as key=value. May be repeated; only supported consumed params are accepted.",
+    )
+    parser.add_argument(
+        "--param-json",
+        type=str,
+        default="",
+        help="Research-only branch param overrides as a JSON object; only supported consumed params are accepted.",
+    )
+    parser.add_argument(
+        "--idea-batch-size",
+        type=int,
+        default=5,
+        help="Number of generated research-only strategy ideas to preflight and queue when the current pool has no viable candidate.",
+    )
+    parser.add_argument(
+        "--max-generated-ideas",
+        type=int,
+        default=25,
+        help="Maximum generated research-only strategy ideas to consider in one God Cycle generation pass.",
+    )
+    parser.add_argument(
+        "--no-notify",
+        action="store_true",
+        help="Suppress email and Slack delivery for --research-god-cycle.",
+    )
+    parser.add_argument(
+        "--notify-test",
+        action="store_true",
+        help="Force --research-god-cycle notification delivery for testing configured email and Slack channels.",
     )
     parser.add_argument(
         "--replay-start-at",
@@ -710,6 +921,45 @@ def parse_args() -> argparse.Namespace:
         "--dry-run",
         action="store_true",
         help="Process the selected one-shot command without persisting replay evidence.",
+    )
+    parser.add_argument(
+        "--smoke-mode",
+        action="store_true",
+        help="Apply an aggressive bounded-runtime preset for supported research-only commands.",
+    )
+    parser.add_argument(
+        "--existing-data-only",
+        action="store_true",
+        help="Use only already-stored historical data for supported research-only commands.",
+    )
+    parser.add_argument(
+        "--skip-coverage-scan",
+        action="store_true",
+        help="Skip the historical coverage ranking scan and use the bounded configured symbol list directly.",
+    )
+    parser.add_argument(
+        "--max-symbols",
+        type=int,
+        default=0,
+        help="Bound supported research-only commands to at most this many symbols. Use 0 for the configured default.",
+    )
+    parser.add_argument(
+        "--max-variants",
+        type=int,
+        default=0,
+        help="Bound supported variant research commands to at most this many total variants, including baseline. Use 0 for the configured default.",
+    )
+    parser.add_argument(
+        "--max-replay-days",
+        type=int,
+        default=0,
+        help="Bound supported replay-backed research commands to at most this many replay days. Use 0 for the configured default.",
+    )
+    parser.add_argument(
+        "--max-runtime-seconds",
+        type=int,
+        default=0,
+        help="Bound supported research-only commands to at most this many runtime seconds. Use 0 for the configured default.",
     )
     parser.add_argument(
         "--execute",
@@ -754,6 +1004,42 @@ def _print_operator_report(*, reporter_factory, args: argparse.Namespace) -> Non
             )
 
 
+def _parse_branch_param_overrides(args: argparse.Namespace) -> dict[str, object]:
+    overrides: dict[str, object] = {}
+    if str(args.param_json or "").strip():
+        parsed = json.loads(str(args.param_json))
+        if not isinstance(parsed, dict):
+            raise ValueError("--param-json must be a JSON object")
+        overrides.update(parsed)
+    for item in list(args.set_param or []):
+        text = str(item or "").strip()
+        if "=" not in text:
+            raise ValueError(f"--set-param must be key=value, got: {text}")
+        key, raw_value = text.split("=", 1)
+        key = key.strip()
+        raw_value = raw_value.strip()
+        if not key:
+            raise ValueError("--set-param key cannot be empty")
+        try:
+            if "." not in raw_value:
+                overrides[key] = int(raw_value)
+            else:
+                overrides[key] = float(raw_value)
+        except ValueError:
+            overrides[key] = raw_value
+    return overrides
+
+
+def _parse_int_csv(value: str) -> list[int]:
+    items: list[int] = []
+    for raw_item in str(value or "").split(","):
+        text = raw_item.strip()
+        if not text:
+            continue
+        items.append(int(text))
+    return items
+
+
 def main() -> None:
     args = parse_args()
     if args.base_strategy:
@@ -795,6 +1081,8 @@ def main() -> None:
             record = reporter.approve_paper(
                 strategy_id=args.strategy_id,
                 profile_id=args.profile_id,
+                timeframe=args.timeframe,
+                variant_id=args.variant_id,
                 max_paper_notional_usd=args.max_paper_notional,
                 max_open_trades=args.max_open_trades,
                 cooldown_minutes=args.cooldown_minutes,
@@ -867,6 +1155,13 @@ def main() -> None:
             base_strategy_id=args.strategy_id,
             profile_id=profile_id,
             timeframe=args.timeframe or "15Min",
+            max_symbols=args.max_symbols or None,
+            max_variants=args.max_variants or None,
+            max_replay_days=args.max_replay_days or None,
+            max_runtime_seconds=args.max_runtime_seconds or None,
+            smoke_mode=bool(args.smoke_mode),
+            existing_data_only=bool(args.existing_data_only),
+            skip_coverage_scan=bool(args.skip_coverage_scan),
         )
         if args.json:
             print(json.dumps(result, default=str, indent=2), flush=True)
@@ -898,6 +1193,24 @@ def main() -> None:
                 f" | best_variant_drawdown={result.get('best_variant_drawdown', '') if result.get('best_variant_drawdown') is not None else '-'}\n"
                 f"runtime_status={result.get('runtime_status', 'completed')}"
                 f" | runtime_blocker={result.get('runtime_blocker', '') or '-'}\n"
+                f"full_history_replay_requested={result.get('full_history_replay_requested', '') or '-'}"
+                f" | full_available_history_used={result.get('full_available_history_used', '') or '-'}"
+                f" | coverage_status={result.get('coverage_status', '') or '-'}\n"
+                f"coverage_unproven_reason={result.get('coverage_unproven_reason', '') or '-'}\n"
+                f"zero_outcome_reason={result.get('zero_outcome_reason', '') or '-'}\n"
+                f"required_features={','.join(str(item.get('feature', '') or '') for item in (result.get('feature_parity_check', {}) or {}).get('required_features', []) if str(item.get('feature', '') or '')) or '-'}\n"
+                f"available_features={','.join((result.get('feature_parity_check', {}) or {}).get('available_features', []) or []) or '-'}"
+                f" | missing_features={','.join((result.get('feature_parity_check', {}) or {}).get('missing_features', []) or []) or '-'}"
+                f" | missing_features_caused_zero_setups={(result.get('feature_parity_check', {}) or {}).get('missing_features_caused_zero_setups', '-')}\n"
+                f"signal_funnel=bars_loaded:{(result.get('signal_funnel', {}) or {}).get('bars_loaded', 0)}"
+                f",feature_rows_available:{(result.get('signal_funnel', {}) or {}).get('feature_rows_available', 0)}"
+                f",initial_wick_liquidation_condition:{(result.get('signal_funnel', {}) or {}).get('initial_wick_liquidation_condition', 0)}"
+                f",reclaim_condition:{(result.get('signal_funnel', {}) or {}).get('reclaim_condition', 0)}"
+                f",volume_vwap_atr_filters:{(result.get('signal_funnel', {}) or {}).get('volume_vwap_atr_filters', 0)}"
+                f",final_replay_candidates:{(result.get('signal_funnel', {}) or {}).get('final_replay_candidates', 0)}"
+                f",first_zero_stage:{(result.get('signal_funnel', {}) or {}).get('first_zero_stage', '-') or '-'}\n"
+                f"initial_condition_distribution={json.dumps((result.get('signal_funnel', {}) or {}).get('initial_condition_distribution', {}), sort_keys=True, default=str)}\n"
+                f"filter_stage_follow_on_research={json.dumps(result.get('filter_stage_follow_on_research', {}) or {}, sort_keys=True, default=str)}\n"
                 f"next_required_action={result.get('next_required_action', '') or '-'}\n"
                 f"next_recommended_command={result.get('next_recommended_command', '') or '.venv-mac/bin/python main.py --strategy-portfolio-research-planner'}\n"
                 "Research-only. No paper or live approval has been changed.",
@@ -1017,6 +1330,61 @@ def main() -> None:
             )
         return
 
+    if args.candidate_slot_replay_report:
+        reporter = CandidateSlotReplayReport()
+        profile_id = args.profile_id or "snapback"
+        try:
+            report_kwargs = {
+                "base_strategy_id": args.strategy_id,
+                "profile_id": profile_id,
+                "timeframe": args.timeframe or "1Hour",
+                "variant_id": args.variant_id,
+                "lookback_years": args.lookback_years or 3,
+                "starting_bankroll": args.starting_bankroll,
+                "slot_size": args.slot_size,
+                "max_slots": args.max_slots,
+                "slot_count_sweep": _parse_int_csv(args.slot_count_sweep),
+                "compound_slots": bool(args.compound_slots),
+                "max_compound_slots": args.max_compound_slots,
+                "stop_loss_pct": args.stop_loss_pct,
+                "profit_target_pct": args.profit_target_pct,
+                "target_multiple": args.target_multiple,
+                "holding_window_minutes": args.holding_window_minutes,
+            }
+            if args.json:
+                print(
+                    json.dumps(
+                        reporter.build_report(**report_kwargs),
+                        default=str,
+                        indent=2,
+                    ),
+                    flush=True,
+                )
+            else:
+                print(reporter.render(**report_kwargs), flush=True)
+        except ValueError as exc:
+            print(
+                "Candidate Slot Replay Report Refused\n"
+                f"reason={str(exc)}\n"
+                "research_only=yes | paper_trading_allowed=no | live_trading_allowed=no",
+                flush=True,
+            )
+        return
+
+    if args.candidate_paper_readiness:
+        reporter = CandidatePaperReadinessReport()
+        report_kwargs = {
+            "strategy_id": args.strategy_id,
+            "profile_id": args.profile_id,
+            "timeframe": args.timeframe or "1Hour",
+            "variant_id": args.variant_id,
+        }
+        if args.json:
+            print(json.dumps(reporter.build_report(**report_kwargs), default=str, indent=2), flush=True)
+        else:
+            print(reporter.render(**report_kwargs), flush=True)
+        return
+
     if args.paper_candidate_decision_report:
         _print_operator_report(
             reporter_factory=PaperCandidateDecisionReport,
@@ -1024,26 +1392,59 @@ def main() -> None:
         )
         return
 
-    if args.paper_canary_start:
-        reporter = PaperCanaryReport()
-        state = reporter.start(
-            strategy_id=args.strategy_id,
-            profile_id=args.profile_id or "snapback",
-            timeframe=args.timeframe or "1Hour",
-            operator_override=args.operator_override,
+    if args.promotion_blocker_report:
+        _print_operator_report(
+            reporter_factory=PromotionBlockerReport,
+            args=args,
         )
-        if args.json:
-            print(json.dumps(state, default=str, indent=2), flush=True)
-        else:
-            print(reporter.render(report=reporter.build_report()), flush=True)
         return
 
-    if args.paper_canary_status:
-        reporter = PaperCanaryReport()
+    if args.variant_research_cycle:
+        runner = VariantResearchCycleRunner()
+        report = runner.run(
+            base_strategy_id=args.strategy_id,
+            profile_id=args.profile_id,
+            timeframe=args.timeframe,
+            max_symbols=args.max_symbols or None,
+            max_variants=args.max_variants or None,
+            max_replay_days=args.max_replay_days or None,
+            max_runtime_seconds=args.max_runtime_seconds or None,
+            smoke_mode=bool(args.smoke_mode),
+            existing_data_only=bool(args.existing_data_only),
+            skip_coverage_scan=bool(args.skip_coverage_scan),
+        )
         if args.json:
-            print(json.dumps(reporter.build_report(), default=str, indent=2), flush=True)
+            print(json.dumps(report, default=str, indent=2), flush=True)
         else:
-            print(reporter.render(), flush=True)
+            print(runner.render(report), flush=True)
+        return
+
+    if args.research_profile_branch or args.research_profile_branch_param_report:
+        runner = ResearchProfileBranchRunner()
+        options = ResearchProfileBranchOptions(
+            base_strategy_id=args.strategy_id,
+            profile_id=args.profile_id or "snapback",
+            timeframe=args.timeframe or "15Min",
+            max_generations=args.max_generations or 50,
+            children_per_generation=args.children_per_generation if args.children_per_generation is not None else 10,
+            patience_generations=args.patience_generations or 3,
+            min_improvement_score=args.min_improvement_score if args.min_improvement_score is not None else 0.01,
+            min_net_return_improvement=args.min_net_return_improvement or 0.0,
+            min_win_rate_improvement=args.min_win_rate_improvement or 0.0,
+            max_runtime_minutes=args.max_runtime_minutes or 240,
+            max_symbols=args.max_symbols or None,
+            param_overrides=_parse_branch_param_overrides(args),
+        )
+        if args.research_profile_branch_param_report or args.show_params_only:
+            report = runner.build_param_report(options)
+            render = runner.render_param_report
+        else:
+            report = runner.run(options)
+            render = runner.render
+        if args.json:
+            print(json.dumps(report, default=str, indent=2), flush=True)
+        else:
+            print(render(report), flush=True)
         return
 
     if args.symbol_subset_stability_report:
@@ -1187,7 +1588,24 @@ def main() -> None:
 
     if args.research_autopilot:
         runner = ResearchAutopilotRunner()
-        report = runner.run(max_steps=args.max_steps)
+        report = runner.run(max_steps=args.max_steps or 3)
+        if args.json:
+            print(json.dumps(report, default=str, indent=2), flush=True)
+        else:
+            print(runner.render(report=report), flush=True)
+        return
+
+    if args.research_god_cycle:
+        runner = ResearchGodCycleRunner()
+        report = runner.run(
+            max_steps=args.max_steps or 50,
+            max_runtime_minutes=args.max_runtime_minutes or 60,
+            dry_run=bool(args.dry_run),
+            no_notify=bool(args.no_notify),
+            notify_test=bool(args.notify_test),
+            idea_batch_size=args.idea_batch_size or 5,
+            max_generated_ideas=args.max_generated_ideas or 25,
+        )
         if args.json:
             print(json.dumps(report, default=str, indent=2), flush=True)
         else:
@@ -1196,7 +1614,10 @@ def main() -> None:
 
     if args.research_expansion_planner or args.generate_new_strategy_family_research_only:
         _print_operator_report(
-            reporter_factory=ResearchExpansionPlannerReport,
+            reporter_factory=lambda: ResearchExpansionPlannerReport(
+                idea_batch_size=args.idea_batch_size or 5,
+                max_generated_ideas=args.max_generated_ideas or 25,
+            ),
             args=args,
         )
         return
@@ -1204,6 +1625,13 @@ def main() -> None:
     if args.generated_candidate_state_report:
         _print_operator_report(
             reporter_factory=GeneratedCandidateStateReport,
+            args=args,
+        )
+        return
+
+    if args.generated_candidate_replay_coverage_report:
+        _print_operator_report(
+            reporter_factory=GeneratedCandidateReplayCoverageReport,
             args=args,
         )
         return
@@ -1352,6 +1780,32 @@ def main() -> None:
         print(reporter.render(reporter.build_report()), flush=True)
         return
 
+    if args.centaur_ai_context:
+        stderr_buffer = io.StringIO()
+        stderr_target = sys.stderr if args.verbose else stderr_buffer
+        with contextlib.redirect_stderr(stderr_target):
+            result = CentaurAIContextReport(lane=args.lane).write_latest()
+        print(
+            "Centaur AI Context Report\n"
+            f"markdown_path={result['markdown_path']}\n"
+            f"json_path={result['json_path']}\n"
+            f"generated_at={result['generated_at']}\n"
+            f"selected_lane={result['selected_lane']}\n"
+            f"primary_explained_lane={result['primary_explained_lane']}",
+            flush=True,
+        )
+        if not args.verbose:
+            diagnostics = [
+                line for line in stderr_buffer.getvalue().splitlines()
+                if str(line or "").strip()
+            ]
+            if diagnostics:
+                print(
+                    f"diagnostics_suppressed={len(diagnostics)} (rerun with --verbose for DB details)",
+                    flush=True,
+                )
+        return
+
     if args.trading212_instruments:
         print(Trading212InstrumentReport().render(), flush=True)
         return
@@ -1483,6 +1937,54 @@ def main() -> None:
     if args.replay_comparison:
         report = ReplayComparisonReport()
         print(report.render(replay_limit=max(1, args.replay_limit)), flush=True)
+        return
+
+    if args.momentum_breakout_replay_funnel:
+        report = MomentumBreakoutReplayFunnelReport()
+        built = report.build_report(
+            days=args.days if args.days > 0 else None,
+            timeframe=args.timeframe or "15Min",
+            start_at=_parse_datetime_argument(args.replay_start_at),
+            end_at=_parse_datetime_argument(args.replay_end_at),
+            symbols=_parse_csv_argument(args.equity_symbols or args.symbols),
+            max_timestamps=args.max_replay_timestamps if args.max_replay_timestamps > 0 else None,
+        )
+        if args.json:
+            print(json.dumps(built, default=str, indent=2), flush=True)
+        else:
+            print(report.render(report=built), flush=True)
+        return
+
+    if args.momentum_breakout_sensitivity_sweep:
+        report = MomentumBreakoutReplayFunnelReport()
+        built = report.build_sensitivity_report(
+            days=args.days if args.days > 0 else 365,
+            timeframe=args.timeframe or "15Min",
+            start_at=_parse_datetime_argument(args.replay_start_at),
+            end_at=_parse_datetime_argument(args.replay_end_at),
+            symbols=_parse_csv_argument(args.equity_symbols or args.symbols),
+            max_timestamps=args.max_replay_timestamps if args.max_replay_timestamps > 0 else None,
+        )
+        if args.json:
+            print(json.dumps(built, default=str, indent=2), flush=True)
+        else:
+            print(report.render_sensitivity(report=built), flush=True)
+        return
+
+    if args.persist_momentum_breakout_sweep_rejection:
+        report = MomentumBreakoutReplayFunnelReport()
+        built = report.persist_sensitivity_rejection(
+            days=args.days if args.days > 0 else 365,
+            timeframe=args.timeframe or "15Min",
+            start_at=_parse_datetime_argument(args.replay_start_at),
+            end_at=_parse_datetime_argument(args.replay_end_at),
+            symbols=_parse_csv_argument(args.equity_symbols or args.symbols),
+            max_timestamps=args.max_replay_timestamps if args.max_replay_timestamps > 0 else None,
+        )
+        if args.json:
+            print(json.dumps(built, default=str, indent=2), flush=True)
+        else:
+            print(report.render_persisted_sensitivity_rejection(report=built), flush=True)
         return
 
     if args.research_cycle:
@@ -1658,7 +2160,11 @@ def _parse_datetime_argument(value: str) -> datetime | None:
 
 def _run_heartbeat_autonomous_learning_once(*, force_research_cycle: bool = False) -> str:
     config = load_runtime_config()
-    ledger = UsageLedger(config=config)
+    ledger = UsageLedger(
+        config=config,
+        skip_schema_bootstrap=True,
+        lock_timeout_ms=1_000,
+    )
     runner = ControlPipelineRunner(
         config=config,
         usage_ledger=ledger,

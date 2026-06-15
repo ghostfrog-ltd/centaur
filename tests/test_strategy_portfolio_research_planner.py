@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime
 from io import StringIO
 import json
 import os
@@ -227,6 +228,163 @@ class StrategyPortfolioResearchPlannerTests(unittest.TestCase):
         self.assertEqual(built["next_safe_operator_action"], "generate_new_research_candidates")
         self.assertEqual(built["next_check_command"], ".venv-mac/bin/python main.py --research-expansion-planner")
 
+    def test_rejected_full_history_identity_is_parked_and_not_selected_again(self) -> None:
+        evaluated_at = datetime.now().astimezone().replace(microsecond=0)
+        planner = _planner(
+            selected_identity=("momentum.balanced", "balanced", "1Hour"),
+            decisions=[
+                _decision(
+                    "mean_reversion.snapback",
+                    "snapback",
+                    "15Min",
+                    outcomes_recorded=18,
+                    net_avg=0.12,
+                    win_rate=0.57,
+                ),
+                _decision(
+                    "momentum.balanced",
+                    "balanced",
+                    "1Hour",
+                    outcomes_recorded=64,
+                    net_avg=-1.24,
+                    win_rate=0.41,
+                    evaluated_at=evaluated_at,
+                    sample_size_status="sufficient",
+                    recommendation="rejected_research",
+                    blocker_reasons_json=["net_return_below_threshold", "win_rate_below_threshold"],
+                    raw_json={
+                        "small_subset_test_reason": "full_available_history_tested",
+                        "sample_size_status": "sufficient",
+                        "recommendation": "rejected_research",
+                        "blocker_reasons": ["net_return_below_threshold", "win_rate_below_threshold"],
+                    },
+                ),
+            ],
+            variant_reports={
+                ("mean_reversion.snapback", "snapback", "15Min"): _variant_report(
+                    sample_size=18,
+                    net_return_after_costs=0.12,
+                    win_rate=0.57,
+                    variants=[],
+                ),
+                ("momentum.balanced", "balanced", "1Hour"): _variant_report(
+                    sample_size=64,
+                    net_return_after_costs=-1.24,
+                    win_rate=0.41,
+                    variants=[],
+                ),
+            },
+            planner_reports={
+                ("mean_reversion.snapback", "snapback", "15Min"): {
+                    "selected_experiment_type": "validate_symbol_subset_stability",
+                    "proposed_next_command": ".venv-mac/bin/python main.py --strategy-research-planner --base-strategy mean_reversion.snapback --profile-id snapback --timeframe 15Min",
+                    "reason": "Still under test.",
+                },
+                ("momentum.balanced", "balanced", "1Hour"): {
+                    "selected_experiment_type": "retire_or_deprioritise_strategy",
+                    "proposed_next_command": ".venv-mac/bin/python main.py --strategy-loss-diagnosis --base-strategy momentum.balanced --profile-id balanced",
+                    "reason": "No edge remains.",
+                },
+            },
+        )
+
+        built = planner.build_report()
+        rows = {
+            (item["base_strategy_id"], item["profile_id"], item["timeframe"]): item
+            for item in built["ranked_strategies"]
+        }
+        exhausted = rows[("momentum.balanced", "balanced", "1Hour")]
+        self.assertEqual(exhausted["research_status"], "exhausted")
+        self.assertTrue(exhausted["parked_until"])
+        self.assertEqual(
+            built["selected_next_strategy"]["base_strategy_id"],
+            "mean_reversion.snapback",
+        )
+        diagnostics = built["next_actionable_research_candidate_diagnostics"]["ranked_alternatives_considered"]
+        balanced_diag = next(item for item in diagnostics if item["candidate_key"] == "momentum.balanced/balanced/1Hour")
+        self.assertEqual(balanced_diag["rejection_reason"], "research_status_exhausted")
+
+    def test_all_variants_in_family_exhausted_moves_to_other_family(self) -> None:
+        evaluated_at = datetime.now().astimezone().replace(microsecond=0)
+        planner = _planner(
+            definitions=[
+                {"base_strategy_id": "crypto_research.range_breakout", "profile_id": "range_breakout", "timeframe": "15Min"},
+                {"base_strategy_id": "crypto_research.range_breakout", "profile_id": "range_breakout_wide_signal", "timeframe": "1Hour"},
+                {"base_strategy_id": "mean_reversion.snapback", "profile_id": "snapback", "timeframe": "15Min"},
+            ],
+            decisions=[
+                _decision(
+                    "crypto_research.range_breakout",
+                    "range_breakout",
+                    "15Min",
+                    outcomes_recorded=45,
+                    net_avg=-0.9,
+                    win_rate=0.31,
+                    evaluated_at=evaluated_at,
+                    sample_size_status="sufficient",
+                    recommendation="rejected_research",
+                    blocker_reasons_json=["net_return_below_threshold", "win_rate_below_threshold"],
+                    raw_json={
+                        "small_subset_test_reason": "full_available_history_tested",
+                        "sample_size_status": "sufficient",
+                        "recommendation": "rejected_research",
+                        "blocker_reasons": ["net_return_below_threshold", "win_rate_below_threshold"],
+                    },
+                ),
+                _decision(
+                    "crypto_research.range_breakout",
+                    "range_breakout_wide_signal",
+                    "1Hour",
+                    outcomes_recorded=52,
+                    net_avg=-0.7,
+                    win_rate=0.29,
+                    evaluated_at=evaluated_at,
+                    sample_size_status="sufficient",
+                    recommendation="rejected_research",
+                    blocker_reasons_json=["net_return_below_threshold", "win_rate_below_threshold"],
+                    raw_json={
+                        "small_subset_test_reason": "full_available_history_tested",
+                        "sample_size_status": "sufficient",
+                        "recommendation": "rejected_research",
+                        "blocker_reasons": ["net_return_below_threshold", "win_rate_below_threshold"],
+                    },
+                ),
+                _decision(
+                    "mean_reversion.snapback",
+                    "snapback",
+                    "15Min",
+                    outcomes_recorded=14,
+                    net_avg=0.08,
+                    win_rate=0.55,
+                ),
+            ],
+            variant_reports={
+                ("crypto_research.range_breakout", "range_breakout", "15Min"): _variant_report(sample_size=45, net_return_after_costs=-0.9, win_rate=0.31, variants=[]),
+                ("crypto_research.range_breakout", "range_breakout_wide_signal", "1Hour"): _variant_report(sample_size=52, net_return_after_costs=-0.7, win_rate=0.29, variants=[]),
+                ("mean_reversion.snapback", "snapback", "15Min"): _variant_report(sample_size=14, net_return_after_costs=0.08, win_rate=0.55, variants=[]),
+            },
+            planner_reports={
+                ("crypto_research.range_breakout", "range_breakout", "15Min"): {"selected_experiment_type": "retire_or_deprioritise_strategy", "proposed_next_command": "", "reason": "No edge."},
+                ("crypto_research.range_breakout", "range_breakout_wide_signal", "1Hour"): {"selected_experiment_type": "retire_or_deprioritise_strategy", "proposed_next_command": "", "reason": "No edge."},
+                ("mean_reversion.snapback", "snapback", "15Min"): {"selected_experiment_type": "validate_symbol_subset_stability", "proposed_next_command": "", "reason": "Still viable."},
+            },
+        )
+
+        built = planner.build_report()
+        family_summary = {
+            item["strategy_family_id"]: item
+            for item in built["strategy_family_summary"]
+        }
+        self.assertEqual(family_summary["crypto_research.range_breakout"]["exhausted"], 2)
+        self.assertEqual(
+            family_summary["crypto_research.range_breakout"]["next_action"],
+            "move_to_another_strategy_family",
+        )
+        self.assertEqual(
+            built["selected_next_strategy"]["base_strategy_id"],
+            "mean_reversion.snapback",
+        )
+
     def test_generated_research_candidate_definition_becomes_next_actionable_candidate(self) -> None:
         planner = _planner(
             selected_identity=("crypto_research.range_breakout", "range_breakout_wide_signal", "15Min"),
@@ -303,12 +461,13 @@ class StrategyPortfolioResearchPlannerTests(unittest.TestCase):
                     "profile_id": "liquidation_wick_reclaim_confirmed",
                     "timeframe": "15Min",
                     "generation_reason": "research_expansion_candidate",
-                    "evaluation_status": "pending",
+                    "evaluation_status": "queued_for_research",
                     "params_json": {
                         "__research_candidate_metadata__": {
                             "source_profile_id": "liquidation_wick_reclaim",
                             "candidate_id": "generated.crypto_research.liquidation_wick_reclaim.liquidation_wick_reclaim_confirmed.15Min.v1",
                             "generated_at": "2026-06-10T10:00:00+00:00",
+                            "status": "queued_for_research",
                         },
                         "min_flush_pct": 1.15,
                         "holding_window_minutes": 180,
@@ -347,8 +506,584 @@ class StrategyPortfolioResearchPlannerTests(unittest.TestCase):
         self.assertEqual(built["research_universe_status"], "active_current_strategy_set")
         self.assertEqual(built["selected_next_strategy"]["base_strategy_id"], "crypto_research.liquidation_wick_reclaim")
         self.assertEqual(built["selected_next_strategy"]["profile_id"], "liquidation_wick_reclaim_confirmed")
+        self.assertEqual(built["next_actionable_research_candidate"]["lifecycle_status"], "generated_not_evaluated")
         self.assertEqual(built["next_portfolio_action"], "run_generated_variant_research")
         self.assertIn("liquidation_wick_reclaim_confirmed", built["next_actionable_research_command"])
+
+    def test_generated_candidate_needing_full_history_replay_outranks_stale_zero_sample_evidence(self) -> None:
+        planner = _planner(
+            selected_identity=("crypto_research.range_breakout", "range_breakout_native_continuation_cdbbc26283", "15Min"),
+            definitions=[
+                {
+                    "variant_id": "generated.crypto_research.range_breakout.range_breakout_native_continuation_cdbbc26283.15Min.v1",
+                    "base_strategy_id": "crypto_research.range_breakout",
+                    "profile_id": "range_breakout_native_continuation_cdbbc26283",
+                    "timeframe": "15Min",
+                    "generation_reason": "research_expansion_candidate",
+                    "evaluation_status": "needs_full_history_replay",
+                    "latest_evaluation_at": "2026-06-10T10:05:00+00:00",
+                    "params_json": {
+                        "__research_candidate_metadata__": {
+                            "source_profile_id": "range_breakout",
+                            "candidate_id": "generated.crypto_research.range_breakout.range_breakout_native_continuation_cdbbc26283.15Min.v1",
+                            "generated_at": "2026-06-10T10:00:00+00:00",
+                            "status": "queued_for_research",
+                        },
+                        "min_movement_pct": 0.12,
+                        "min_volume_ratio": 1.25,
+                    },
+                    "notes": "{}",
+                },
+                {"base_strategy_id": "mean_reversion.snapback", "profile_id": "snapback", "timeframe": "15Min"},
+            ],
+            decisions=[
+                _decision("mean_reversion.snapback", "snapback", "15Min", outcomes_recorded=60, net_avg=-0.9, win_rate=0.4),
+            ],
+            variant_reports={
+                ("crypto_research.range_breakout", "range_breakout_native_continuation_cdbbc26283", "15Min"): _variant_report(
+                    sample_size=0,
+                    net_return_after_costs=0.0,
+                    win_rate=0.0,
+                    variants=[],
+                    variants_generated=0,
+                    variants_evaluated=0,
+                ),
+                ("mean_reversion.snapback", "snapback", "15Min"): _variant_report(sample_size=60, net_return_after_costs=-0.9, win_rate=0.4, variants=[]),
+            },
+            planner_reports={
+                ("crypto_research.range_breakout", "range_breakout_native_continuation_cdbbc26283", "15Min"): {},
+                ("mean_reversion.snapback", "snapback", "15Min"): {
+                    "selected_experiment_type": "retire_or_deprioritise_strategy",
+                    "proposed_next_command": "",
+                    "reason": "No edge is visible.",
+                },
+            },
+            evaluations=[
+                _evaluation(
+                    "crypto_research.range_breakout",
+                    "range_breakout_native_continuation_cdbbc26283",
+                    "15Min",
+                    variant_id="stale-zero-sample-replay",
+                    evaluated_at="2026-06-10T10:15:00+00:00",
+                    raw_json={"diagnostics": {"outcomes_recorded": 0}},
+                )
+            ],
+        )
+
+        built = planner.build_report()
+
+        self.assertEqual(built["next_portfolio_action"], "run_generated_variant_research")
+        self.assertEqual(
+            built["next_actionable_research_candidate"]["profile_id"],
+            "range_breakout_native_continuation_cdbbc26283",
+        )
+        self.assertEqual(built["next_actionable_research_candidate"]["lifecycle_status"], "needs_full_history_replay")
+        self.assertIn("range_breakout_native_continuation_cdbbc26283", built["next_actionable_research_command"])
+        diagnostics = built["next_actionable_research_candidate_diagnostics"]["ranked_alternatives_considered"]
+        self.assertEqual(diagnostics[0]["rejection_reason"], "")
+
+    def test_near_miss_generated_candidate_outranks_queued_generated_and_older_rejection(self) -> None:
+        near_miss_id = "generated.mean_reversion.snapback.snapback_generated_equity_6ac8a2d355.1Hour.v1"
+        near_miss_metadata = {
+            "candidate_id": near_miss_id,
+            "source_profile_id": "snapback",
+            "generated_at": "2026-06-12T10:00:00+00:00",
+            "status": "near_miss_research_candidate",
+            "lifecycle_status": "near_miss_research_candidate",
+            "research_status": "near_miss_research_candidate",
+            "near_miss_diagnostics": {
+                "sample_size": 1500,
+                "net_return_after_costs": 0.11,
+                "win_rate": 0.52,
+                "full_available_history_used": "yes",
+            },
+            "sample_size": 1500,
+            "net_return_after_costs": 0.11,
+            "win_rate": 0.52,
+            "follow_on_recommended_command": (
+                ".venv-mac/bin/python main.py --variant-research-cycle "
+                "--base-strategy mean_reversion.snapback "
+                "--profile-id snapback_generated_equity_6ac8a2d355 --timeframe 1Hour"
+            ),
+            "paper_trading_allowed": "no",
+            "promotion_policy_state": "unchanged",
+        }
+        planner = _planner(
+            selected_identity=("mean_reversion.snapback", "snapback_generated_equity_6ac8a2d355", "1Hour"),
+            definitions=[
+                {
+                    "variant_id": near_miss_id,
+                    "base_strategy_id": "mean_reversion.snapback",
+                    "profile_id": "snapback_generated_equity_6ac8a2d355",
+                    "timeframe": "1Hour",
+                    "generation_reason": "research_expansion_candidate",
+                    "evaluation_status": "evaluated",
+                    "latest_evaluation_at": "2026-06-12T10:05:00+00:00",
+                    "params_json": {
+                        "__research_candidate_metadata__": near_miss_metadata,
+                        "min_discovery_score": 1.2,
+                        "min_volume_ratio": 1.3,
+                    },
+                    "notes": json.dumps(near_miss_metadata),
+                },
+                {
+                    "variant_id": "generated.mean_reversion.snapback.snapback_generated_equity_6ac8a2d355.1Hour.rejected",
+                    "base_strategy_id": "mean_reversion.snapback",
+                    "profile_id": "snapback_generated_equity_6ac8a2d355",
+                    "timeframe": "1Hour",
+                    "generation_reason": "research_expansion_candidate",
+                    "evaluation_status": "rejected_generated_idea",
+                    "latest_evaluation_at": "2026-06-11T10:05:00+00:00",
+                    "params_json": {
+                        "__research_candidate_metadata__": {
+                            "candidate_id": "generated.mean_reversion.snapback.snapback_generated_equity_6ac8a2d355.1Hour.rejected",
+                            "status": "rejected_generated_idea",
+                            "lifecycle_status": "rejected_generated_idea",
+                        }
+                    },
+                    "notes": "{\"status\":\"rejected_generated_idea\",\"lifecycle_status\":\"rejected_generated_idea\"}",
+                },
+                {
+                    "variant_id": "generated.liquidity_probe.steady_flow.steady_flow_generated_equity_c922b87049.15Min.v1",
+                    "base_strategy_id": "liquidity_probe.steady_flow",
+                    "profile_id": "steady_flow_generated_equity_c922b87049",
+                    "timeframe": "15Min",
+                    "generation_reason": "research_expansion_candidate",
+                    "evaluation_status": "queued_for_research",
+                    "params_json": {
+                        "__research_candidate_metadata__": {
+                            "candidate_id": "generated.liquidity_probe.steady_flow.steady_flow_generated_equity_c922b87049.15Min.v1",
+                            "status": "queued_for_research",
+                        }
+                    },
+                    "notes": "{}",
+                },
+            ],
+            variant_reports={
+                ("mean_reversion.snapback", "snapback_generated_equity_6ac8a2d355", "1Hour"): _variant_report(
+                    sample_size=1500,
+                    net_return_after_costs=0.11,
+                    win_rate=0.52,
+                    variants=[],
+                    variants_generated=0,
+                    variants_evaluated=0,
+                ),
+                ("liquidity_probe.steady_flow", "steady_flow_generated_equity_c922b87049", "15Min"): _variant_report(
+                    sample_size=0,
+                    net_return_after_costs=0.0,
+                    win_rate=0.0,
+                    variants=[],
+                    variants_generated=0,
+                    variants_evaluated=0,
+                ),
+            },
+            planner_reports={
+                ("mean_reversion.snapback", "snapback_generated_equity_6ac8a2d355", "1Hour"): {},
+                ("liquidity_probe.steady_flow", "steady_flow_generated_equity_c922b87049", "15Min"): {},
+            },
+            decisions=[
+                _decision(
+                    "mean_reversion.snapback",
+                    "snapback_generated_equity_6ac8a2d355",
+                    "1Hour",
+                    outcomes_recorded=2146,
+                    net_avg=0.121416,
+                    win_rate=0.515377,
+                ),
+            ],
+        )
+
+        built = planner.build_report()
+        candidate = built["next_actionable_research_candidate"]
+
+        self.assertEqual(candidate["profile_id"], "snapback_generated_equity_6ac8a2d355")
+        self.assertEqual(candidate["research_status"], "near_miss_research_candidate")
+        self.assertEqual(candidate["lifecycle_status"], "near_miss_research_candidate")
+        self.assertEqual(candidate["paper_trading_allowed"], "no")
+        self.assertEqual(candidate["promotion_policy_state"], "unchanged")
+        self.assertEqual(built["next_portfolio_action"], "run_near_miss_follow_on_research")
+        self.assertIn("--variant-research-cycle", built["next_actionable_research_command"])
+        self.assertNotIn("--run-strategy-variant-research", built["next_actionable_research_command"])
+
+    def test_active_paper_candidate_is_excluded_and_next_candidate_selected(self) -> None:
+        active_variant_id = "mean_reversion.snapback:snapback_generated_equity_6ac8a2d355:1Hour:7bb2d5e1c655"
+        active_identity = "mean_reversion.snapback/snapback_generated_equity_6ac8a2d355/1Hour"
+        near_miss_metadata = {
+            "candidate_id": active_variant_id,
+            "source_profile_id": "snapback",
+            "status": "near_miss_research_candidate",
+            "lifecycle_status": "near_miss_research_candidate",
+            "research_status": "near_miss_research_candidate",
+            "near_miss_diagnostics": {
+                "sample_size": 2146,
+                "net_return_after_costs": 0.121416,
+                "win_rate": 0.515377,
+                "full_available_history_used": "yes",
+            },
+            "follow_on_recommended_command": (
+                ".venv-mac/bin/python main.py --variant-research-cycle "
+                "--base-strategy mean_reversion.snapback "
+                "--profile-id snapback_generated_equity_6ac8a2d355 --timeframe 1Hour"
+            ),
+            "paper_trading_allowed": "yes",
+            "promotion_policy_state": "paper_active",
+        }
+        fallback_id = "generated.liquidity_probe.steady_flow.steady_flow_generated_equity_c922b87049.15Min.v1"
+        planner = _planner(
+            definitions=[
+                {
+                    "variant_id": active_variant_id,
+                    "base_strategy_id": "mean_reversion.snapback",
+                    "profile_id": "snapback_generated_equity_6ac8a2d355",
+                    "timeframe": "1Hour",
+                    "enabled": True,
+                    "generation_reason": "research_expansion_candidate",
+                    "evaluation_status": "evaluated",
+                    "params_json": {
+                        "__research_candidate_metadata__": near_miss_metadata,
+                        "stop_loss_pct": 0.01,
+                        "target_multiple": 1.1,
+                        "holding_window_minutes": 240,
+                    },
+                    "notes": json.dumps(near_miss_metadata),
+                },
+                {
+                    "variant_id": fallback_id,
+                    "base_strategy_id": "liquidity_probe.steady_flow",
+                    "profile_id": "steady_flow_generated_equity_c922b87049",
+                    "timeframe": "15Min",
+                    "generation_reason": "research_expansion_candidate",
+                    "evaluation_status": "queued_for_research",
+                    "params_json": {
+                        "__research_candidate_metadata__": {
+                            "candidate_id": fallback_id,
+                            "status": "queued_for_research",
+                        }
+                    },
+                    "notes": "{}",
+                },
+            ],
+            promotions={
+                ("mean_reversion.snapback", "snapback_generated_equity_6ac8a2d355"): {
+                    "paper_approved": True,
+                    "live_approved": False,
+                }
+            },
+            variant_reports={
+                ("mean_reversion.snapback", "snapback_generated_equity_6ac8a2d355", "1Hour"): _variant_report(
+                    sample_size=2146,
+                    net_return_after_costs=0.121416,
+                    win_rate=0.515377,
+                    variants=[],
+                    variants_generated=0,
+                    variants_evaluated=0,
+                ),
+                ("liquidity_probe.steady_flow", "steady_flow_generated_equity_c922b87049", "15Min"): _variant_report(
+                    sample_size=0,
+                    net_return_after_costs=0.0,
+                    win_rate=0.0,
+                    variants=[],
+                    variants_generated=0,
+                    variants_evaluated=0,
+                ),
+            },
+            planner_reports={
+                ("mean_reversion.snapback", "snapback_generated_equity_6ac8a2d355", "1Hour"): {},
+                ("liquidity_probe.steady_flow", "steady_flow_generated_equity_c922b87049", "15Min"): {},
+            },
+            decisions=[],
+        )
+
+        built = planner.build_report()
+        selected = built["next_actionable_research_candidate"]
+
+        self.assertEqual(built["active_paper_candidate_excluded_from_research"], "yes")
+        self.assertEqual(built["active_paper_candidate"], active_identity)
+        self.assertEqual(
+            built["next_new_research_candidate"],
+            "liquidity_probe.steady_flow/steady_flow_generated_equity_c922b87049/15Min",
+        )
+        self.assertEqual(selected["base_strategy_id"], "liquidity_probe.steady_flow")
+        self.assertIn("already paper-approved", built["next_new_research_reason"])
+        active_row = next(
+            item for item in built["ranked_strategies"]
+            if item["profile_id"] == "snapback_generated_equity_6ac8a2d355"
+        )
+        self.assertEqual(active_row["active_paper_experiment"], "yes")
+        self.assertEqual(active_row["active_paper_variant_id"], active_variant_id)
+        active_definition = next(
+            item for item in planner.usage_ledger._definitions
+            if item["variant_id"] == active_variant_id
+        )
+        self.assertTrue(active_definition["enabled"])
+        considered = built["next_actionable_research_candidate_diagnostics"]["ranked_alternatives_considered"]
+        active_diag = next(item for item in considered if item["candidate_key"] == active_identity)
+        self.assertEqual(active_diag["rejection_reason"], "active_paper_experiment_already_enabled")
+
+    def test_active_paper_candidate_only_recommends_research_expansion(self) -> None:
+        active_variant_id = "mean_reversion.snapback:snapback_generated_equity_6ac8a2d355:1Hour:7bb2d5e1c655"
+        active_identity = "mean_reversion.snapback/snapback_generated_equity_6ac8a2d355/1Hour"
+        near_miss_metadata = {
+            "candidate_id": active_variant_id,
+            "source_profile_id": "snapback",
+            "status": "near_miss_research_candidate",
+            "lifecycle_status": "near_miss_research_candidate",
+            "research_status": "near_miss_research_candidate",
+            "near_miss_diagnostics": {
+                "sample_size": 2146,
+                "net_return_after_costs": 0.121416,
+                "win_rate": 0.515377,
+                "full_available_history_used": "yes",
+            },
+            "paper_trading_allowed": "yes",
+            "promotion_policy_state": "paper_active",
+        }
+        planner = _planner(
+            definitions=[
+                {
+                    "variant_id": active_variant_id,
+                    "base_strategy_id": "mean_reversion.snapback",
+                    "profile_id": "snapback_generated_equity_6ac8a2d355",
+                    "timeframe": "1Hour",
+                    "enabled": True,
+                    "generation_reason": "research_expansion_candidate",
+                    "evaluation_status": "evaluated",
+                    "params_json": {
+                        "__research_candidate_metadata__": near_miss_metadata,
+                        "stop_loss_pct": 0.01,
+                        "target_multiple": 1.1,
+                        "holding_window_minutes": 240,
+                    },
+                    "notes": json.dumps(near_miss_metadata),
+                },
+            ],
+            promotions={
+                ("mean_reversion.snapback", "snapback_generated_equity_6ac8a2d355"): {
+                    "paper_approved": True,
+                    "live_approved": False,
+                }
+            },
+            variant_reports={
+                ("mean_reversion.snapback", "snapback_generated_equity_6ac8a2d355", "1Hour"): _variant_report(
+                    sample_size=2146,
+                    net_return_after_costs=0.121416,
+                    win_rate=0.515377,
+                    variants=[],
+                    variants_generated=0,
+                    variants_evaluated=0,
+                ),
+            },
+            planner_reports={
+                ("mean_reversion.snapback", "snapback_generated_equity_6ac8a2d355", "1Hour"): {},
+            },
+            decisions=[
+                _decision(
+                    "mean_reversion.snapback",
+                    "snapback_generated_equity_6ac8a2d355",
+                    "1Hour",
+                    outcomes_recorded=2146,
+                    net_avg=0.121416,
+                    win_rate=0.515377,
+                ),
+            ],
+        )
+
+        built = planner.build_report()
+
+        self.assertEqual(built["active_paper_candidate_excluded_from_research"], "yes")
+        self.assertEqual(built["active_paper_candidate"], active_identity)
+        self.assertFalse(built["next_actionable_research_candidate"])
+        self.assertEqual(built["next_new_research_candidate"], "")
+        self.assertIn("expansion/generation", built["next_new_research_reason"])
+        self.assertEqual(built["portfolio_research_status"], "no_actionable_candidate")
+        self.assertEqual(built["research_universe_status"], "exhausted_current_strategy_set")
+        self.assertEqual(built["next_required_operator_action"], "generate_new_research_candidates")
+        self.assertEqual(
+            built["proposed_next_command"],
+            ".venv-mac/bin/python main.py --research-expansion-planner",
+        )
+        considered = built["next_actionable_research_candidate_diagnostics"]["ranked_alternatives_considered"]
+        self.assertEqual(considered[0]["rejection_reason"], "active_paper_experiment_already_enabled")
+
+    def test_near_miss_replay_evidence_overrides_rejected_generated_definition_for_selection(self) -> None:
+        candidate_id = "generated.mean_reversion.snapback.snapback_generated_equity_6ac8a2d355.1Hour.v1"
+        weaker_near_miss_id = "generated.mean_reversion.snapback.snapback_generated_equity_78b30e3303.1Hour.v1"
+        planner = _planner(
+            selected_identity=("mean_reversion.snapback", "snapback_generated_equity_6ac8a2d355", "1Hour"),
+            definitions=[
+                {
+                    "variant_id": candidate_id,
+                    "base_strategy_id": "mean_reversion.snapback",
+                    "profile_id": "snapback_generated_equity_6ac8a2d355",
+                    "timeframe": "1Hour",
+                    "generation_reason": "research_expansion_candidate",
+                    "evaluation_status": "rejected_generated_idea",
+                    "latest_evaluation_at": "2026-06-13T17:07:23+01:00",
+                    "params_json": {
+                        "__research_candidate_metadata__": {
+                            "candidate_id": candidate_id,
+                            "source_profile_id": "snapback",
+                            "status": "queued_for_research",
+                        },
+                        "min_discovery_score": 4.4,
+                        "min_trade_count": 80,
+                    },
+                    "notes": json.dumps(
+                        {
+                            "status": "rejected_generated_idea",
+                            "lifecycle_status": "rejected_generated_idea",
+                            "failure_category": "performance_bad",
+                            "failure_reason": (
+                                "performance_bad:nonzero_replay_result_rejected:"
+                                "sample_size=2146:net_return_after_costs=0.121416:win_rate=0.515377"
+                            ),
+                        }
+                    ),
+                },
+                {
+                    "variant_id": weaker_near_miss_id,
+                    "base_strategy_id": "mean_reversion.snapback",
+                    "profile_id": "snapback_generated_equity_78b30e3303",
+                    "timeframe": "1Hour",
+                    "generation_reason": "research_expansion_candidate",
+                    "evaluation_status": "rejected_generated_idea",
+                    "latest_evaluation_at": "2026-06-13T16:30:36+01:00",
+                    "params_json": {
+                        "__research_candidate_metadata__": {
+                            "candidate_id": weaker_near_miss_id,
+                            "source_profile_id": "snapback",
+                            "status": "queued_for_research",
+                        }
+                    },
+                    "notes": json.dumps(
+                        {
+                            "status": "rejected_generated_idea",
+                            "lifecycle_status": "rejected_generated_idea",
+                            "failure_category": "performance_bad",
+                        }
+                    ),
+                },
+                {
+                    "variant_id": "generated.crypto_research.dip_rebound.dip_rebound_intraday_retest_8a8b6b4744.15Min.v1",
+                    "base_strategy_id": "crypto_research.dip_rebound",
+                    "profile_id": "dip_rebound_intraday_retest_8a8b6b4744",
+                    "timeframe": "15Min",
+                    "generation_reason": "research_expansion_candidate",
+                    "evaluation_status": "needs_full_history_replay",
+                    "params_json": {
+                        "__research_candidate_metadata__": {
+                            "candidate_id": "generated.crypto_research.dip_rebound.dip_rebound_intraday_retest_8a8b6b4744.15Min.v1",
+                            "status": "needs_full_history_replay",
+                        }
+                    },
+                    "notes": "{}",
+                },
+            ],
+            variant_reports={
+                ("mean_reversion.snapback", "snapback_generated_equity_6ac8a2d355", "1Hour"): _variant_report(
+                    sample_size=0,
+                    net_return_after_costs=0.0,
+                    win_rate=0.0,
+                    variants=[],
+                    variants_generated=0,
+                    variants_evaluated=0,
+                ),
+                ("mean_reversion.snapback", "snapback_generated_equity_78b30e3303", "1Hour"): _variant_report(
+                    sample_size=3042,
+                    net_return_after_costs=-0.003194,
+                    win_rate=0.49,
+                    variants=[],
+                    variants_generated=0,
+                    variants_evaluated=0,
+                ),
+                ("crypto_research.dip_rebound", "dip_rebound_intraday_retest_8a8b6b4744", "15Min"): _variant_report(
+                    sample_size=0,
+                    net_return_after_costs=0.0,
+                    win_rate=0.0,
+                    variants=[],
+                    variants_generated=0,
+                    variants_evaluated=0,
+                ),
+            },
+            planner_reports={
+                ("mean_reversion.snapback", "snapback_generated_equity_6ac8a2d355", "1Hour"): {},
+                ("mean_reversion.snapback", "snapback_generated_equity_78b30e3303", "1Hour"): {},
+                ("crypto_research.dip_rebound", "dip_rebound_intraday_retest_8a8b6b4744", "15Min"): {},
+            },
+            evaluations=[
+                {
+                    "evaluation_id": "e016e28441d2786bea6a1979",
+                    "variant_id": "mean_reversion.snapback:snapback_generated_equity_6ac8a2d355:1Hour:5df7c1658ec4",
+                    "base_strategy_id": "mean_reversion.snapback",
+                    "profile_id": "snapback_generated_equity_6ac8a2d355",
+                    "timeframe": "1Hour",
+                    "sample_size": 2146,
+                    "net_return_after_costs": 0.121416,
+                    "win_rate": 0.515377,
+                    "evaluated_at": "2026-06-13T17:07:23+01:00",
+                    "raw_json": {
+                        "diagnostics": {
+                            "replay_coverage": {
+                                "generated_candidate_id": candidate_id,
+                                "full_available_history_used": "yes",
+                                "outcomes_recorded": 2146,
+                            }
+                        }
+                    },
+                },
+                {
+                    "evaluation_id": "weaker-near-miss",
+                    "variant_id": "mean_reversion.snapback:snapback_generated_equity_78b30e3303:1Hour:weaker",
+                    "base_strategy_id": "mean_reversion.snapback",
+                    "profile_id": "snapback_generated_equity_78b30e3303",
+                    "timeframe": "1Hour",
+                    "sample_size": 2202,
+                    "net_return_after_costs": 0.103398,
+                    "win_rate": 0.510445,
+                    "evaluated_at": "2026-06-13T16:30:36+01:00",
+                    "raw_json": {
+                        "diagnostics": {
+                            "replay_coverage": {
+                                "generated_candidate_id": weaker_near_miss_id,
+                                "full_available_history_used": "yes",
+                                "outcomes_recorded": 2202,
+                            }
+                        }
+                    },
+                },
+            ],
+            decisions=[],
+        )
+
+        built = planner.build_report()
+        candidate = built["next_actionable_research_candidate"]
+
+        self.assertEqual(
+            f"{candidate['base_strategy_id']}/{candidate['profile_id']}/{candidate['timeframe']}",
+            "mean_reversion.snapback/snapback_generated_equity_6ac8a2d355/1Hour",
+        )
+        self.assertEqual(candidate["research_status"], "near_miss_research_candidate")
+        self.assertEqual(candidate["near_miss_diagnostics"]["sample_size"], 2146)
+        self.assertEqual(candidate["near_miss_diagnostics"]["net_return_after_costs"], 0.121416)
+        self.assertEqual(candidate["near_miss_diagnostics"]["win_rate"], 0.515377)
+        self.assertEqual(built["next_portfolio_action"], "run_near_miss_follow_on_research")
+        self.assertIn("--variant-research-cycle", built["next_actionable_research_command"])
+        considered = built["next_actionable_research_candidate_diagnostics"]["ranked_alternatives_considered"]
+        selected_diag = next(
+            item for item in considered
+            if item["candidate_key"] == "mean_reversion.snapback/snapback_generated_equity_6ac8a2d355/1Hour"
+        )
+        weaker = next(
+            item for item in considered
+            if item["candidate_key"] == "mean_reversion.snapback/snapback_generated_equity_78b30e3303/1Hour"
+        )
+        crypto = next(
+            item for item in considered
+            if item["candidate_key"] == "crypto_research.dip_rebound/dip_rebound_intraday_retest_8a8b6b4744/15Min"
+        )
+        self.assertEqual(weaker["research_status"], "near_miss_research_candidate")
+        self.assertGreater(selected_diag["priority_score"], weaker["priority_score"])
+        self.assertGreater(selected_diag["priority_score"], crypto["priority_score"])
 
     def test_generated_candidate_with_zero_sample_completed_variant_research_is_not_diagnosed(self) -> None:
         planner = _planner(
@@ -2069,6 +2804,8 @@ class StrategyPortfolioResearchPlannerTests(unittest.TestCase):
                     net_return_after_costs=0.0,
                     win_rate=0.0,
                     variants=[],
+                    variants_generated=0,
+                    variants_evaluated=0,
                 ),
                 ("momentum.balanced", "balanced", "1Hour"): _variant_report(
                     sample_size=64,
@@ -3067,7 +3804,10 @@ class StrategyPortfolioResearchPlannerTests(unittest.TestCase):
         }
         self.assertEqual(rows[("momentum.strong", "strong", "15Min")]["research_status"], "deprioritise")
         self.assertEqual(
-            built["next_actionable_research_candidate"],
+            {
+                key: built["next_actionable_research_candidate"][key]
+                for key in ("base_strategy_id", "profile_id", "timeframe", "research_status", "data_gap_action", "reason")
+            },
             {
                 "base_strategy_id": "momentum.balanced",
                 "profile_id": "balanced",
@@ -3224,7 +3964,10 @@ class StrategyPortfolioResearchPlannerTests(unittest.TestCase):
 
         self.assertEqual(balanced_row["research_status"], "deprioritise")
         self.assertEqual(
-            built["next_actionable_research_candidate"],
+            {
+                key: built["next_actionable_research_candidate"][key]
+                for key in ("base_strategy_id", "profile_id", "timeframe", "research_status", "data_gap_action", "reason")
+            },
             {
                 "base_strategy_id": "momentum.strong",
                 "profile_id": "strong",
@@ -3239,6 +3982,99 @@ class StrategyPortfolioResearchPlannerTests(unittest.TestCase):
             ".venv-mac/bin/python main.py --diagnose-next-best-strategy --base-strategy momentum.strong --profile-id strong --timeframe 1Day",
         )
         self.assertEqual(built["next_portfolio_action"], "diagnose_next_best_strategy")
+
+    def test_persisted_momentum_breakout_sweep_rejection_parks_identity_and_rotates_forward(self) -> None:
+        evaluated_at = datetime.now().astimezone()
+        planner = _planner(
+            definitions=[
+                {"base_strategy_id": "momentum.volatility_breakout", "profile_id": "volatility_breakout", "timeframe": "15Min"},
+                {"base_strategy_id": "crypto_momentum.trend", "profile_id": "trend", "timeframe": "15Min"},
+            ],
+            decisions=[
+                _decision(
+                    "momentum.volatility_breakout",
+                    "volatility_breakout",
+                    "15Min",
+                    outcomes_recorded=28,
+                    net_avg=-0.22,
+                    win_rate=0.35,
+                    sample_size_status="insufficient",
+                    recommendation="research_only",
+                ),
+                _decision("crypto_momentum.trend", "trend", "15Min", outcomes_recorded=12, net_avg=0.08, win_rate=0.5),
+            ],
+            variant_reports={
+                ("momentum.volatility_breakout", "volatility_breakout", "15Min"): _variant_report(
+                    sample_size=28,
+                    net_return_after_costs=-0.22,
+                    win_rate=0.35,
+                    variants=[],
+                ),
+                ("crypto_momentum.trend", "trend", "15Min"): _variant_report(
+                    sample_size=12,
+                    net_return_after_costs=0.08,
+                    win_rate=0.5,
+                    variants=[],
+                ),
+            },
+            planner_reports={
+                ("momentum.volatility_breakout", "volatility_breakout", "15Min"): {
+                    "selected_experiment_type": "insufficient_data_collect_more",
+                    "proposed_next_command": ".venv-mac/bin/python main.py --momentum-breakout-sensitivity-sweep",
+                    "reason": "Thin baseline sample before the completed sensitivity sweep was persisted.",
+                },
+                ("crypto_momentum.trend", "trend", "15Min"): {},
+            },
+            evaluations=[
+                _evaluation(
+                    "momentum.volatility_breakout",
+                    "volatility_breakout",
+                    "15Min",
+                    variant_id="baseline-vol-breakout",
+                    evaluated_at=evaluated_at,
+                    raw_json={
+                        "report_type": "momentum_breakout_sensitivity_sweep",
+                        "recommendation": "rejected_research",
+                        "small_subset_test_reason": "full_available_history_tested",
+                        "sample_size_status": "sufficient",
+                        "blocker_reasons": [
+                            "all_variants_negative_avg_net_after_costs",
+                            "no_variant_survived_30_90_180_365_windows",
+                            "net_return_below_threshold",
+                            "win_rate_below_threshold",
+                        ],
+                        "net_return_summary": {"avg_pct": -0.22},
+                        "win_rate_summary": {"avg": 0.35},
+                    },
+                )
+            ],
+        )
+
+        built = planner.build_report()
+        rows = {
+            (item["base_strategy_id"], item["profile_id"], item["timeframe"]): item
+            for item in built["ranked_strategies"]
+        }
+
+        parked = rows[("momentum.volatility_breakout", "volatility_breakout", "15Min")]
+        self.assertEqual(parked["research_status"], "exhausted")
+        self.assertTrue(parked["parked_until"])
+        self.assertEqual(
+            parked["exhaustion_state"]["source"],
+            "momentum_breakout_sensitivity_sweep",
+        )
+        self.assertEqual(
+            {
+                key: built["next_actionable_research_candidate"][key]
+                for key in ("base_strategy_id", "profile_id", "timeframe", "research_status")
+            },
+            {
+                "base_strategy_id": "crypto_momentum.trend",
+                "profile_id": "trend",
+                "timeframe": "15Min",
+                "research_status": "insufficient_data",
+            },
+        )
 
     def test_portfolio_planner_does_not_reissue_same_diagnosis_for_negative_momentum_strong_1day(self) -> None:
         planner = _planner(
@@ -4634,16 +5470,32 @@ def _variant_report(
     }
 
 
-def _decision(strategy_id, profile_id, timeframe, *, outcomes_recorded, net_avg, win_rate, evaluated_at=None):
+def _decision(
+    strategy_id,
+    profile_id,
+    timeframe,
+    *,
+    outcomes_recorded,
+    net_avg,
+    win_rate,
+    evaluated_at=None,
+    sample_size_status="insufficient",
+    recommendation="research_only",
+    blocker_reasons_json=None,
+    raw_json=None,
+):
     return {
         "strategy_id": strategy_id,
         "profile_id": profile_id,
         "timeframe": timeframe,
         "outcomes_recorded": outcomes_recorded,
+        "sample_size_status": sample_size_status,
+        "recommendation": recommendation,
+        "blocker_reasons_json": list(blocker_reasons_json or []),
         "net_return_summary_json": {"avg_pct": net_avg},
         "win_rate_summary_json": {"avg": win_rate},
         "evaluated_at": evaluated_at,
-        "raw_json": {},
+        "raw_json": dict(raw_json or {}),
     }
 
 

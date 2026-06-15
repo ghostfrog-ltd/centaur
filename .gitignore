@@ -60,3 +60,8 @@ build/
 *.feather
 
 # Keep DDEV project config trackable; its nested .gitignore handles generated DDEV internals.
+
+storage/reports/ai_context
+storage/reports/generated_candidate_replay_coverage
+storage/reports/research_god_cycle
+storage/reports/research_profile_branch

@@ -12,6 +12,9 @@ function centaurNavigationItems(): array
         ['label' => 'Last Day Trades', 'href' => '/recent-trades.php'],
         ['label' => 'Profit Lock Review', 'href' => '/profit-lock-review.php'],
         ['label' => 'Flow Map', 'href' => '/flow.php'],
+        ['label' => 'Workflow', 'href' => '/workflow.php'],
+        ['label' => 'Research Builder', 'href' => '/research-branch-builder.php'],
+        ['label' => 'Replay Guide', 'href' => '/replay-guide.php'],
         ['label' => 'Commands', 'href' => '/commands.php'],
         ['label' => 'Glossary', 'href' => '/glossary.php'],
         ['label' => 'Dashboard', 'href' => '/dashboard.php'],
@@ -103,12 +106,16 @@ function centaurRenderNavigation(string $currentHref): void
             gap: 8px;
             width: min(360px, calc(100vw - 28px));
             height: 100vh;
+            height: 100dvh;
+            max-height: 100vh;
+            max-height: 100dvh;
             padding: 18px;
             border-left: 1px solid #d7e1dc;
             background: rgba(255, 255, 255, 0.98);
             box-shadow: -22px 0 46px rgba(18, 31, 32, 0.16);
             transform: translateX(100%);
             transition: transform 160ms ease;
+            overflow: hidden;
           }
 
           .centaur-menu[data-open="true"] .centaur-menu-popout {
@@ -120,6 +127,7 @@ function centaurRenderNavigation(string $currentHref): void
             align-items: center;
             justify-content: space-between;
             gap: 16px;
+            flex: 0 0 auto;
             margin-bottom: 6px;
           }
 
@@ -146,9 +154,21 @@ function centaurRenderNavigation(string $currentHref): void
             line-height: 1;
           }
 
+          .centaur-menu-links {
+            display: flex;
+            flex: 1 1 auto;
+            min-height: 0;
+            flex-direction: column;
+            gap: 8px;
+            overflow-y: auto;
+            overscroll-behavior: contain;
+            padding: 0 2px 4px 0;
+          }
+
           .centaur-menu-link {
             display: flex;
             align-items: center;
+            flex: 0 0 auto;
             min-height: 44px;
             border: 1px solid #d7e1dc;
             border-radius: 8px;
@@ -234,18 +254,20 @@ function centaurRenderNavigation(string $currentHref): void
           <div class="centaur-menu-title">Navigation</div>
           <button class="centaur-menu-close" type="button" aria-label="Close navigation" data-centaur-menu-close>&times;</button>
         </div>
-        <?php foreach (centaurNavigationItems() as $item): ?>
-          <?php
-            $href = (string) $item['href'];
-            $isCurrent = $href === $currentHref;
-          ?>
-          <a
-            class="centaur-menu-link"
-            href="<?= centaurNavigationEscape($href) ?>"
-            <?= $isCurrent ? 'aria-current="page"' : '' ?>
-            <?= ($item['download'] ?? false) ? 'download' : '' ?>
-          ><?= centaurNavigationEscape((string) $item['label']) ?></a>
-        <?php endforeach; ?>
+        <div class="centaur-menu-links">
+          <?php foreach (centaurNavigationItems() as $item): ?>
+            <?php
+              $href = (string) $item['href'];
+              $isCurrent = $href === $currentHref;
+            ?>
+            <a
+              class="centaur-menu-link"
+              href="<?= centaurNavigationEscape($href) ?>"
+              <?= $isCurrent ? 'aria-current="page"' : '' ?>
+              <?= ($item['download'] ?? false) ? 'download' : '' ?>
+            ><?= centaurNavigationEscape((string) $item['label']) ?></a>
+          <?php endforeach; ?>
+        </div>
       </div>
     </nav>
     <?php

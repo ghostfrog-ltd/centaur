@@ -5,6 +5,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha1
+from time import monotonic
 from typing import Any
 
 from app.framework.reporting.strategy_portfolio_research_planner import (
@@ -57,6 +58,7 @@ class ReplayDatasetPreparationReport:
             if str(row.get("research_status", "") or "") in {"runtime_blocked", "data_gap", "insufficient_data"}
         ]
         prepared = [self._prepare_strategy(row) for row in candidates]
+        loader_checks = self._replay_loader_performance_checks(prepared=prepared)
         asset_blockers = Counter(
             item["asset_class"] for item in prepared if item.get("is_current_blocker")
         )
@@ -104,6 +106,7 @@ class ReplayDatasetPreparationReport:
                 }
                 for item in prepared
             ],
+            "replay_loader_performance_checks": loader_checks,
             "datasets_missing_or_slow": [
                 {
                     "base_strategy_id": item["base_strategy_id"],
@@ -158,6 +161,17 @@ class ReplayDatasetPreparationReport:
                 f" | missing_symbols={','.join(item.get('missing_symbols', []) or ['none'])}"
                 f" | needs_precomputed_replay_outcomes={'yes' if item.get('needs_precomputed_replay_outcomes') else 'no'}"
             )
+        lines.extend(["", "Replay Loader Performance Checks"])
+        for item in report.get("replay_loader_performance_checks", []) or []:
+            lines.append(
+                f"target={item.get('asset_class', '-')}/{item.get('timeframe', '-')}"
+                f" | available_rows={item.get('available_rows', 0)}"
+                f" | rows_loaded={item.get('rows_loaded', 0)}"
+                f" | symbols_loaded={','.join(item.get('symbols_loaded', []) or ['none'])}"
+                f" | query_runtime_seconds={item.get('query_runtime_seconds', 0.0)}"
+                f" | timeout={item.get('timeout', 'no')}"
+                f" | available_symbols_not_loaded={','.join(item.get('available_symbols_not_loaded', []) or ['none'])}"
+            )
         lines.extend(
             [
                 "",
@@ -169,6 +183,118 @@ class ReplayDatasetPreparationReport:
             ]
         )
         return "\n".join(lines)
+
+    def _replay_loader_performance_checks(self, *, prepared: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        targets: dict[tuple[str, str], list[str]] = {
+            ("crypto", "1Hour"): list(self.config.discovery_crypto_symbols),
+        }
+        for item in prepared:
+            asset_class = str(item.get("asset_class", "") or "")
+            timeframe = str(item.get("timeframe", "") or "")
+            if asset_class and timeframe:
+                targets.setdefault((asset_class, timeframe), list(self._symbols_for_asset(asset_class)))
+        return [
+            self._replay_loader_performance_check(
+                asset_class=asset_class,
+                timeframe=timeframe,
+                symbols=symbols,
+            )
+            for (asset_class, timeframe), symbols in sorted(targets.items())
+        ]
+
+    def _symbols_for_asset(self, asset_class: str) -> list[str]:
+        return list(
+            self.config.discovery_crypto_symbols
+            if asset_class == "crypto"
+            else self.config.discovery_equity_symbols
+        )
+
+    def _replay_loader_performance_check(
+        self,
+        *,
+        asset_class: str,
+        timeframe: str,
+        symbols: list[str],
+    ) -> dict[str, Any]:
+        normalized_symbols = [str(symbol).upper() for symbol in symbols if str(symbol or "").strip()]
+        sources = ["alpaca_crypto_data"] if asset_class == "crypto" else ["alpaca_market_data"]
+        started = monotonic()
+        coverage_rows, coverage_status, coverage_reason = self._coverage_rows(
+            asset_class=asset_class,
+            symbols=normalized_symbols,
+            timeframe=timeframe,
+        )
+        available_rows = sum(int(item.get("row_count", 0) or 0) for item in coverage_rows)
+        available_symbols = sorted(
+            str(item.get("symbol", "") or "").upper()
+            for item in coverage_rows
+            if int(item.get("row_count", 0) or 0) > 0 and str(item.get("symbol", "") or "").strip()
+        )
+        starts = [
+            item.get("earliest_bar_timestamp")
+            for item in coverage_rows
+            if isinstance(item.get("earliest_bar_timestamp"), datetime)
+        ]
+        ends = [
+            item.get("latest_bar_timestamp")
+            for item in coverage_rows
+            if isinstance(item.get("latest_bar_timestamp"), datetime)
+        ]
+        rows: list[dict[str, Any]] = []
+        timeout = "no"
+        error = ""
+        if coverage_status == "ok" and available_rows > 0:
+            try:
+                rows = list(
+                    self.usage_ledger.list_historical_bars(
+                        timeframe=timeframe,
+                        sources=sources,
+                        start_at=min(starts) if starts else None,
+                        end_at=max(ends) if ends else None,
+                        symbols=normalized_symbols,
+                        per_symbol_limit=None,
+                        limit=None,
+                    )
+                )
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+                if self._is_timeout_error(exc):
+                    timeout = "yes"
+                else:
+                    timeout = "no"
+        loaded_symbols = sorted(
+            {
+                str(row.get("symbol", "") or "").upper()
+                for row in rows
+                if str(row.get("symbol", "") or "").strip()
+            }
+        )
+        duration = round(monotonic() - started, 6)
+        return {
+            "asset_class": asset_class,
+            "timeframe": timeframe,
+            "requested_symbols": normalized_symbols,
+            "available_rows": available_rows,
+            "available_symbols": available_symbols,
+            "rows_loaded": len(rows),
+            "symbols_loaded": loaded_symbols,
+            "available_symbols_not_loaded": sorted(set(available_symbols) - set(loaded_symbols)),
+            "query_runtime_seconds": duration,
+            "timeout": timeout,
+            "coverage_query_status": coverage_status,
+            "coverage_query_reason": coverage_reason,
+            "load_error": error,
+        }
+
+    def _is_timeout_error(self, exc: Exception) -> bool:
+        text = str(exc or "").lower()
+        return (
+            "lock timeout" in text
+            or "statement timeout" in text
+            or "canceling statement due to lock timeout" in text
+            or "canceling statement due to statement timeout" in text
+            or "timeout" in text
+        )
 
     def _prepare_strategy(self, row: dict[str, Any]) -> dict[str, Any]:
         target = _StrategyTarget(
@@ -381,6 +507,7 @@ class ReplayDatasetPreparationReport:
                 "current_replay_blocker_asset_class": report.get("current_replay_blocker_asset_class", "none"),
             },
             "datasets_missing_or_slow": report.get("datasets_missing_or_slow", []),
+            "replay_loader_performance_checks": report.get("replay_loader_performance_checks", []),
             "safety_statement": SAFETY_STATEMENT,
         }
         persisted_ids.append(

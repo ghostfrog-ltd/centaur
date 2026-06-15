@@ -5,13 +5,11 @@ from __future__ import annotations
 from app.framework.reporting.paper_candidate_decision_report import (
     PaperCandidateDecisionReport,
 )
-from app.framework.reporting.paper_canary import PAPER_CANARY_EXECUTION_MODE
 from app.heartbeat.support import (
     Any,
     ExecutionRouter,
     PipelineResult,
     TickContext,
-    _paper_canary_active,
     _paper_execution_status,
 )
 
@@ -24,14 +22,12 @@ def run_implementation(context: TickContext) -> PipelineResult:
     and writes submitted orders with their planned exits for later management.
     """
     approvals = list(context.state["risk_cfo"].get("approved_order_requests", []))
-    canary_active = _paper_canary_active(context)
     paper_decision = PaperCandidateDecisionReport(
         config=context.config,
         usage_ledger=context.usage_ledger,
     ).build_report()
     if (
-        not canary_active
-        and str(paper_decision.get("paper_trading_allowed", "no") or "no").lower() != "yes"
+        str(paper_decision.get("paper_trading_allowed", "no") or "no").lower() != "yes"
     ):
         result = {
             "broker": "blocked",
@@ -100,7 +96,26 @@ def run_implementation(context: TickContext) -> PipelineResult:
                     "planned_max_hold_window_minutes": approval.get(
                         "max_hold_window_minutes"
                     ),
-                    "planned_profit_capture_pct": context.config.paper_execution_profit_capture_pct,
+                    "planned_profit_capture_pct": approval.get(
+                        "profit_capture_pct",
+                        context.config.paper_execution_profit_capture_pct,
+                    ),
+                    "planned_execution_contract_policy": approval.get(
+                        "execution_contract_policy",
+                        "",
+                    ),
+                    "replay_stop_loss_pct": approval.get("replay_stop_loss_pct"),
+                    "replay_target_pct": approval.get("replay_target_pct"),
+                    "replay_target_multiple": approval.get("replay_target_multiple"),
+                    "replay_holding_window_minutes": approval.get(
+                        "replay_holding_window_minutes"
+                    ),
+                    "paper_stop_loss_pct": approval.get("paper_stop_loss_pct"),
+                    "paper_target_pct": approval.get("paper_target_pct"),
+                    "paper_target_multiple": approval.get("paper_target_multiple"),
+                    "paper_holding_window_minutes": approval.get(
+                        "paper_holding_window_minutes"
+                    ),
                     "planned_break_even_trigger_price": approval.get(
                         "break_even_trigger_price"
                     ),
@@ -108,12 +123,11 @@ def run_implementation(context: TickContext) -> PipelineResult:
                         "break_even_trigger_price_gbp"
                     ),
                     "planned_trailing_stop_mode": approval.get("trailing_stop_mode"),
-                    "paper_canary": bool(approval.get("paper_canary")),
+                    "variant_id": str(approval.get("variant_id", "") or ""),
                     "execution_mode": str(
                         approval.get("execution_mode", "paper")
                     ),
                     "mode": str(approval.get("mode", "paper")),
-                    "operator_override": str(approval.get("operator_override", "") or ""),
                     "timeframe": str(approval.get("timeframe", "") or ""),
                 }
             )
@@ -132,14 +146,6 @@ def run_implementation(context: TickContext) -> PipelineResult:
         captured_at=context.started_at,
         orders=submitted_orders,
     )
-    if canary_active and submitted_orders:
-        updater = getattr(context.usage_ledger, "update_paper_canary_state", None)
-        if callable(updater):
-            updater(
-                updated_at=context.started_at,
-                last_signal_at=context.started_at,
-                last_entry_at=context.started_at,
-            )
     broker_ids = sorted(
         {
             str(item.get("broker_id", "")).strip().lower()
@@ -163,8 +169,7 @@ def run_implementation(context: TickContext) -> PipelineResult:
             str(order.get("symbol", "")).upper() for order in submitted_orders
         ]
         result["latest_status"] = submitted_orders[0].get("status", "")
-        if canary_active:
-            result["execution_mode"] = PAPER_CANARY_EXECUTION_MODE
+        result["execution_mode"] = "paper"
     if submission_errors:
         result["error_count"] = len(submission_errors)
         result["first_error"] = submission_errors[0]["error"]

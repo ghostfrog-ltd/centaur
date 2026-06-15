@@ -20,6 +20,8 @@ execution_paper_module = importlib.import_module(
 )
 run_implementation = execution_paper_module.run_implementation
 
+VARIANT_ID = "mean_reversion.snapback:snapback_generated_equity_6ac8a2d355:1Hour:7bb2d5e1c655"
+
 
 class _StubPortfolioPlanner:
     def __init__(self, report):
@@ -30,9 +32,10 @@ class _StubPortfolioPlanner:
 
 
 class _StubLedger:
-    def __init__(self, promotions=None, evaluations=None):
+    def __init__(self, promotions=None, evaluations=None, definitions=None):
         self.promotions = dict(promotions or {})
         self.evaluations = list(evaluations or [])
+        self.definitions = [dict(row) for row in list(definitions or [])]
         self.record_calls = []
         self.evaluation_calls = []
 
@@ -46,6 +49,36 @@ class _StubLedger:
     def list_strategy_variant_evaluations(self, **_kwargs):
         self.evaluation_calls.append(dict(_kwargs))
         return list(self.evaluations)
+
+    def list_strategy_variant_definitions(self, *, base_strategy_id="", profile_id="", timeframe=""):
+        if self.definitions:
+            rows = list(self.definitions)
+            if base_strategy_id:
+                rows = [row for row in rows if row["base_strategy_id"] == base_strategy_id]
+            if profile_id:
+                rows = [row for row in rows if row["profile_id"] == profile_id]
+            if timeframe:
+                rows = [row for row in rows if row["timeframe"] == timeframe]
+            return [dict(row) for row in rows]
+        rows = []
+        for (strategy_id, promotion_profile_id), promotion in self.promotions.items():
+            if bool(promotion.get("paper_approved")):
+                rows.append(
+                    {
+                        "variant_id": "enabled-variant",
+                        "base_strategy_id": strategy_id,
+                        "profile_id": promotion_profile_id,
+                        "timeframe": timeframe or "1Hour",
+                        "enabled": True,
+                    }
+                )
+        if base_strategy_id:
+            rows = [row for row in rows if row["base_strategy_id"] == base_strategy_id]
+        if profile_id:
+            rows = [row for row in rows if row["profile_id"] == profile_id]
+        if timeframe:
+            rows = [row for row in rows if row["timeframe"] == timeframe]
+        return [dict(row) for row in rows]
 
 
 class PaperCandidateDecisionReportTests(unittest.TestCase):
@@ -343,18 +376,112 @@ class PaperCandidateDecisionReportTests(unittest.TestCase):
         )
         self.assertEqual(built["next_portfolio_action"], "diagnose_next_best_strategy")
 
-    def test_only_manual_passing_audit_can_set_paper_trading_allowed_yes(self) -> None:
+    def test_exact_variant_manual_approval_sets_paper_trading_allowed_yes(self) -> None:
         built = self._report(
             ranked_strategies=[
                 self._strategy(
+                    profile_id="snapback_generated_equity_6ac8a2d355",
                     research_status="paper_candidate_requires_manual_approval",
+                    selected_variant_id=VARIANT_ID,
                     audit_report={"audit_verdict": "paper_candidate_audit_pass"},
                 )
             ],
-            promotions={("mean_reversion.snapback", "snapback"): {"paper_approved": True}},
+            current_known_best_candidate={
+                "base_strategy_id": "mean_reversion.snapback",
+                "profile_id": "snapback_generated_equity_6ac8a2d355",
+                "timeframe": "1Hour",
+            },
+            blocked_or_parked_candidate={
+                "base_strategy_id": "mean_reversion.snapback",
+                "profile_id": "snapback_generated_equity_6ac8a2d355",
+                "timeframe": "1Hour",
+            },
+            promotions={
+                ("mean_reversion.snapback", "snapback_generated_equity_6ac8a2d355"): {
+                    "paper_approved": True,
+                }
+            },
+            definitions=[self._definition(enabled=True)],
         ).build_report()
-        self.assertEqual(built["paper_candidate_status"], "eligible")
+        self.assertEqual(built["strategy_id"], "mean_reversion.snapback")
+        self.assertEqual(built["profile_id"], "snapback_generated_equity_6ac8a2d355")
+        self.assertEqual(built["timeframe"], "1Hour")
+        self.assertEqual(built["enabled_variant_id"], VARIANT_ID)
+        self.assertEqual(built["enabled_exact_variant_id"], VARIANT_ID)
+        self.assertEqual(built["current_paper_candidate"], VARIANT_ID)
+        self.assertEqual(built["candidate_exit_contract_loaded"], "yes")
+        self.assertEqual(built["paper_runtime_uses_candidate_contract"], "yes")
+        self.assertEqual(built["generic_exit_defaults_used"], "no")
+        self.assertEqual(built["fallbacks_used"], [])
+        self.assertEqual(built["paper_approval_readiness"], "approved")
+        self.assertEqual(built["paper_candidate_status"], "approved")
         self.assertEqual(built["paper_trading_allowed"], "yes")
+        self.assertEqual(built["blocked_or_parked_candidate"], "")
+        self.assertEqual(built["next_required_operator_action"], "monitor_exact_paper_candidate")
+        self.assertEqual(built["live_trading_allowed"], "no")
+        self.assertEqual(built["live_orders_placed"], 0)
+
+    def test_exact_variant_ready_without_manual_approval_does_not_allow_paper_trading(self) -> None:
+        built = self._report(
+            ranked_strategies=[
+                self._strategy(
+                    profile_id="snapback_generated_equity_6ac8a2d355",
+                    research_status="paper_candidate_requires_manual_approval",
+                    selected_variant_id=VARIANT_ID,
+                    audit_report={"audit_verdict": "paper_candidate_audit_pass"},
+                )
+            ],
+            current_known_best_candidate={
+                "base_strategy_id": "mean_reversion.snapback",
+                "profile_id": "snapback_generated_equity_6ac8a2d355",
+                "timeframe": "1Hour",
+            },
+            definitions=[self._definition(enabled=True)],
+        ).build_report()
+
+        self.assertEqual(built["enabled_variant_id"], VARIANT_ID)
+        self.assertEqual(built["enabled_exact_variant_id"], VARIANT_ID)
+        self.assertEqual(built["current_paper_candidate"], VARIANT_ID)
+        self.assertEqual(built["candidate_exit_contract_loaded"], "yes")
+        self.assertEqual(built["paper_runtime_uses_candidate_contract"], "yes")
+        self.assertEqual(built["generic_exit_defaults_used"], "no")
+        self.assertEqual(built["fallbacks_used"], [])
+        self.assertEqual(built["paper_approval_readiness"], "ready_for_manual_paper_approval")
+        self.assertEqual(built["paper_candidate_status"], "eligible")
+        self.assertEqual(built["paper_trading_allowed"], "no")
+        self.assertEqual(built["next_required_operator_action"], "manual_paper_approval_required")
+
+    def test_profile_approval_without_enabled_exact_variant_does_not_allow_paper_trading(self) -> None:
+        built = self._report(
+            ranked_strategies=[
+                self._strategy(
+                    profile_id="snapback_generated_equity_6ac8a2d355",
+                    research_status="paper_candidate_requires_manual_approval",
+                    selected_variant_id=VARIANT_ID,
+                    audit_report={"audit_verdict": "paper_candidate_audit_pass"},
+                )
+            ],
+            current_known_best_candidate={
+                "base_strategy_id": "mean_reversion.snapback",
+                "profile_id": "snapback_generated_equity_6ac8a2d355",
+                "timeframe": "1Hour",
+            },
+            promotions={
+                ("mean_reversion.snapback", "snapback_generated_equity_6ac8a2d355"): {
+                    "paper_approved": True,
+                }
+            },
+            definitions=[self._definition(enabled=False)],
+        ).build_report()
+
+        self.assertEqual(built["enabled_variant_id"], "")
+        self.assertIsNone(built["current_paper_candidate"])
+        self.assertEqual(built["paper_candidate_status"], "blocked")
+        self.assertEqual(built["paper_trading_allowed"], "no")
+        self.assertEqual(
+            built["paper_approval_readiness"],
+            "blocked_replay_runtime_contract_mismatch",
+        )
 
     def test_data_gap_candidate_cannot_become_paper_candidate(self) -> None:
         built = self._report(
@@ -928,6 +1055,7 @@ class PaperCandidateDecisionReportTests(unittest.TestCase):
         ledger = _StubLedger(
             promotions=overrides.pop("promotions", None),
             evaluations=overrides.pop("evaluations", None),
+            definitions=overrides.pop("definitions", None),
         )
         report.usage_ledger = ledger
         planner_report = {
@@ -973,6 +1101,20 @@ class PaperCandidateDecisionReportTests(unittest.TestCase):
         }
         row.update(overrides)
         return row
+
+    def _definition(self, *, enabled: bool) -> dict[str, object]:
+        return {
+            "variant_id": VARIANT_ID,
+            "base_strategy_id": "mean_reversion.snapback",
+            "profile_id": "snapback_generated_equity_6ac8a2d355",
+            "timeframe": "1Hour",
+            "enabled": enabled,
+            "params_json": {
+                "stop_loss_pct": 0.01,
+                "target_multiple": 1.1,
+                "holding_window_minutes": 240,
+            },
+        }
 
 
 if __name__ == "__main__":

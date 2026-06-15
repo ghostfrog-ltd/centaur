@@ -37,6 +37,7 @@ class SmtpEmailClient:
         *,
         subject: str,
         body: str,
+        html_body: str = "",
         from_address: str,
         to_addresses: tuple[str, ...] | list[str],
     ) -> None:
@@ -54,6 +55,8 @@ class SmtpEmailClient:
         message["From"] = sender
         message["To"] = ", ".join(recipients)
         message.set_content(str(body or ""))
+        if str(html_body or "").strip():
+            message.add_alternative(str(html_body), subtype="html")
 
         try:
             if self.use_ssl:

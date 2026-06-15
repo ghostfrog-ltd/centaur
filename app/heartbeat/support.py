@@ -17,6 +17,12 @@ from app.framework.adapters.execution import ExecutionAdapterError, get_executio
 from app.framework.adapters.market_data import MarketDataAdapterError, get_market_data_adapter
 from app.framework.runtime.execution_router import ExecutionRouter
 from app.framework.runtime.mode_context import mode_context_from_config
+from app.framework.runtime.paper_execution_contract import (
+    EXACT_REPLAY_CONTRACT_POLICY,
+    contract_stop_price,
+    contract_target_price,
+    execution_contract_from_variant_definition,
+)
 
 from app.framework.adapters.alpaca import summarize_latest_bars
 from app.framework.adapters.brokers import BrokerAdapterError, get_broker_adapter
@@ -26,16 +32,8 @@ from app.framework.runtime.attention_alerts import (
     build_event_id as _build_attention_event_id,
     create_attention_alert as _create_attention_alert,
 )
-from app.framework.reporting.promotion_gate import PromotionGateReport
 from app.framework.reporting.operator_summary import OperatorSummaryReport
-from app.framework.reporting.paper_canary import (
-    PAPER_CANARY_BROKER_ID,
-    PAPER_CANARY_COOLDOWN_MINUTES,
-    PAPER_CANARY_EXECUTION_MODE,
-    PAPER_CANARY_MAX_NEW_ENTRIES_PER_DAY,
-    PAPER_CANARY_MAX_NOTIONAL_USD,
-    PAPER_CANARY_MAX_OPEN_TRADES,
-)
+from app.framework.reporting.strategy_variant_research import StrategyVariantResearchService
 from app.framework.reporting.threshold_advisor import ThresholdAdvisor
 from app.framework.runtime.models import TickContext
 from app.framework.runtime.slack import SlackNotificationError, SlackWebhookClient
@@ -60,41 +58,67 @@ ALPACA_PDT_MIN_EQUITY_USD = 25_000.0
 EXIT_QUALITY_TARGET_PCTS = (1.25, 1.5, 1.75, 2.0)
 
 
-def _paper_canary_state(context: TickContext) -> dict[str, Any] | None:
-    state = context.state.get("paper_canary_state")
-    if isinstance(state, dict):
-        return state
-    getter = getattr(context.usage_ledger, "get_paper_canary_state", None)
-    if not callable(getter):
+def _enabled_paper_variant(
+    context: TickContext,
+    *,
+    strategy_id: str,
+    profile_id: str,
+    proposal_variant_id: str = "",
+) -> dict[str, Any] | None:
+    definitions = getattr(context.usage_ledger, "list_strategy_variant_definitions", None)
+    if not callable(definitions):
         return None
-    state = getter()
-    if isinstance(state, dict):
-        context.state["paper_canary_state"] = state
-        return state
-    return None
+    matches = [
+        row
+        for row in definitions(base_strategy_id=strategy_id, profile_id=profile_id)
+        if bool(row.get("enabled"))
+    ]
+    if proposal_variant_id:
+        for row in matches:
+            if str(row.get("variant_id", "") or "") == proposal_variant_id:
+                return row
+        return None
+    if not matches:
+        return None
+    matches.sort(
+        key=lambda row: (
+            row.get("latest_evaluation_at")
+            or row.get("created_at")
+            or datetime(1970, 1, 1).astimezone(),
+            str(row.get("variant_id", "") or ""),
+        ),
+        reverse=True,
+    )
+    return matches[0]
 
 
-def _paper_canary_active(context: TickContext) -> bool:
-    state = _paper_canary_state(context)
-    return bool(isinstance(state, dict) and state.get("active"))
-
-
-def _paper_canary_timeframe_matches(*, requested_timeframe: str, proposal: dict[str, Any]) -> bool:
-    normalized_requested = str(requested_timeframe or "").strip().lower()
-    if not normalized_requested:
-        return True
-    proposal_timeframe = str(
-        proposal.get("timeframe")
-        or proposal.get("holding_window_code")
-        or ""
-    ).strip().lower()
-    aliases = {
-        "15min": {"15min", "15m"},
-        "1hour": {"1hour", "1h", "60min", "60m"},
-        "1day": {"1day", "1d"},
-    }
-    expected = aliases.get(normalized_requested, {normalized_requested})
-    return proposal_timeframe in expected
+def _paper_contract_for_enabled_variant(
+    context: TickContext,
+    enabled_variant: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if not enabled_variant:
+        return {}
+    profile = None
+    params = dict(enabled_variant.get("params_json", {}) or {})
+    if not all(
+        params.get(key) not in (None, "")
+        for key in ("stop_loss_pct", "target_multiple", "holding_window_minutes")
+    ):
+        try:
+            profile = StrategyVariantResearchService(
+                config=context.config,
+                usage_ledger=context.usage_ledger,
+            )._resolve_profile(  # noqa: SLF001
+                base_strategy_id=str(enabled_variant.get("base_strategy_id", "") or ""),
+                profile_id=str(enabled_variant.get("profile_id", "") or ""),
+                timeframe=str(enabled_variant.get("timeframe", "") or ""),
+            )
+        except Exception:
+            profile = None
+    return execution_contract_from_variant_definition(
+        dict(enabled_variant),
+        profile=profile,
+    )
 
 
 def _paper_min_projected_gain_pct(config: Any, asset_class: str) -> float:
@@ -840,11 +864,26 @@ def _build_slack_hourly_status_alert(context: TickContext) -> dict[str, Any] | N
             f"paper_equity=${_fmt_optional_float(account_summary.get('equity'))}"
             f" open_pl=${_fmt_optional_float(account_summary.get('open_position_unrealized_pl'))}"
         ),
+    ]
+    autonomous = dict(context.state.get("autonomous_learning", {}) or {})
+    if autonomous:
+        detail_parts.append(
+            "research_loop"
+            f" exhausted={autonomous.get('variant_research_previous_identity_exhausted', '-') or '-'}"
+            f" next={autonomous.get('variant_research_next_identity_selected', '-') or '-'}"
+            f" ran={autonomous.get('variant_research_next_identity_ran', '-') or '-'}"
+            f" promoted={autonomous.get('variant_research_follow_up_promotion_happened', '-') or '-'}"
+            " paper_exact_variant="
+            f"{autonomous.get('variant_research_follow_up_paper_execution_has_enabled_exact_variant', '-') or '-'}"
+        )
+    detail_parts.extend(
+        [
         (
             "If this hourly status stops arriving, check the Centaur scheduler "
             "before trusting dashboard freshness."
         ),
-    ]
+        ]
+    )
     return {
         "level": "info",
         "event_key": "centaur_hourly_status",
@@ -1220,79 +1259,110 @@ def _build_paper_trade_approval(
         return None, {"symbol": symbol, "strategy_id": strategy_id, "reason": "invalid_stop_loss"}
     if target_price is None or target_price <= entry_price:
         return None, {"symbol": symbol, "strategy_id": strategy_id, "reason": "invalid_target_price"}
+    enabled_variant = _enabled_paper_variant(
+        context,
+        strategy_id=strategy_id,
+        profile_id=str(proposal.get("profile_id", "")),
+        proposal_variant_id=str(proposal.get("variant_id", "") or ""),
+    )
+    paper_contract = _paper_contract_for_enabled_variant(context, enabled_variant)
+    paper_contract_loaded = str(paper_contract.get("paper_contract_loaded", "no")) == "yes"
+    paper_contract_matches = str(paper_contract.get("paper_would_execute_exact_same_rules", "no")) == "yes"
+    paper_contract_blockers = list(paper_contract.get("paper_contract_match_blockers", []) or [])
+    if paper_contract_loaded and paper_contract_matches:
+        contract_stop = contract_stop_price(entry_price=entry_price, contract=paper_contract)
+        contract_target = contract_target_price(entry_price=entry_price, contract=paper_contract)
+        if contract_stop is None or contract_stop <= 0:
+            return None, {
+                "symbol": symbol,
+                "strategy_id": strategy_id,
+                "reason": "paper_execution_contract_unresolved",
+                "contract_blockers": ["paper_stop_loss_price_unresolved"],
+            }
+        if contract_target is None or contract_target <= entry_price:
+            return None, {
+                "symbol": symbol,
+                "strategy_id": strategy_id,
+                "reason": "paper_execution_contract_unresolved",
+                "contract_blockers": ["paper_target_price_unresolved"],
+            }
+        stop_loss_price = contract_stop
+        target_price = contract_target
+        proposal = {
+            **proposal,
+            "stop_loss_price": stop_loss_price,
+            "target_price": target_price,
+            "risk_pct": round(float(paper_contract["paper_stop_loss_pct"]) * 100.0, 6),
+            "target_return_pct": round(float(paper_contract["paper_target_pct"]) * 100.0, 6),
+            "holding_window_code": f"{int(paper_contract['paper_holding_window_minutes'])}m",
+            "holding_window_minutes": int(paper_contract["paper_holding_window_minutes"]),
+            "managed_exit_policy": paper_contract["paper_managed_exit_policy"],
+            "profit_exit_window_minutes": int(paper_contract["paper_profit_exit_window_minutes"] or 0),
+            "max_hold_window_minutes": int(paper_contract["paper_max_hold_window_minutes"] or 0),
+        }
     projected_gain_pct = (target_price - entry_price) / entry_price
-    min_projected_gain_pct = _paper_min_projected_gain_pct(config, asset_class)
-    if projected_gain_pct < min_projected_gain_pct:
+    # Exact replay-contract variants use their frozen replay target as the
+    # candidate-specific gain gate; otherwise a global paper floor would silently
+    # block or reshape the candidate that was reviewed for manual approval.
+    min_projected_gain_pct = (
+        float(paper_contract["paper_target_pct"])
+        if paper_contract_loaded and paper_contract_matches
+        else _paper_min_projected_gain_pct(config, asset_class)
+    )
+    if projected_gain_pct + 0.000000001 < min_projected_gain_pct:
         return None, {
             "symbol": symbol,
             "strategy_id": strategy_id,
             "reason": "projected_gain_too_thin",
         }
 
-    canary_state = _paper_canary_state(context)
-    canary_active = bool(isinstance(canary_state, dict) and canary_state.get("active"))
-    if canary_active:
-        if broker_id != PAPER_CANARY_BROKER_ID:
-            return None, {
-                "symbol": symbol,
-                "strategy_id": strategy_id,
-                "reason": "paper_canary_requires_alpaca_paper",
-            }
-        if not str(canary_state.get("operator_override", "") or "").strip():
-            return None, {
-                "symbol": symbol,
-                "strategy_id": strategy_id,
-                "reason": "paper_canary_operator_override_required",
-            }
-        if (
-            str(canary_state.get("strategy_id", "") or "").strip() != strategy_id
-            or str(canary_state.get("profile_id", "") or "").strip() != str(proposal.get("profile_id", ""))
-            or not _paper_canary_timeframe_matches(
-                requested_timeframe=str(canary_state.get("timeframe", "") or ""),
-                proposal=proposal,
-            )
-        ):
-            return None, {
-                "symbol": symbol,
-                "strategy_id": strategy_id,
-                "reason": "paper_canary_candidate_mismatch",
-            }
-        notional_usd = min(PAPER_CANARY_MAX_NOTIONAL_USD, _notional_usd_for_broker(context, broker_id))
-        if notional_usd <= 0:
-            return None, {"symbol": symbol, "strategy_id": strategy_id, "reason": "qty_too_small"}
-    else:
-        promotion = PromotionGateReport(
-            config=config,
-            usage_ledger=context.usage_ledger,
-        ).get_paper_approval(
+    get_strategy_promotion = getattr(context.usage_ledger, "get_strategy_promotion", None)
+    promotion: dict[str, Any] | None = None
+    if callable(get_strategy_promotion):
+        raw_promotion = get_strategy_promotion(
             strategy_id=strategy_id,
             profile_id=str(proposal.get("profile_id", "")),
         )
-        if promotion is None or not promotion.paper_approved:
-            return None, {
-                "symbol": symbol,
-                "strategy_id": strategy_id,
-                "reason": "paper_promotion_required",
-            }
-        if promotion.research_only_profile and not promotion.paper_execution_profile:
-            return None, {
-                "symbol": symbol,
-                "strategy_id": strategy_id,
-                "reason": "research_only_profile_not_converted_for_paper_execution",
-            }
+        if isinstance(raw_promotion, dict):
+            promotion = raw_promotion
+    if not promotion or not bool(promotion.get("paper_approved")):
+        return None, {
+            "symbol": symbol,
+            "strategy_id": strategy_id,
+            "profile_id": str(proposal.get("profile_id", "")),
+            "broker_id": broker_id,
+            "reason": "paper_promotion_required",
+        }
 
-        notional_usd = _notional_usd_for_broker(context, broker_id)
-        if notional_usd <= 0:
-            return None, {"symbol": symbol, "strategy_id": strategy_id, "reason": "qty_too_small"}
-        if (
-            promotion.max_paper_notional_usd > 0
-            and notional_usd > promotion.max_paper_notional_usd
-        ):
-            return None, {
-                "symbol": symbol,
-                "strategy_id": strategy_id,
-                "reason": "promotion_max_notional_exceeded",
-            }
+    if enabled_variant is None:
+        return None, {
+            "symbol": symbol,
+            "strategy_id": strategy_id,
+            "reason": "paper_variant_not_enabled",
+        }
+    if not paper_contract_loaded or not paper_contract_matches:
+        return None, {
+            "symbol": symbol,
+            "strategy_id": strategy_id,
+            "profile_id": str(proposal.get("profile_id", "")),
+            "variant_id": str(enabled_variant.get("variant_id", "") or ""),
+            "reason": "paper_execution_contract_unresolved",
+            "contract_blockers": paper_contract_blockers
+            or list(paper_contract.get("paper_contract_blockers", []) or [])
+            or list(paper_contract.get("replay_contract_blockers", []) or []),
+        }
+    notional_usd = _notional_usd_for_broker(context, broker_id)
+    if notional_usd <= 0:
+        return None, {"symbol": symbol, "strategy_id": strategy_id, "reason": "qty_too_small"}
+    max_paper_notional_usd = float(promotion.get("max_paper_notional_usd", 0.0) or 0.0)
+    if max_paper_notional_usd > 0 and notional_usd > max_paper_notional_usd:
+        return None, {
+            "symbol": symbol,
+            "strategy_id": strategy_id,
+            "profile_id": str(proposal.get("profile_id", "")),
+            "broker_id": broker_id,
+            "reason": "promotion_notional_cap_exceeded",
+        }
 
     recent_strategy_orders = [
         item
@@ -1301,13 +1371,6 @@ def _build_paper_trade_approval(
         and str(item.get("profile_id", "")) == str(proposal.get("profile_id", ""))
         and str(item.get("broker_id", "")).strip().lower() == broker_id
     ]
-    if canary_active:
-        recent_strategy_orders = [
-            item
-            for item in recent_strategy_orders
-            if str(item.get("mode", "")).strip().lower() == PAPER_CANARY_EXECUTION_MODE
-            or bool((item.get("raw_json") or {}).get("paper_canary"))
-        ]
     latest_submitted_at = None
     active_order_like_count = 0
     for item in recent_strategy_orders:
@@ -1322,49 +1385,22 @@ def _build_paper_trade_approval(
             latest_submitted_at = submitted_at
         if side == "buy" and status not in {"canceled", "cancelled", "rejected"}:
             active_order_like_count += 1
-    cooldown_minutes = PAPER_CANARY_COOLDOWN_MINUTES if canary_active else promotion.cooldown_minutes
+    cooldown_minutes = int(promotion.get("cooldown_minutes", 0) or 0)
     if cooldown_minutes > 0 and latest_submitted_at is not None:
         minutes_since_last = (context.started_at - latest_submitted_at).total_seconds() / 60.0
         if minutes_since_last < cooldown_minutes:
             return None, {
                 "symbol": symbol,
                 "strategy_id": strategy_id,
-                "reason": "paper_canary_cooldown_active" if canary_active else "promotion_cooldown_active",
+                "reason": "promotion_cooldown_active",
             }
-    max_open_trades = PAPER_CANARY_MAX_OPEN_TRADES if canary_active else promotion.max_open_trades
+    max_open_trades = int(promotion.get("max_open_trades", 0) or 0)
     if max_open_trades > 0 and active_order_like_count >= max_open_trades:
         return None, {
             "symbol": symbol,
             "strategy_id": strategy_id,
-            "reason": "paper_canary_max_open_trades_reached" if canary_active else "promotion_max_open_trades_reached",
+            "reason": "promotion_max_open_trades_reached",
         }
-    if canary_active:
-        today = context.started_at.date()
-        entries_today = 0
-        for item in recent_strategy_orders:
-            if str(item.get("side", "")).strip().lower() != "buy":
-                continue
-            submitted_at = _coerce_datetime(item.get("submitted_at")) or _coerce_datetime(
-                item.get("captured_at")
-            )
-            raw = item.get("raw_json", {})
-            if not isinstance(raw, dict):
-                raw = {}
-            if (
-                submitted_at is not None
-                and submitted_at.astimezone().date() == today
-                and (
-                    str(item.get("mode", "")).strip().lower() == PAPER_CANARY_EXECUTION_MODE
-                    or bool(raw.get("paper_canary"))
-                )
-            ):
-                entries_today += 1
-        if entries_today >= PAPER_CANARY_MAX_NEW_ENTRIES_PER_DAY:
-            return None, {
-                "symbol": symbol,
-                "strategy_id": strategy_id,
-                "reason": "paper_canary_daily_entry_limit_reached",
-            }
 
     try:
         adapter = get_execution_adapter(context, broker_id)
@@ -1428,27 +1464,58 @@ def _build_paper_trade_approval(
             "stop_loss_price": stop_loss_price,
             "target_price": target_price,
             "projected_gain_pct": round(projected_gain_pct, 6),
-            "paper_canary": canary_active,
-            "execution_mode": PAPER_CANARY_EXECUTION_MODE if canary_active else "paper",
-            "mode": PAPER_CANARY_EXECUTION_MODE if canary_active else "paper",
-            "timeframe": str(canary_state.get("timeframe", "") if canary_active else proposal.get("timeframe", "")),
-            "operator_override": str(canary_state.get("operator_override", "") if canary_active else ""),
-            "holding_window_code": _paper_exit_policy_holding_window_code(
-                strategy_id=strategy_id,
-                proposal=proposal,
+            "variant_id": str(enabled_variant.get("variant_id", "") or str(proposal.get("variant_id", "") or "")),
+            "execution_contract_policy": paper_contract.get("execution_contract_policy", ""),
+            "replay_stop_loss_pct": paper_contract.get("replay_stop_loss_pct"),
+            "replay_target_pct": paper_contract.get("replay_target_pct"),
+            "replay_target_multiple": paper_contract.get("replay_target_multiple"),
+            "replay_holding_window_minutes": paper_contract.get("replay_holding_window_minutes"),
+            "paper_stop_loss_pct": paper_contract.get("paper_stop_loss_pct"),
+            "paper_target_pct": paper_contract.get("paper_target_pct"),
+            "paper_target_multiple": paper_contract.get("paper_target_multiple"),
+            "paper_holding_window_minutes": paper_contract.get("paper_holding_window_minutes"),
+            "execution_mode": "paper",
+            "mode": "paper",
+            "timeframe": str(proposal.get("timeframe", "") or enabled_variant.get("timeframe", "") or ""),
+            "holding_window_code": (
+                f"{int(paper_contract['paper_holding_window_minutes'])}m"
+                if paper_contract_loaded and paper_contract_matches
+                else _paper_exit_policy_holding_window_code(
+                    strategy_id=strategy_id,
+                    proposal=proposal,
+                )
             ),
-            "holding_window_minutes": _paper_exit_policy_holding_window_minutes(
-                strategy_id=strategy_id,
-                proposal=proposal,
+            "holding_window_minutes": (
+                int(paper_contract["paper_holding_window_minutes"])
+                if paper_contract_loaded and paper_contract_matches
+                else _paper_exit_policy_holding_window_minutes(
+                    strategy_id=strategy_id,
+                    proposal=proposal,
+                )
             ),
-            "managed_exit_policy": _paper_managed_exit_policy(strategy_id=strategy_id),
-            "profit_exit_window_minutes": _paper_profit_exit_window_minutes(
-                strategy_id=strategy_id,
+            "managed_exit_policy": (
+                str(paper_contract["paper_managed_exit_policy"])
+                if paper_contract_loaded and paper_contract_matches
+                else _paper_managed_exit_policy(strategy_id=strategy_id)
             ),
-            "max_hold_window_minutes": _paper_max_hold_window_minutes(
-                strategy_id=strategy_id,
-                proposal=proposal,
+            "profit_exit_window_minutes": (
+                int(paper_contract["paper_profit_exit_window_minutes"] or 0)
+                if paper_contract_loaded and paper_contract_matches
+                else _paper_profit_exit_window_minutes(
+                    strategy_id=strategy_id,
+                )
             ),
+            "max_hold_window_minutes": (
+                int(paper_contract["paper_max_hold_window_minutes"] or 0)
+                if paper_contract_loaded and paper_contract_matches
+                else _paper_max_hold_window_minutes(
+                    strategy_id=strategy_id,
+                    proposal=proposal,
+                )
+            ),
+            "profit_capture_pct": paper_contract.get("paper_profit_capture_pct")
+            if paper_contract_loaded and paper_contract_matches
+            else getattr(config, "paper_execution_profit_capture_pct", None),
             "order_request": order_request,
         },
         None,
@@ -1770,8 +1837,6 @@ def _paper_execution_broker_ids_for_asset_class(
     return deduped
 
 def _active_paper_broker_ids(context: TickContext) -> list[str]:
-    if _paper_canary_active(context):
-        return [PAPER_CANARY_BROKER_ID]
     broker_ids: list[str] = []
     for asset_class in ("equity", "crypto"):
         for broker_id in _paper_execution_broker_ids_for_asset_class(
@@ -2683,10 +2748,16 @@ def _build_exit_order_request(
     broker_id = str(
         entry_order.get("broker_id") or position.get("broker_id") or "alpaca_paper"
     ).strip().lower() or "alpaca_paper"
-    profit_capture_pct = _current_profit_capture_pct(
-        context=context,
-        broker_id=broker_id,
-    )
+    # Exact replay-contract paper entries must not be reshaped later by the
+    # mutable global profit-capture knob; their stored target/hold contract is
+    # the approval audit trail reviewed before broker paper enablement.
+    if str(raw.get("planned_execution_contract_policy", "") or "") == EXACT_REPLAY_CONTRACT_POLICY:
+        profit_capture_pct = _as_float(raw.get("planned_profit_capture_pct"))
+    else:
+        profit_capture_pct = _current_profit_capture_pct(
+            context=context,
+            broker_id=broker_id,
+        )
     entry_submitted_at = _coerce_datetime(
         entry_order.get("submitted_at") or entry_order.get("captured_at")
     )
@@ -2855,7 +2926,11 @@ def _build_exit_order_request(
             "exit_reason": exit_reason,
             "exit_quality_audit": exit_quality_audit,
             "latest_close_price": close_price,
-            "paper_canary": bool(raw.get("paper_canary") or entry_order.get("paper_canary")),
+            "variant_id": str(
+                raw.get("variant_id")
+                or entry_order.get("variant_id")
+                or ""
+            ),
             "execution_mode": str(
                 raw.get("execution_mode")
                 or entry_order.get("execution_mode")

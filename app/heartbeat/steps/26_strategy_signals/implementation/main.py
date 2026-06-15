@@ -71,9 +71,11 @@ def run_implementation(context: TickContext) -> PipelineResult:
         tick_id=context.tick_id,
         candidates=candidates,
         config=context.config,
+        usage_ledger=context.usage_ledger,
         market_context={
             "market_gate": context.state["market_gate"],
             "account_equity": context.state["alpaca_account"]["summary"]["equity"],
+            "execution_lane": "paper" if context.config.centaur_environment != "live" else "live",
             "market_data_source_used_for_strategy": context.state.get("market_scan", {})
             .get("result", {})
             .get("market_data_source_used_for_strategy", {}),

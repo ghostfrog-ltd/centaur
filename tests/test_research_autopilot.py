@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 from io import StringIO
 import json
+import subprocess
 import sys
 import unittest
 
@@ -37,6 +38,9 @@ class _StubPaperReporter:
 class _StubLedger:
     def __init__(self):
         self.persisted = []
+        self.definitions = []
+        self.evaluations = []
+        self.definition_status_updates = []
         self.paper_trade_orders_recorded = 0
         self.live_trade_orders_recorded = 0
 
@@ -44,8 +48,57 @@ class _StubLedger:
         self.persisted.append(dict(kwargs))
         return dict(kwargs)
 
+    def list_strategy_variant_definitions(self, **kwargs):
+        rows = []
+        for row in self.definitions:
+            if kwargs.get("base_strategy_id") and row.get("base_strategy_id") != kwargs["base_strategy_id"]:
+                continue
+            if kwargs.get("profile_id") and row.get("profile_id") != kwargs["profile_id"]:
+                continue
+            if kwargs.get("timeframe") and row.get("timeframe") != kwargs["timeframe"]:
+                continue
+            rows.append(dict(row))
+        return rows
+
+    def update_strategy_variant_definition_status(self, **kwargs):
+        self.definition_status_updates.append(dict(kwargs))
+
+    def list_strategy_variant_evaluations(self, **kwargs):
+        rows = []
+        for row in self.evaluations:
+            if kwargs.get("base_strategy_id") and row.get("base_strategy_id") != kwargs["base_strategy_id"]:
+                continue
+            if kwargs.get("profile_id") and row.get("profile_id") != kwargs["profile_id"]:
+                continue
+            if kwargs.get("timeframe") and row.get("timeframe") != kwargs["timeframe"]:
+                continue
+            rows.append(dict(row))
+        return rows[: int(kwargs.get("limit", len(rows)) or len(rows))]
+
 
 class ResearchAutopilotTests(unittest.TestCase):
+    def test_subprocess_executor_returns_timeout_result(self) -> None:
+        runner = ResearchAutopilotRunner(
+            planner=_StubPlanner([]),
+            paper_reporter=_StubPaperReporter([]),
+            usage_ledger=_StubLedger(),
+        )
+        runner._active_command_timeout_seconds = 3.0
+        original_run = subprocess.run
+
+        def fake_run(*_args, **kwargs):
+            self.assertEqual(kwargs.get("timeout"), 3.0)
+            raise subprocess.TimeoutExpired(cmd=["fake"], timeout=3.0, output="partial")
+
+        subprocess.run = fake_run
+        try:
+            result = runner._execute_subprocess_command(["fake"])
+        finally:
+            subprocess.run = original_run
+
+        self.assertEqual(result["exit_code"], 124)
+        self.assertIn("command_timed_out_after_seconds=3.0", result["stderr"])
+
     def test_executes_allowlisted_next_actionable_research_command(self) -> None:
         planner = _StubPlanner(
             [
@@ -336,6 +389,40 @@ class ResearchAutopilotTests(unittest.TestCase):
         self.assertEqual(executed[0][2], "--research-expansion-planner")
         self.assertEqual(report["research_universe_status"], "exhausted_current_strategy_set")
 
+    def test_executes_exhausted_pool_expansion_from_next_safe_operator_command(self) -> None:
+        planner = _StubPlanner(
+            [
+                self._planner_report(
+                    candidate="",
+                    command="",
+                    next_action="no_actionable_candidate",
+                    research_universe_status="exhausted_current_strategy_set",
+                    portfolio_research_status="no_actionable_candidate",
+                    next_safe_operator_command=".venv-mac/bin/python main.py --research-expansion-planner",
+                ),
+                self._planner_report(
+                    candidate="",
+                    command="",
+                    next_action="no_actionable_candidate",
+                    research_universe_status="exhausted_current_strategy_set",
+                    portfolio_research_status="no_actionable_candidate",
+                ),
+            ]
+        )
+        executed = []
+        runner = ResearchAutopilotRunner(
+            usage_ledger=_StubLedger(),
+            planner=planner,
+            paper_reporter=_StubPaperReporter([self._paper_report(), self._paper_report()]),
+            command_executor=lambda argv: executed.append(list(argv)) or {"exit_code": 0, "stdout": "ok", "stderr": ""},
+        )
+
+        report = runner.run(max_steps=2)
+
+        self.assertEqual(executed[0][2], "--research-expansion-planner")
+        self.assertEqual(report["steps_run"], 1)
+        self.assertEqual(report["last_result_status"], "executed_research_only")
+
     def test_stops_at_max_steps(self) -> None:
         planner = _StubPlanner(
             [
@@ -371,6 +458,9 @@ class ResearchAutopilotTests(unittest.TestCase):
             "diagnosis_result_not_consumed_or_candidate_still_requires_same_action",
         )
         self.assertEqual(report["steps_run"], 1)
+        self.assertTrue(report["loop_diagnostics"]["repeated_action_key"])
+        self.assertEqual(report["loop_diagnostics"]["previous_matching_step"]["step_number"], 1)
+        self.assertEqual(report["loop_diagnostics"]["current_step"]["step_number"], 2)
 
     def test_stops_if_paper_candidate_status_requires_manual_review(self) -> None:
         runner = ResearchAutopilotRunner(
@@ -622,6 +712,106 @@ class ResearchAutopilotTests(unittest.TestCase):
         self.assertEqual(report["planner_candidate_after_parking"], "")
         self.assertEqual(report["data_runtime_action_detected"], "no")
 
+    def test_command_derived_candidate_identity_is_parked_and_rotates(self) -> None:
+        anonymous_generated_command = (
+            ".venv-mac/bin/python main.py --run-strategy-variant-research "
+            "--base-strategy crypto_research.range_breakout "
+            "--profile-id range_breakout_compression_release --timeframe 1Hour"
+        )
+        planner = _StubPlanner(
+            [
+                self._planner_report(
+                    candidate="",
+                    command=anonymous_generated_command,
+                    next_action="run_generated_variant_research",
+                ),
+                self._planner_report(
+                    candidate="",
+                    command=anonymous_generated_command,
+                    next_action="run_generated_variant_research",
+                ),
+                self._planner_report(
+                    candidate="crypto_momentum.trend/trend/1Day",
+                    command=(
+                        ".venv-mac/bin/python main.py --strategy-research-planner "
+                        "--base-strategy crypto_momentum.trend --profile-id trend --timeframe 1Day"
+                    ),
+                    next_action="diagnose_next_best_strategy",
+                ),
+                self._planner_report(candidate="", command="", next_action="no_actionable_candidate"),
+            ]
+        )
+        executed = []
+        runner = ResearchAutopilotRunner(
+            usage_ledger=_StubLedger(),
+            planner=planner,
+            paper_reporter=_StubPaperReporter([self._paper_report(), self._paper_report(), self._paper_report()]),
+            command_executor=lambda argv: executed.append(" ".join(argv)) or {"exit_code": 0, "stdout": "ok", "stderr": ""},
+        )
+
+        report = runner.run(max_steps=3)
+
+        self.assertEqual(report["steps_run"], 2)
+        self.assertEqual(
+            report["step_log"][0]["candidate"],
+            "crypto_research.range_breakout/range_breakout_compression_release/1Hour",
+        )
+        self.assertEqual(
+            report["parked_candidates_this_run"],
+            ["crypto_research.range_breakout/range_breakout_compression_release/1Hour"],
+        )
+        self.assertEqual(
+            planner.kwargs_history[2]["parked_candidate_keys_this_run"],
+            ["crypto_research.range_breakout/range_breakout_compression_release/1Hour"],
+        )
+        self.assertIn("crypto_momentum.trend --profile-id trend --timeframe 1Day", executed[1])
+        self.assertEqual(report["stop_reason"], "no_alternative_candidate")
+
+    def test_exhausted_or_parked_candidate_is_not_revisited_from_stale_command(self) -> None:
+        planner = _StubPlanner(
+            [
+                {
+                    **self._planner_report(
+                        candidate="momentum.volatility_breakout/volatility_breakout/15Min",
+                        command=(
+                            ".venv-mac/bin/python main.py --diagnose-next-best-strategy "
+                            "--base-strategy momentum.volatility_breakout "
+                            "--profile-id volatility_breakout --timeframe 15Min"
+                        ),
+                        next_action="diagnose_next_best_strategy",
+                    ),
+                    "ranked_strategies": [
+                        {
+                            "base_strategy_id": "momentum.volatility_breakout",
+                            "profile_id": "volatility_breakout",
+                            "timeframe": "15Min",
+                            "research_status": "exhausted",
+                            "parked_until": "new_data",
+                        }
+                    ],
+                }
+            ]
+        )
+        executed = []
+        runner = ResearchAutopilotRunner(
+            usage_ledger=_StubLedger(),
+            planner=planner,
+            paper_reporter=_StubPaperReporter([self._paper_report()]),
+            command_executor=lambda argv: executed.append(list(argv)) or {"exit_code": 0, "stdout": "ok", "stderr": ""},
+        )
+
+        report = runner.run(max_steps=2)
+
+        self.assertEqual(executed, [])
+        self.assertEqual(report["steps_run"], 0)
+        self.assertEqual(report["stop_reason"], "selected_candidate_not_actionable")
+        self.assertEqual(report["no_advance_reason"], "research_status_exhausted")
+        self.assertEqual(
+            report["next_actionable_research_candidate"],
+            "momentum.volatility_breakout/volatility_breakout/15Min",
+        )
+        self.assertEqual(report["paper_trading_allowed"], "no")
+
     def test_post_precompute_weak_dip_rebound_is_classified_and_rotates(self) -> None:
         planner = _StubPlanner(
             [
@@ -814,6 +1004,11 @@ class ResearchAutopilotTests(unittest.TestCase):
             report["data_runtime_stop_selection_reason"],
             "planner_retained_same_candidate_after_deprioritise_until_new_data_without_real_data_runtime_action",
         )
+        self.assertTrue(report["loop_diagnostics"]["repeated_action_key"])
+        self.assertEqual(
+            report["loop_diagnostics"]["why_parked_deprioritised_candidates_were_not_skipped"]["reason"],
+            "planner_returned_candidate_already_parked_in_this_run",
+        )
 
     def test_generated_candidate_no_progress_reports_operator_readable_reason(self) -> None:
         planner = _StubPlanner(
@@ -1003,10 +1198,15 @@ class ResearchAutopilotTests(unittest.TestCase):
 
         report = runner.run(max_steps=3)
 
-        self.assertEqual(report["step_log"][0]["classification_applied"], "deprioritise_until_new_data")
+        self.assertEqual(report["step_log"][0]["classification_applied"], "rejected_generated_idea")
         self.assertEqual(
             report["step_log"][0]["classification_reason"],
             "generated_candidate_was_classified_deprioritised",
+        )
+        self.assertEqual(report["step_log"][0]["generated_candidate_failure_status"], "rejected_generated_idea")
+        self.assertEqual(
+            report["step_log"][0]["generated_candidate_failure_category"],
+            "insufficient_signals",
         )
         self.assertNotIn("--diagnose-next-best-strategy --base-strategy crypto_research.range_breakout --profile-id range_breakout_compression_release --timeframe 1Hour", executed)
         self.assertEqual(report["paper_trading_allowed"], "no")
@@ -1022,6 +1222,409 @@ class ResearchAutopilotTests(unittest.TestCase):
             report["next_check_command"],
             ".venv-mac/bin/python main.py --strategy-portfolio-research-planner",
         )
+
+    def test_generated_candidate_db_lock_timeout_is_runtime_blocked_not_rejected(self) -> None:
+        candidate = "mean_reversion.snapback/snapback_generated_equity_6ac8a2d355/1Hour"
+        command = (
+            ".venv-mac/bin/python main.py --variant-research-cycle "
+            "--base-strategy mean_reversion.snapback "
+            "--profile-id snapback_generated_equity_6ac8a2d355 --timeframe 1Hour"
+        )
+        planner = _StubPlanner(
+            [
+                self._planner_report(
+                    candidate=candidate,
+                    command=command,
+                    next_action="run_near_miss_follow_on_research",
+                    lifecycle_status="near_miss_research_candidate",
+                ),
+                self._planner_report(
+                    candidate=candidate,
+                    command=command,
+                    next_action="run_near_miss_follow_on_research",
+                    lifecycle_status="near_miss_research_candidate",
+                ),
+            ]
+        )
+        ledger = _StubLedger()
+        ledger.definitions.append(
+            {
+                "variant_id": "generated.mean_reversion.snapback.snapback_generated_equity_6ac8a2d355.1Hour.v1",
+                "base_strategy_id": "mean_reversion.snapback",
+                "profile_id": "snapback_generated_equity_6ac8a2d355",
+                "timeframe": "1Hour",
+                "generation_reason": "research_expansion_candidate",
+                "params_json": {
+                    "__research_candidate_metadata__": {
+                        "candidate_id": "generated.mean_reversion.snapback.snapback_generated_equity_6ac8a2d355.1Hour.v1",
+                        "status": "near_miss_research_candidate",
+                    }
+                },
+            }
+        )
+        runner = ResearchAutopilotRunner(
+            usage_ledger=ledger,
+            planner=planner,
+            paper_reporter=_StubPaperReporter([self._paper_report(), self._paper_report()]),
+            command_executor=lambda _argv: {
+                "exit_code": 1,
+                "stdout": "",
+                "stderr": "psycopg.errors.LockNotAvailable: canceling statement due to lock timeout",
+            },
+        )
+
+        report = runner.run(max_steps=2)
+        step = report["step_log"][0]
+
+        self.assertEqual(report["last_result_status"], "runtime_blocked")
+        self.assertEqual(step["classification_applied"], "runtime_blocked")
+        self.assertEqual(step["generated_candidate_failure_status"], "runtime_blocked")
+        self.assertEqual(step["generated_candidate_failure_category"], "runtime_blocked")
+        self.assertEqual(step["generated_candidate_failure_reason"], "runtime_blocked:transient_db_lock_timeout")
+        self.assertEqual(ledger.definition_status_updates[0]["evaluation_status"], "runtime_blocked")
+        notes = json.loads(ledger.definition_status_updates[0]["notes"])
+        self.assertEqual(notes["status"], "runtime_blocked")
+        self.assertEqual(notes["failure_category"], "runtime_blocked")
+        self.assertEqual(notes["paper_trading_allowed"], "no")
+        self.assertNotEqual(step["classification_applied"], "rejected_generated_idea")
+
+    def test_same_generated_candidate_outcome_is_not_misclassified_by_history_diagnostics(self) -> None:
+        command = (
+            ".venv-mac/bin/python main.py --run-strategy-variant-research "
+            "--base-strategy crypto_research.range_breakout "
+            "--profile-id range_breakout_native_continuation_5dfee1ef92 --timeframe 15Min"
+        )
+        planner = _StubPlanner(
+            [
+                self._planner_report(
+                    candidate="crypto_research.range_breakout/range_breakout_native_continuation_5dfee1ef92/15Min",
+                    command=command,
+                    next_action="run_generated_variant_research",
+                    lifecycle_status="variant_research_pending",
+                ),
+                self._planner_report(
+                    candidate="crypto_research.range_breakout/range_breakout_native_continuation_5dfee1ef92/15Min",
+                    command=command,
+                    next_action="run_generated_variant_research",
+                    lifecycle_status="variant_research_completed",
+                ),
+            ]
+        )
+        runner = ResearchAutopilotRunner(
+            usage_ledger=_StubLedger(),
+            planner=planner,
+            paper_reporter=_StubPaperReporter([self._paper_report(), self._paper_report()]),
+            command_executor=lambda _argv: {
+                "exit_code": 0,
+                "stdout": "historical bars replay diagnostics completed",
+                "stderr": "",
+            },
+        )
+
+        report = runner.run(max_steps=1)
+
+        step = report["step_log"][0]
+        self.assertEqual(step["classification_applied"], "rejected_generated_idea")
+        self.assertEqual(
+            step["classification_reason"],
+            "variant_research_completed_but_same_generated_candidate_remains_next_action",
+        )
+        self.assertEqual(step["generated_candidate_failure_status"], "rejected_generated_idea")
+        self.assertEqual(step["generated_candidate_failure_category"], "insufficient_signals")
+        self.assertNotEqual(step["generated_candidate_failure_category"], "missing_data")
+
+    def test_generated_candidate_failure_uses_latest_nonzero_replay_evidence(self) -> None:
+        ledger = _StubLedger()
+        ledger.definitions = [
+            {
+                "variant_id": "generated.crypto_research.dip_rebound.dip_rebound_intraday_liquidity_retest.15Min.v1",
+                "base_strategy_id": "crypto_research.dip_rebound",
+                "profile_id": "dip_rebound_intraday_liquidity_retest",
+                "timeframe": "15Min",
+                "generation_reason": "research_expansion_candidate",
+                "params_json": {
+                    "__research_candidate_metadata__": {
+                        "candidate_id": "generated.crypto_research.dip_rebound.dip_rebound_intraday_liquidity_retest.15Min.v1",
+                        "source_profile_id": "dip_rebound",
+                    }
+                },
+            }
+        ]
+        ledger.evaluations = [
+            {
+                "variant_id": "research-autopilot",
+                "dataset_id": "research_autopilot_step_summary",
+                "base_strategy_id": "crypto_research.dip_rebound",
+                "profile_id": "dip_rebound_intraday_liquidity_retest",
+                "timeframe": "15Min",
+                "sample_size": 0,
+                "net_return_after_costs": 0.0,
+                "win_rate": 0.0,
+            },
+            {
+                "base_strategy_id": "crypto_research.dip_rebound",
+                "profile_id": "dip_rebound_intraday_liquidity_retest",
+                "timeframe": "15Min",
+                "sample_size": 1,
+                "net_return_after_costs": -0.704026,
+                "win_rate": 0.0,
+            }
+        ]
+        command = (
+            ".venv-mac/bin/python main.py --run-strategy-variant-research "
+            "--base-strategy crypto_research.dip_rebound "
+            "--profile-id dip_rebound_intraday_liquidity_retest --timeframe 15Min"
+        )
+        planner = _StubPlanner(
+            [
+                self._planner_report(
+                    candidate="crypto_research.dip_rebound/dip_rebound_intraday_liquidity_retest/15Min",
+                    command=command,
+                    next_action="run_generated_variant_research",
+                    lifecycle_status="variant_research_pending",
+                ),
+                self._planner_report(
+                    candidate="crypto_research.dip_rebound/dip_rebound_intraday_liquidity_retest/15Min",
+                    command=command,
+                    next_action="run_generated_variant_research",
+                    lifecycle_status="variant_research_completed",
+                ),
+                self._planner_report(candidate="", command="", next_action="no_actionable_candidate"),
+            ]
+        )
+        runner = ResearchAutopilotRunner(
+            usage_ledger=ledger,
+            planner=planner,
+            paper_reporter=_StubPaperReporter([self._paper_report(), self._paper_report()]),
+            command_executor=lambda _argv: {"exit_code": 0, "stdout": "ok with unrelated missing_data text", "stderr": ""},
+        )
+
+        report = runner.run(max_steps=2)
+
+        step = report["step_log"][0]
+        self.assertEqual(step["classification_applied"], "rejected_generated_idea")
+        self.assertEqual(step["generated_candidate_failure_status"], "insufficient_sample")
+        self.assertEqual(step["generated_candidate_failure_category"], "insufficient_sample")
+        self.assertIn("sample_size=1", step["generated_candidate_failure_reason"])
+        persisted_notes = json.loads(ledger.definition_status_updates[0]["notes"])
+        self.assertEqual(persisted_notes["failure_category"], "insufficient_sample")
+        self.assertEqual(persisted_notes["failure_status"], "insufficient_sample")
+
+    def test_generated_candidate_failure_is_persisted_and_runner_continues(self) -> None:
+        ledger = _StubLedger()
+        ledger.definitions = [
+            {
+                "variant_id": "generated.crypto_research.range_breakout.range_breakout_trend_reclaim.4Hour.v1",
+                "base_strategy_id": "crypto_research.range_breakout",
+                "profile_id": "range_breakout_trend_reclaim",
+                "timeframe": "4Hour",
+                "generation_reason": "research_expansion_candidate",
+                "params_json": {
+                    "__research_candidate_metadata__": {
+                        "candidate_id": "generated.crypto_research.range_breakout.range_breakout_trend_reclaim.4Hour.v1",
+                        "source_profile_id": "range_breakout",
+                    }
+                },
+            }
+        ]
+        failed_command = (
+            ".venv-mac/bin/python main.py --run-strategy-variant-research "
+            "--base-strategy crypto_research.range_breakout "
+            "--profile-id range_breakout_trend_reclaim --timeframe 4Hour"
+        )
+        next_command = (
+            ".venv-mac/bin/python main.py --run-strategy-variant-research "
+            "--base-strategy crypto_research.liquidation_wick_reclaim "
+            "--profile-id liquidation_wick_reclaim_hourly_retest --timeframe 1Hour"
+        )
+        planner = _StubPlanner(
+            [
+                {
+                    **self._planner_report(
+                        candidate="crypto_research.range_breakout/range_breakout_trend_reclaim/4Hour",
+                        command=failed_command,
+                        next_action="run_generated_variant_research",
+                        lifecycle_status="variant_research_pending",
+                    ),
+                    "ranked_strategies": [
+                        {
+                            "base_strategy_id": "crypto_research.range_breakout",
+                            "profile_id": "range_breakout_trend_reclaim",
+                            "timeframe": "4Hour",
+                            "generated_candidate_metadata": {
+                                "candidate_id": "generated.crypto_research.range_breakout.range_breakout_trend_reclaim.4Hour.v1"
+                            },
+                            "generated_candidate_lifecycle_status": "variant_research_pending",
+                        }
+                    ],
+                },
+                {
+                    **self._planner_report(
+                        candidate="crypto_research.range_breakout/range_breakout_trend_reclaim/4Hour",
+                        command=failed_command,
+                        next_action="run_generated_variant_research",
+                        lifecycle_status="variant_research_pending",
+                    ),
+                    "next_actionable_research_candidate": {
+                        "base_strategy_id": "crypto_research.range_breakout",
+                        "profile_id": "range_breakout_trend_reclaim",
+                        "timeframe": "4Hour",
+                        "lifecycle_status": "variant_research_pending",
+                        "no_progress_classification": "insufficient_history",
+                    },
+                },
+                self._planner_report(
+                    candidate="crypto_research.liquidation_wick_reclaim/liquidation_wick_reclaim_hourly_retest/1Hour",
+                    command=next_command,
+                    next_action="run_generated_variant_research",
+                    lifecycle_status="generated_not_evaluated",
+                ),
+                self._planner_report(candidate="", command="", next_action="no_actionable_candidate"),
+            ]
+        )
+        executed = []
+        runner = ResearchAutopilotRunner(
+            usage_ledger=ledger,
+            planner=planner,
+            paper_reporter=_StubPaperReporter([self._paper_report(), self._paper_report(), self._paper_report()]),
+            command_executor=lambda argv: executed.append(" ".join(argv)) or {"exit_code": 0, "stdout": "ok", "stderr": ""},
+        )
+
+        report = runner.run(max_steps=3)
+
+        self.assertGreaterEqual(report["steps_run"], 2)
+        self.assertEqual(report["step_log"][0]["classification_applied"], "rejected_generated_idea")
+        self.assertEqual(report["step_log"][0]["generated_candidate_failure_status"], "failed_replay_prep")
+        self.assertEqual(report["step_log"][0]["generated_candidate_failure_category"], "missing_data")
+        self.assertEqual(ledger.definition_status_updates[0]["variant_id"], "generated.crypto_research.range_breakout.range_breakout_trend_reclaim.4Hour.v1")
+        self.assertEqual(ledger.definition_status_updates[0]["evaluation_status"], "rejected_generated_idea")
+        self.assertIn(
+            "crypto_research.liquidation_wick_reclaim/liquidation_wick_reclaim_hourly_retest/1Hour",
+            [step["candidate"] for step in report["step_log"]],
+        )
+        self.assertIn("liquidation_wick_reclaim_hourly_retest", " ".join(executed))
+        self.assertNotEqual(report["stop_reason"], "stopped_because_replay_prep_did_not_unlock_candidate")
+
+    def test_generated_replay_timeout_stops_as_max_runtime_without_rejecting_candidate(self) -> None:
+        ledger = _StubLedger()
+        command = (
+            ".venv-mac/bin/python main.py --run-strategy-variant-research "
+            "--base-strategy crypto_research.range_breakout "
+            "--profile-id range_breakout_native_continuation_239f505ac0 --timeframe 1Hour"
+        )
+        planner = _StubPlanner(
+            [
+                self._planner_report(
+                    candidate="crypto_research.range_breakout/range_breakout_native_continuation_239f505ac0/1Hour",
+                    command=command,
+                    next_action="run_generated_variant_research",
+                    lifecycle_status="needs_full_history_replay",
+                ),
+                self._planner_report(
+                    candidate="crypto_research.range_breakout/range_breakout_native_continuation_239f505ac0/1Hour",
+                    command=command,
+                    next_action="run_generated_variant_research",
+                    lifecycle_status="needs_full_history_replay",
+                ),
+            ]
+        )
+        runner = ResearchAutopilotRunner(
+            usage_ledger=ledger,
+            planner=planner,
+            paper_reporter=_StubPaperReporter([self._paper_report(), self._paper_report()]),
+            command_executor=lambda _argv: {
+                "exit_code": 124,
+                "stdout": "",
+                "stderr": "command_timed_out_after_seconds=60.0",
+            },
+        )
+
+        report = runner.run(max_steps=3, max_runtime_seconds=60)
+
+        self.assertEqual(report["steps_run"], 1)
+        self.assertEqual(report["last_result_status"], "max_runtime_exhausted")
+        self.assertEqual(report["stop_reason"], "stopped_because_max_runtime")
+        self.assertEqual(report["step_log"][0]["classification_applied"], "")
+        self.assertEqual(report["step_log"][0]["generated_candidate_failure_status"], "")
+        self.assertEqual(ledger.definition_status_updates, [])
+
+    def test_coverage_unproven_generated_command_failure_is_recorded_and_replanned(self) -> None:
+        ledger = _StubLedger()
+        ledger.definitions = [
+            {
+                "variant_id": "generated.crypto_research.range_breakout.range_breakout_native_continuation_239f505ac0.1Hour.v1",
+                "base_strategy_id": "crypto_research.range_breakout",
+                "profile_id": "range_breakout_native_continuation_239f505ac0",
+                "timeframe": "1Hour",
+                "generation_reason": "research_expansion_candidate",
+                "params_json": {
+                    "__research_candidate_metadata__": {
+                        "candidate_id": "generated.crypto_research.range_breakout.range_breakout_native_continuation_239f505ac0.1Hour.v1",
+                    }
+                },
+            }
+        ]
+        failed_command = (
+            ".venv-mac/bin/python main.py --run-strategy-variant-research "
+            "--base-strategy crypto_research.range_breakout "
+            "--profile-id range_breakout_native_continuation_239f505ac0 --timeframe 1Hour"
+        )
+        next_command = (
+            ".venv-mac/bin/python main.py --run-strategy-variant-research "
+            "--base-strategy crypto_research.range_breakout "
+            "--profile-id range_breakout_native_continuation_5ec03366bd --timeframe 1Hour"
+        )
+        planner = _StubPlanner(
+            [
+                self._planner_report(
+                    candidate="crypto_research.range_breakout/range_breakout_native_continuation_239f505ac0/1Hour",
+                    command=failed_command,
+                    next_action="run_generated_variant_research",
+                    lifecycle_status="needs_full_history_replay",
+                ),
+                self._planner_report(
+                    candidate="crypto_research.range_breakout/range_breakout_native_continuation_239f505ac0/1Hour",
+                    command=failed_command,
+                    next_action="run_generated_variant_research",
+                    lifecycle_status="needs_full_history_replay",
+                ),
+                self._planner_report(
+                    candidate="crypto_research.range_breakout/range_breakout_native_continuation_5ec03366bd/1Hour",
+                    command=next_command,
+                    next_action="run_generated_variant_research",
+                    lifecycle_status="needs_full_history_replay",
+                ),
+                self._planner_report(candidate="", command="", next_action="no_actionable_candidate"),
+            ]
+        )
+        executions = []
+
+        def execute(argv):
+            executions.append(" ".join(argv))
+            if len(executions) == 1:
+                return {"exit_code": 2, "stdout": "", "stderr": "replay worker failed"}
+            return {"exit_code": 0, "stdout": "ok", "stderr": ""}
+
+        runner = ResearchAutopilotRunner(
+            usage_ledger=ledger,
+            planner=planner,
+            paper_reporter=_StubPaperReporter([self._paper_report(), self._paper_report(), self._paper_report()]),
+            command_executor=execute,
+        )
+
+        report = runner.run(max_steps=3)
+
+        self.assertEqual(report["steps_run"], 2)
+        first_step = report["step_log"][0]
+        self.assertEqual(first_step["classification_applied"], "rejected_generated_idea")
+        self.assertEqual(first_step["generated_candidate_failure_status"], "failed_replay_prep")
+        self.assertEqual(first_step["generated_candidate_failure_category"], "replay_command_failed")
+        self.assertIn("replay worker failed", first_step["generated_candidate_failure_reason"])
+        self.assertEqual(
+            ledger.definition_status_updates[0]["variant_id"],
+            "generated.crypto_research.range_breakout.range_breakout_native_continuation_239f505ac0.1Hour.v1",
+        )
+        self.assertIn("range_breakout_native_continuation_5ec03366bd", executions[1])
 
     def test_runtime_blocked_range_breakout_stop_preserves_operator_action(self) -> None:
         planner = _StubPlanner(

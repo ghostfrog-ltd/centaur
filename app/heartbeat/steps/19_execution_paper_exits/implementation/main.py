@@ -349,7 +349,7 @@ def run_implementation(context: TickContext) -> PipelineResult:
                     "refreshed_exit_order_id": exit_request.get(
                         "refreshed_exit_order_id", ""
                     ),
-                    "paper_canary": bool(exit_request.get("paper_canary")),
+                    "variant_id": str(exit_request.get("variant_id", "") or ""),
                     "execution_mode": str(exit_request.get("execution_mode", "paper")),
                     "mode": str(exit_request.get("mode", "paper")),
                 }

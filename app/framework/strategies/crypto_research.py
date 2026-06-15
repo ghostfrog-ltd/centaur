@@ -221,24 +221,86 @@ class CryptoResearchStrategy(StrategyDefinition):
         reclaim = float(close_price) - float(low_price)
         close_to_high = float(high_price) - float(close_price)
         body_reclaim_ratio = reclaim / bar_range
+        close_reclaim_ratio = (
+            reclaim / max(abs(float(open_price) - float(low_price)), 1e-12)
+            if open_price is not None and low_price is not None
+            else 0.0
+        )
         close_to_high_ratio = 1.0 - (close_to_high / bar_range)
-        if body_reclaim_ratio < float(profile.parameters["min_body_reclaim_ratio"]):
-            reject(
-                "body_reclaim_below_min",
-                body_reclaim_ratio=body_reclaim_ratio,
-                min_body_reclaim_ratio=profile.parameters["min_body_reclaim_ratio"],
-            )
-            return None
-        if close_to_high_ratio < float(profile.parameters["min_close_to_high_ratio"]):
-            reject(
-                "close_to_high_below_min",
-                close_to_high_ratio=close_to_high_ratio,
-                min_close_to_high_ratio=profile.parameters["min_close_to_high_ratio"],
-            )
-            return None
         if lower_wick <= 0:
             reject("lower_wick_missing", lower_wick=lower_wick)
             return None
+        reclaim_mode = str(profile.parameters.get("reclaim_mode", "body_reclaim") or "body_reclaim")
+        entry_price_for_signal = close_price
+        if reclaim_mode == "close_price_reclaim":
+            min_close_reclaim_ratio = float(profile.parameters.get("min_close_reclaim_ratio", 0.5) or 0.5)
+            if close_reclaim_ratio < min_close_reclaim_ratio:
+                reject(
+                    "close_reclaim_below_min",
+                    close_reclaim_ratio=close_reclaim_ratio,
+                    min_close_reclaim_ratio=min_close_reclaim_ratio,
+                )
+                return None
+        elif reclaim_mode == "partial_reclaim":
+            min_partial_reclaim_ratio = float(
+                profile.parameters.get(
+                    "min_partial_reclaim_ratio",
+                    profile.parameters.get("min_body_reclaim_ratio", 0.35),
+                )
+                or 0.35
+            )
+            if body_reclaim_ratio < min_partial_reclaim_ratio:
+                reject(
+                    "partial_reclaim_below_min",
+                    body_reclaim_ratio=body_reclaim_ratio,
+                    min_partial_reclaim_ratio=min_partial_reclaim_ratio,
+                )
+                return None
+        elif reclaim_mode == "wick_midpoint_reclaim":
+            wick_midpoint_price = float(low_price) + max(float(open_price) - float(low_price), 0.0) * 0.5
+            if float(close_price) < wick_midpoint_price:
+                reject(
+                    "wick_midpoint_reclaim_missing",
+                    close_price=close_price,
+                    wick_midpoint_price=wick_midpoint_price,
+                )
+                return None
+        elif reclaim_mode == "next_bar_reclaim":
+            next_bar_close = to_float(candidate.get("next_bar_close_price"))
+            if next_bar_close is None:
+                reject("next_bar_reclaim_missing_future_bar")
+                return None
+            next_bar_body_reclaim_ratio = (float(next_bar_close) - float(low_price)) / bar_range
+            min_next_bar_reclaim_ratio = float(
+                profile.parameters.get(
+                    "min_next_bar_reclaim_ratio",
+                    profile.parameters.get("min_body_reclaim_ratio", 0.45),
+                )
+                or 0.45
+            )
+            if next_bar_body_reclaim_ratio < min_next_bar_reclaim_ratio:
+                reject(
+                    "next_bar_reclaim_below_min",
+                    next_bar_body_reclaim_ratio=next_bar_body_reclaim_ratio,
+                    min_next_bar_reclaim_ratio=min_next_bar_reclaim_ratio,
+                )
+                return None
+            entry_price_for_signal = next_bar_close
+        else:
+            if body_reclaim_ratio < float(profile.parameters["min_body_reclaim_ratio"]):
+                reject(
+                    "body_reclaim_below_min",
+                    body_reclaim_ratio=body_reclaim_ratio,
+                    min_body_reclaim_ratio=profile.parameters["min_body_reclaim_ratio"],
+                )
+                return None
+            if close_to_high_ratio < float(profile.parameters["min_close_to_high_ratio"]):
+                reject(
+                    "close_to_high_below_min",
+                    close_to_high_ratio=close_to_high_ratio,
+                    min_close_to_high_ratio=profile.parameters["min_close_to_high_ratio"],
+                )
+                return None
         if volume_ratio is None or volume_ratio < float(profile.parameters["min_volume_ratio"]):
             reject(
                 "volume_ratio_below_min",
@@ -261,7 +323,7 @@ class CryptoResearchStrategy(StrategyDefinition):
             )
             return None
         if vwap is not None:
-            vwap_gap_pct = ((float(vwap) - float(close_price)) / float(close_price)) * 100.0
+            vwap_gap_pct = ((float(vwap) - float(entry_price_for_signal)) / float(entry_price_for_signal)) * 100.0
             if vwap_gap_pct > float(profile.parameters["max_close_below_vwap_pct"]):
                 reject(
                     "close_below_vwap_limit",
@@ -302,7 +364,7 @@ class CryptoResearchStrategy(StrategyDefinition):
         return build_signal(
             profile=profile,
             candidate=candidate,
-            entry_price=close_price,
+            entry_price=entry_price_for_signal,
             entry_price_gbp=common["entry_price_gbp"],
             signal_score=signal_score,
             confidence=confidence,

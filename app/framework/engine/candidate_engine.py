@@ -18,10 +18,14 @@ class RankedCandidate:
     discovery_score: float
     close_price: float | None
     close_price_gbp: float | None
+    open_price: float | None
+    high_price: float | None
+    low_price: float | None
     previous_close_price: float | None
     movement_pct: float | None
     volume: int | None
     trade_count: int | None
+    vwap: float | None
     bar_timestamp: str | None
     note: str
     canonical_instrument_id: str = ""
@@ -46,10 +50,14 @@ class RankedCandidate:
             "discovery_score": self.discovery_score,
             "close_price": self.close_price,
             "close_price_gbp": self.close_price_gbp,
+            "open_price": self.open_price,
+            "high_price": self.high_price,
+            "low_price": self.low_price,
             "previous_close_price": self.previous_close_price,
             "movement_pct": self.movement_pct,
             "volume": self.volume,
             "trade_count": self.trade_count,
+            "vwap": self.vwap,
             "bar_timestamp": _normalize_timestamp(self.bar_timestamp),
             "note": self.note,
             "market_data_fresh": self.market_data_fresh,
@@ -76,6 +84,10 @@ def rank_candidates(
         asset_class = _asset_class_for_source(source)
         close_price = _to_float(row.get("close_price"))
         close_price_gbp = _to_float(row.get("close_price_gbp"))
+        open_price = _to_float(row.get("open_price"))
+        high_price = _to_float(row.get("high_price"))
+        low_price = _to_float(row.get("low_price"))
+        vwap = _to_float(row.get("vwap"))
         previous_row = previous_by_symbol.get((source, symbol))
         previous_close = _to_float(previous_row.get("close_price")) if previous_row else None
         movement_pct = _movement_pct(close_price, previous_close)
@@ -98,10 +110,14 @@ def rank_candidates(
                 discovery_score=discovery_score,
                 close_price=close_price,
                 close_price_gbp=close_price_gbp,
+                open_price=open_price,
+                high_price=high_price,
+                low_price=low_price,
                 previous_close_price=previous_close,
                 movement_pct=movement_pct,
                 volume=volume,
                 trade_count=trade_count,
+                vwap=vwap,
                 bar_timestamp=row.get("bar_timestamp"),
                 note=note,
                 canonical_instrument_id=str(row.get("canonical_instrument_id", "")),
@@ -134,10 +150,14 @@ def rank_candidates(
                 discovery_score=item.discovery_score,
                 close_price=item.close_price,
                 close_price_gbp=item.close_price_gbp,
+                open_price=item.open_price,
+                high_price=item.high_price,
+                low_price=item.low_price,
                 previous_close_price=item.previous_close_price,
                 movement_pct=item.movement_pct,
                 volume=item.volume,
                 trade_count=item.trade_count,
+                vwap=item.vwap,
                 bar_timestamp=item.bar_timestamp,
                 note=item.note,
                 canonical_instrument_id=item.canonical_instrument_id,

@@ -104,6 +104,9 @@ class RuntimeConfig:
     research_cycle_enabled_value_source: str
     research_cycle_env_path: str
     research_cycle_min_interval_minutes: int
+    forced_one_shot_research_max_runtime_seconds: int
+    autonomous_runtime_phase_max_iterations: int
+    postgres_read_retry_max_attempts: int
     pre_replay_historical_refresh_enabled: bool
     pre_replay_historical_refresh_dry_run: bool
     rolling_replay_cursor_enabled: bool
@@ -590,6 +593,18 @@ def load_runtime_config() -> RuntimeConfig:
         research_cycle_min_interval_minutes=_parse_int(
             os.getenv("RESEARCH_CYCLE_MIN_INTERVAL_MINUTES"),
             default=60,
+        ),
+        forced_one_shot_research_max_runtime_seconds=_parse_int(
+            os.getenv("FORCED_ONE_SHOT_RESEARCH_MAX_RUNTIME_SECONDS"),
+            default=120,
+        ),
+        autonomous_runtime_phase_max_iterations=_parse_int(
+            os.getenv("AUTONOMOUS_RUNTIME_PHASE_MAX_ITERATIONS"),
+            default=24,
+        ),
+        postgres_read_retry_max_attempts=_parse_int(
+            os.getenv("POSTGRES_READ_RETRY_MAX_ATTEMPTS"),
+            default=3,
         ),
         pre_replay_historical_refresh_enabled=_parse_bool(
             os.getenv("PRE_REPLAY_HISTORICAL_REFRESH_ENABLED"),

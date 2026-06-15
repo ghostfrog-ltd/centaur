@@ -14,13 +14,18 @@ class _FakeUsageLedger:
         promotion: dict[str, object] | None = None,
         *,
         fitness_summary: dict[str, object] | None = None,
+        variant_definitions: list[dict[str, object]] | None = None,
+        variant_evaluations: list[dict[str, object]] | None = None,
     ) -> None:
         self._promotion = promotion
         self._orders: list[dict[str, object]] = []
         self.recorded_evaluations: list[dict[str, object]] = []
         self.approval_calls: list[dict[str, object]] = []
         self.resolve_calls: list[dict[str, object]] = []
+        self.enable_only_calls: list[str] = []
         self._fitness_summary = fitness_summary
+        self._variant_definitions = variant_definitions
+        self._variant_evaluations = variant_evaluations or []
 
     def get_strategy_promotion(self, *, strategy_id: str, profile_id: str) -> dict[str, object] | None:
         if not self._promotion:
@@ -34,6 +39,55 @@ class _FakeUsageLedger:
 
     def list_recent_paper_trade_orders(self, *, limit: int = 250) -> list[dict[str, object]]:
         return list(self._orders[:limit])
+
+    def list_strategy_variant_definitions(
+        self,
+        *,
+        base_strategy_id: str = "",
+        profile_id: str = "",
+        timeframe: str = "",
+    ) -> list[dict[str, object]]:
+        rows = self._variant_definitions or [
+            {
+                "variant_id": "enabled-variant",
+                "base_strategy_id": "mean_reversion.snapback",
+                "profile_id": "snapback",
+                "timeframe": "15Min",
+                "enabled": True,
+                "params_json": {
+                    "stop_loss_pct": 0.01,
+                    "target_multiple": 2.0,
+                    "holding_window_minutes": 60,
+                },
+            }
+        ]
+        if base_strategy_id:
+            rows = [item for item in rows if str(item.get("base_strategy_id", "")) == base_strategy_id]
+        if profile_id:
+            rows = [item for item in rows if str(item.get("profile_id", "")) == profile_id]
+        if timeframe:
+            rows = [item for item in rows if str(item.get("timeframe", "")) == timeframe]
+        return [dict(item) for item in rows]
+
+    def list_strategy_variant_evaluations(
+        self,
+        *,
+        base_strategy_id: str = "",
+        profile_id: str = "",
+        timeframe: str = "",
+        variant_id: str = "",
+        limit: int = 1000,
+    ) -> list[dict[str, object]]:
+        rows = list(self._variant_evaluations)
+        if base_strategy_id:
+            rows = [item for item in rows if str(item.get("base_strategy_id", "")) == base_strategy_id]
+        if profile_id:
+            rows = [item for item in rows if str(item.get("profile_id", "")) == profile_id]
+        if timeframe:
+            rows = [item for item in rows if str(item.get("timeframe", "")) == timeframe]
+        if variant_id:
+            rows = [item for item in rows if str(item.get("variant_id", "")) == variant_id]
+        return [dict(item) for item in rows[:limit]]
 
     def record_strategy_promotion_evaluation(self, **kwargs: object) -> None:
         self.recorded_evaluations.append(dict(kwargs))
@@ -52,10 +106,33 @@ class _FakeUsageLedger:
             "max_open_trades": int(kwargs.get("max_open_trades", 0) or 0),
             "cooldown_minutes": int(kwargs.get("cooldown_minutes", 0) or 0),
             "rejected": 0,
+            "data_integrity_json": {
+                "manual_promotion_approval": dict(kwargs.get("exact_variant_approval", {}) or {})
+            },
         }
 
     def resolve_attention_alerts_for_approval_request(self, **kwargs: object) -> None:
         self.resolve_calls.append(dict(kwargs))
+
+    def enable_only_strategy_variant(self, *, variant_id: str) -> None:
+        self.enable_only_calls.append(str(variant_id))
+        target = ""
+        for row in self._variant_definitions:
+            if str(row.get("variant_id", "")) == str(variant_id):
+                target = (
+                    f"{row.get('base_strategy_id', '')}/"
+                    f"{row.get('profile_id', '')}/"
+                    f"{row.get('timeframe', '')}"
+                )
+                break
+        for row in self._variant_definitions:
+            identity = (
+                f"{row.get('base_strategy_id', '')}/"
+                f"{row.get('profile_id', '')}/"
+                f"{row.get('timeframe', '')}"
+            )
+            if identity == target:
+                row["enabled"] = str(row.get("variant_id", "")) == str(variant_id)
 
     def get_latest_strategy_fitness_summary(self, *, strategy_id: str, profile_id: str):
         _ = (strategy_id, profile_id)
@@ -483,6 +560,320 @@ class StrategyPromotionGateTests(unittest.TestCase):
         self.assertNotIn("live_allocation_excludes_backtest_evidence", report["paper_blocker_reasons"])
         self.assertIn("paper_allocation_excludes_backtest_evidence", report["paper_policy_notes"])
         self.assertEqual(len(ledger.approval_calls), 0)
+
+    def test_generated_profile_promotion_evaluate_resolves_from_variant_definition(self) -> None:
+        from app.framework.reporting.promotion_gate import PromotionGateReport
+        from app.framework.runtime.settings import load_runtime_config
+        import app.framework.reporting.research_status as research_status_module
+        import app.framework.reporting.proposal_pipeline_diagnostics as diagnostics_module
+
+        ledger = _FakeUsageLedger(
+            fitness_summary={
+                "composite_fitness_score": 0.0,
+                "avg_realized_return_pct": 0.0,
+                "win_rate": 0.0,
+                "evaluated_proposals": 0,
+                "avg_max_adverse_excursion_pct": 0.0,
+                "checkpoint_code": "",
+                "captured_at": datetime.now().astimezone(),
+            },
+            variant_definitions=[
+                {
+                    "variant_id": "mean_reversion.snapback:snapback_generated_equity_6ac8a2d355:1Hour:0572ec396b1a",
+                    "base_strategy_id": "mean_reversion.snapback",
+                    "profile_id": "snapback_generated_equity_6ac8a2d355",
+                    "timeframe": "1Hour",
+                    "enabled": False,
+                    "created_at": datetime.now().astimezone(),
+                    "params_json": {
+                        "holding_window_minutes": 240,
+                        "max_movement_pct": -0.33,
+                        "min_discovery_score": 4.4,
+                        "min_trade_count": 80,
+                        "stop_loss_pct": 0.01,
+                        "target_multiple": 1.75,
+                    },
+                }
+            ],
+            variant_evaluations=[
+                {
+                    "variant_id": "mean_reversion.snapback:snapback_generated_equity_6ac8a2d355:1Hour:0572ec396b1a",
+                    "base_strategy_id": "mean_reversion.snapback",
+                    "profile_id": "snapback_generated_equity_6ac8a2d355",
+                    "timeframe": "1Hour",
+                    "sample_size": 2631,
+                    "gross_return": 0.419368,
+                    "net_return_after_costs": 0.419368,
+                    "win_rate": 0.816040,
+                    "drawdown": 0.525733,
+                    "target_hit_count": 1400,
+                    "stop_hit_count": 200,
+                    "time_exit_count": 1031,
+                    "beats_thresholds": True,
+                    "evaluated_at": datetime.now().astimezone(),
+                    "raw_json": {
+                        "diagnostics": {
+                            "replay_coverage": {"full_available_history_used": "yes"}
+                        }
+                    },
+                }
+            ],
+        )
+        reporter = PromotionGateReport(
+            config=load_runtime_config(),
+            usage_ledger=ledger,
+        )
+        reporter._diagnostic_strategy = lambda **_kwargs: {"paper_execution_allowed": False}
+        original_research = research_status_module.ResearchStatusReport
+        original_diag = diagnostics_module.ProposalPipelineDiagnosticsReport
+        research_status_module.ResearchStatusReport = lambda **_kwargs: SimpleNamespace(build_report=lambda: {})
+        diagnostics_module.ProposalPipelineDiagnosticsReport = lambda **_kwargs: SimpleNamespace(
+            build_report=lambda: {"proposal_data_integrity": {"status": "pass", "failure_reasons": []}}
+        )
+        try:
+            report = reporter.evaluate(
+                strategy_id="mean_reversion.snapback",
+                profile_id="snapback_generated_equity_6ac8a2d355",
+            )
+        finally:
+            research_status_module.ResearchStatusReport = original_research
+            diagnostics_module.ProposalPipelineDiagnosticsReport = original_diag
+
+        self.assertEqual(report["strategy_id"], "mean_reversion.snapback")
+        self.assertEqual(report["profile_id"], "snapback_generated_equity_6ac8a2d355")
+        self.assertTrue(report["research_only_profile"])
+        self.assertEqual(report["current_stage"], "promising_research")
+        self.assertEqual(report["sample_size"], 2631)
+        self.assertEqual(report["replay_evidence_summary"]["net_return_after_costs_pct"], 0.419368)
+        self.assertIn("max_drawdown_too_high", report["blocker_reasons"])
+        self.assertFalse(report["paper_stage_eligible"])
+        self.assertEqual(len(ledger.approval_calls), 0)
+
+    def test_generated_profile_only_paper_approval_still_refuses_broad_authority(self) -> None:
+        from app.framework.reporting.promotion_gate import PromotionGateReport
+        from app.framework.runtime.settings import load_runtime_config
+
+        ledger = _FakeUsageLedger(
+            variant_definitions=[
+                {
+                    "variant_id": "mean_reversion.snapback:snapback_generated_equity_6ac8a2d355:1Hour:0572ec396b1a",
+                    "base_strategy_id": "mean_reversion.snapback",
+                    "profile_id": "snapback_generated_equity_6ac8a2d355",
+                    "timeframe": "1Hour",
+                    "enabled": False,
+                    "params_json": {"holding_window_minutes": 240},
+                }
+            ],
+        )
+        reporter = PromotionGateReport(
+            config=load_runtime_config(),
+            usage_ledger=ledger,
+        )
+
+        with self.assertRaisesRegex(ValueError, "strategy_profile_not_found"):
+            reporter.approve_paper(
+                strategy_id="mean_reversion.snapback",
+                profile_id="snapback_generated_equity_6ac8a2d355",
+                max_paper_notional_usd=10.0,
+                max_open_trades=1,
+                cooldown_minutes=60,
+                confirmed=True,
+            )
+        self.assertEqual(ledger.approval_calls, [])
+
+    def test_exact_generated_profile_paper_approval_accepts_ready_current_candidate(self) -> None:
+        from app.framework.reporting.promotion_gate import PromotionGateReport
+
+        variant_id = "mean_reversion.snapback:snapback_generated_equity_6ac8a2d355:1Hour:7bb2d5e1c655"
+        other_variant_id = "mean_reversion.snapback:snapback_generated_equity_6ac8a2d355:1Hour:other"
+        ledger = _FakeUsageLedger(
+            variant_definitions=[
+                {
+                    "variant_id": variant_id,
+                    "base_strategy_id": "mean_reversion.snapback",
+                    "profile_id": "snapback_generated_equity_6ac8a2d355",
+                    "timeframe": "1Hour",
+                    "enabled": True,
+                    "params_json": {
+                        "stop_loss_pct": 0.01,
+                        "target_multiple": 1.1,
+                        "holding_window_minutes": 240,
+                    },
+                },
+                {
+                    "variant_id": other_variant_id,
+                    "base_strategy_id": "mean_reversion.snapback",
+                    "profile_id": "snapback_generated_equity_6ac8a2d355",
+                    "timeframe": "1Hour",
+                    "enabled": True,
+                    "params_json": {
+                        "stop_loss_pct": 0.01,
+                        "target_multiple": 1.1,
+                        "holding_window_minutes": 240,
+                    },
+                }
+            ],
+        )
+        reporter = PromotionGateReport(
+            config=SimpleNamespace(live_execution_enabled=False, live_execution_kill_switch=True),
+            usage_ledger=ledger,
+        )
+        reporter._resolve_profile = lambda **_kwargs: SimpleNamespace(
+            strategy_id="mean_reversion.snapback",
+            profile_id="snapback_generated_equity_6ac8a2d355",
+            parameters={"research_only": True},
+        )
+        reporter._paper_candidate_decision_report = lambda: {
+            "strategy_id": "mean_reversion.snapback",
+            "profile_id": "snapback_generated_equity_6ac8a2d355",
+            "timeframe": "1Hour",
+            "current_paper_candidate": variant_id,
+            "enabled_exact_variant_id": variant_id,
+            "candidate_exit_contract_loaded": "yes",
+            "paper_runtime_uses_candidate_contract": "yes",
+            "paper_approval_readiness": "ready_for_manual_paper_approval",
+            "live_trading_allowed": "no",
+        }
+
+        record = reporter.approve_paper(
+            strategy_id="mean_reversion.snapback",
+            profile_id="snapback_generated_equity_6ac8a2d355",
+            timeframe="1Hour",
+            variant_id=variant_id,
+            max_paper_notional_usd=0.0,
+            max_open_trades=0,
+            cooldown_minutes=0,
+            confirmed=True,
+        )
+
+        self.assertEqual(record["stage"], "paper_approved")
+        self.assertEqual(len(ledger.approval_calls), 1)
+        self.assertEqual(ledger.approval_calls[0]["max_paper_notional_usd"], 10.0)
+        self.assertEqual(ledger.approval_calls[0]["max_open_trades"], 10)
+        self.assertEqual(ledger.approval_calls[0]["exact_variant_approval"]["variant_id"], variant_id)
+        self.assertEqual(ledger.enable_only_calls, [variant_id])
+        definitions = ledger.list_strategy_variant_definitions(
+            base_strategy_id="mean_reversion.snapback",
+            profile_id="snapback_generated_equity_6ac8a2d355",
+            timeframe="1Hour",
+        )
+        enabled = [row["variant_id"] for row in definitions if row.get("enabled")]
+        self.assertEqual(enabled, [variant_id])
+        self.assertFalse(bool(record.get("live_approved")))
+
+    def test_exact_generated_profile_paper_approval_blocks_mismatched_contract(self) -> None:
+        from app.framework.reporting.promotion_gate import PromotionGateReport
+
+        variant_id = "mean_reversion.snapback:snapback_generated_equity_6ac8a2d355:1Hour:7bb2d5e1c655"
+        ledger = _FakeUsageLedger(
+            variant_definitions=[
+                {
+                    "variant_id": variant_id,
+                    "base_strategy_id": "mean_reversion.snapback",
+                    "profile_id": "snapback_generated_equity_6ac8a2d355",
+                    "timeframe": "1Hour",
+                    "enabled": True,
+                    "params_json": {"holding_window_minutes": 240},
+                }
+            ],
+        )
+        reporter = PromotionGateReport(
+            config=SimpleNamespace(live_execution_enabled=False, live_execution_kill_switch=True),
+            usage_ledger=ledger,
+        )
+        reporter._resolve_profile = lambda **_kwargs: SimpleNamespace(
+            strategy_id="mean_reversion.snapback",
+            profile_id="snapback_generated_equity_6ac8a2d355",
+            parameters={"research_only": True},
+        )
+
+        with self.assertRaisesRegex(ValueError, "approval_refused_candidate_paper_readiness"):
+            reporter.approve_paper(
+                strategy_id="mean_reversion.snapback",
+                profile_id="snapback_generated_equity_6ac8a2d355",
+                timeframe="1Hour",
+                variant_id=variant_id,
+                max_paper_notional_usd=10.0,
+                max_open_trades=1,
+                cooldown_minutes=60,
+                confirmed=True,
+            )
+        self.assertEqual(ledger.approval_calls, [])
+
+    def test_exact_generated_profile_paper_approval_refuses_wrong_current_variant(self) -> None:
+        from app.framework.reporting.promotion_gate import PromotionGateReport
+
+        variant_id = "mean_reversion.snapback:snapback_generated_equity_6ac8a2d355:1Hour:7bb2d5e1c655"
+        wrong_variant_id = "mean_reversion.snapback:snapback_generated_equity_6ac8a2d355:1Hour:wrong"
+        ledger = _FakeUsageLedger(
+            variant_definitions=[
+                {
+                    "variant_id": variant_id,
+                    "base_strategy_id": "mean_reversion.snapback",
+                    "profile_id": "snapback_generated_equity_6ac8a2d355",
+                    "timeframe": "1Hour",
+                    "enabled": True,
+                    "params_json": {
+                        "stop_loss_pct": 0.01,
+                        "target_multiple": 1.1,
+                        "holding_window_minutes": 240,
+                    },
+                }
+            ],
+        )
+        reporter = PromotionGateReport(
+            config=SimpleNamespace(live_execution_enabled=False, live_execution_kill_switch=True),
+            usage_ledger=ledger,
+        )
+        reporter._resolve_profile = lambda **_kwargs: SimpleNamespace(
+            strategy_id="mean_reversion.snapback",
+            profile_id="snapback_generated_equity_6ac8a2d355",
+            parameters={"research_only": True},
+        )
+        reporter._paper_candidate_decision_report = lambda: {
+            "strategy_id": "mean_reversion.snapback",
+            "profile_id": "snapback_generated_equity_6ac8a2d355",
+            "timeframe": "1Hour",
+            "current_paper_candidate": wrong_variant_id,
+            "enabled_exact_variant_id": wrong_variant_id,
+            "candidate_exit_contract_loaded": "yes",
+            "paper_runtime_uses_candidate_contract": "yes",
+            "paper_approval_readiness": "ready_for_manual_paper_approval",
+            "live_trading_allowed": "no",
+        }
+
+        with self.assertRaisesRegex(ValueError, "approval_refused_current_paper_candidate_mismatch"):
+            reporter.approve_paper(
+                strategy_id="mean_reversion.snapback",
+                profile_id="snapback_generated_equity_6ac8a2d355",
+                timeframe="1Hour",
+                variant_id=variant_id,
+                max_paper_notional_usd=10.0,
+                max_open_trades=10,
+                cooldown_minutes=0,
+                confirmed=True,
+            )
+        self.assertEqual(ledger.approval_calls, [])
+        self.assertEqual(ledger.enable_only_calls, [])
+
+    def test_exact_generated_profile_paper_approval_refuses_missing_timeframe(self) -> None:
+        from app.framework.reporting.promotion_gate import PromotionGateReport
+
+        reporter = PromotionGateReport(
+            config=SimpleNamespace(live_execution_enabled=False, live_execution_kill_switch=True),
+            usage_ledger=_FakeUsageLedger(),
+        )
+
+        with self.assertRaisesRegex(ValueError, "approval_refused_exact_variant_identity_required"):
+            reporter.approve_paper(
+                strategy_id="mean_reversion.snapback",
+                profile_id="snapback_generated_equity_6ac8a2d355",
+                variant_id="mean_reversion.snapback:snapback_generated_equity_6ac8a2d355:1Hour:7bb2d5e1c655",
+                max_paper_notional_usd=10.0,
+                max_open_trades=10,
+                cooldown_minutes=0,
+                confirmed=True,
+            )
 
     def test_replay_only_candidate_cannot_become_live_candidate(self) -> None:
         from app.framework.reporting.promotion_gate import PromotionGateReport

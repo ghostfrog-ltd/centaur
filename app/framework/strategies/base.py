@@ -20,6 +20,7 @@ class StrategyProfile:
     target_multiple: float
     max_signals_per_tick: int
     min_signal_score: float
+    variant_id: str = ""
     parameters: dict[str, Any] = field(default_factory=dict)
 
 
@@ -28,6 +29,7 @@ class StrategySignal:
     strategy_id: str
     strategy_family: str
     profile_id: str
+    variant_id: str
     source: str
     symbol: str
     asset_class: str
@@ -67,6 +69,7 @@ class StrategySignal:
             strategy_id=self.strategy_id,
             strategy_family=self.strategy_family,
             profile_id=self.profile_id,
+            variant_id=self.variant_id,
             source=self.source,
             symbol=self.symbol,
             asset_class=self.asset_class,
@@ -108,6 +111,7 @@ class StrategySignal:
             "strategy_id": self.strategy_id,
             "strategy_family": self.strategy_family,
             "profile_id": self.profile_id,
+            "variant_id": self.variant_id,
             "source": self.source,
             "symbol": self.symbol,
             "asset_class": self.asset_class,

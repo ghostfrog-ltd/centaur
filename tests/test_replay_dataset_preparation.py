@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime
 from io import StringIO
 import sys
 import unittest
@@ -15,6 +16,7 @@ from app.framework.reporting.replay_dataset_preparation import (
 class _StubLedger:
     def __init__(self) -> None:
         self.recorded: list[dict[str, object]] = []
+        self.list_calls: list[dict[str, object]] = []
 
     def summarize_historical_bar_coverage(self, *, asset_class=None, symbols=None, timeframes=None):
         asset_class = str(asset_class or "")
@@ -27,9 +29,20 @@ class _StubLedger:
                     "symbol": symbol,
                     "timeframe": timeframe,
                     "row_count": row_count,
-                    "latest_bar_timestamp": "2026-06-09T11:45:00+00:00" if row_count else None,
+                    "earliest_bar_timestamp": datetime(2026, 6, 1, 0, 0, 0).astimezone() if row_count else None,
+                    "latest_bar_timestamp": datetime(2026, 6, 9, 11, 45, 0).astimezone() if row_count else None,
                 }
             )
+        return rows
+
+    def list_historical_bars(self, **kwargs):
+        self.list_calls.append(dict(kwargs))
+        symbols = list(kwargs.get("symbols") or [])
+        timeframe = str(kwargs.get("timeframe") or "")
+        rows = []
+        for symbol in symbols:
+            if symbol == "BTCUSD" and timeframe == "15Min":
+                rows.append({"symbol": symbol, "bar_timestamp": datetime(2026, 6, 1, 0, 0, 0).astimezone()})
         return rows
 
     def record_strategy_variant_evaluation(self, **kwargs):
@@ -95,8 +108,16 @@ class ReplayDatasetPreparationReportTests(unittest.TestCase):
         self.assertEqual(report["strategy_preparation"][1]["prep_status"], "missing_timeframe_bars")
         self.assertEqual(report["strategy_preparation"][1]["prep_action"], "backfill_or_resample_1Hour_bars")
         self.assertEqual(report["replay_prep_outcome"], "replay_prepared_but_still_slow")
+        checks = report["replay_loader_performance_checks"]
+        self.assertTrue(checks)
+        crypto_15 = next(item for item in checks if item["asset_class"] == "crypto" and item["timeframe"] == "15Min")
+        self.assertEqual(crypto_15["available_rows"], 240)
+        self.assertEqual(crypto_15["rows_loaded"], 1)
+        self.assertEqual(crypto_15["symbols_loaded"], ["BTCUSD"])
+        self.assertEqual(crypto_15["timeout"], "no")
         self.assertEqual(report["persistence"]["evaluation_count"], 3)
         self.assertEqual(len(ledger.recorded), 3)
+        self.assertIn("replay_loader_performance_checks", ledger.recorded[0]["raw"])
         self.assertTrue(
             all(item["dataset_id"] == "replay_dataset_preparation_summary" for item in ledger.recorded)
         )

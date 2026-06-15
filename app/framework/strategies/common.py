@@ -20,6 +20,8 @@ def build_signal(
     discovery_score: float,
     rationale: str,
     note: str,
+    atr_pct: float | None = None,
+    volume_ratio: float | None = None,
 ) -> StrategySignal:
     stop_loss_price = round(entry_price * (1.0 - profile.stop_loss_pct), 8)
     target_price = round(entry_price * (1.0 + (profile.stop_loss_pct * profile.target_multiple)), 8)
@@ -40,6 +42,7 @@ def build_signal(
         strategy_id=profile.strategy_id,
         strategy_family=profile.family,
         profile_id=profile.profile_id,
+        variant_id=str(profile.variant_id or ""),
         source=str(candidate.get("source", "")),
         symbol=normalized_symbol(candidate),
         asset_class=normalized_asset_class(candidate) or "",
@@ -65,6 +68,8 @@ def build_signal(
         discovery_score=round(discovery_score, 6),
         rationale=rationale,
         note=note,
+        atr_pct=atr_pct,
+        volume_ratio=volume_ratio,
     )
 
 

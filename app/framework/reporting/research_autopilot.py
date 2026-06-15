@@ -6,6 +6,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha1
+from time import monotonic
 from typing import Any, Callable
 
 from app.framework.reporting.paper_candidate_decision_report import PaperCandidateDecisionReport
@@ -27,6 +28,7 @@ ALLOWED_PRIMARY_FLAGS = {
     "--strategy-variant-research-report",
     "--strategy-research-planner",
     "--run-strategy-variant-research",
+    "--variant-research-cycle",
     "--symbol-subset-stability-report",
     "--collect-symbol-replay-evidence",
     "--strategy-portfolio-research-planner",
@@ -66,7 +68,25 @@ STOP_DATA_RUNTIME_ACTIONS = {
 CLASSIFICATION_STOP_VALUES = {
     "deprioritise_until_new_data",
     "parked_until_new_data",
+    "rejected_generated_idea",
+    "runtime_blocked",
     "stopped_until_new_data",
+}
+SELECTED_CANDIDATE_BLOCKED_STATUSES = {
+    "deprioritise",
+    "deprioritise_until_new_data",
+    "exhausted",
+    "insufficient_data_after_precompute",
+    "insufficient_history_after_variant_research",
+    "no_viable_signal_after_precompute",
+    "no_viable_signal_after_variant_research",
+    "paper_candidate_requires_manual_approval",
+    "parked_until_new_data",
+    "rejected_generated_idea",
+    "retire_candidate",
+    "runtime_blocked",
+    "stopped_until_new_data",
+    "unexecutable",
 }
 PAPER_AUDIT_READY_REASONS = {
     "audit_paper_candidate",
@@ -121,19 +141,42 @@ class ResearchAutopilotRunner:
             usage_ledger=self.usage_ledger,
         )
         self.command_executor = command_executor or self._execute_subprocess_command
+        self._active_command_timeout_seconds: float | None = None
 
-    def run(self, *, max_steps: int) -> dict[str, Any]:
+    def run(
+        self,
+        *,
+        max_steps: int,
+        dry_run: bool = False,
+        max_runtime_seconds: int | None = None,
+    ) -> dict[str, Any]:
         if max_steps <= 0:
             raise ValueError("research autopilot requires --max-steps > 0")
         steps: list[dict[str, Any]] = []
-        seen_commands: dict[str, str] = {}
-        seen_candidates: set[str] = set()
+        seen_actions: dict[str, dict[str, Any]] = {}
         parked_candidates_this_run: list[str] = []
         current_planner: dict[str, Any] | None = None
         current_paper: dict[str, Any] | None = None
         last_command = ""
         last_result_status = "not_run"
+        started_monotonic = monotonic()
         for step_number in range(1, max_steps + 1):
+            if max_runtime_seconds is not None and max_runtime_seconds > 0:
+                if monotonic() - started_monotonic >= float(max_runtime_seconds):
+                    planner_final = current_planner or self._build_planner_report(
+                        parked_candidates_this_run=parked_candidates_this_run
+                    )
+                    paper_final = current_paper or self.paper_reporter.build_report()
+                    return self._final_summary(
+                        status="stopped_without_execution" if not steps else "stopped",
+                        stop_reason="stopped_because_max_runtime",
+                        steps=steps,
+                        planner=planner_final,
+                        paper=paper_final,
+                        parked_candidates_this_run=parked_candidates_this_run,
+                        last_result_status=last_result_status,
+                        last_command=last_command,
+                    )
             planner_before = current_planner if current_planner is not None else self._build_planner_report(
                 parked_candidates_this_run=parked_candidates_this_run
             )
@@ -152,8 +195,24 @@ class ResearchAutopilotRunner:
                     last_result_status=last_result_status,
                     last_command=last_command,
                 )
-            candidate_key = self._candidate_key(planner_before)
-            command_text = str(planner_before.get("next_actionable_research_command", "") or "").strip()
+            selected_not_actionable = self._selected_candidate_not_actionable_reason(planner_before)
+            if selected_not_actionable:
+                return self._final_summary(
+                    status="stopped_without_execution" if not steps else "stopped",
+                    stop_reason="selected_candidate_not_actionable",
+                    steps=steps,
+                    planner=planner_before,
+                    paper=paper_before,
+                    parked_candidates_this_run=parked_candidates_this_run,
+                    last_result_status=last_result_status,
+                    last_command=last_command,
+                    no_advance_reason=selected_not_actionable,
+                )
+            command_text = str(
+                planner_before.get("next_actionable_research_command", "")
+                or planner_before.get("next_safe_operator_command", "")
+                or ""
+            ).strip()
             if not command_text:
                 return self._final_summary(
                     status="stopped_without_execution" if not steps else "stopped",
@@ -181,8 +240,38 @@ class ResearchAutopilotRunner:
                     last_result_status="refused",
                     last_command=command_text,
                 )
+            candidate_key = allowed.candidate_key
+            if dry_run:
+                step = self._build_step_summary(
+                    step_number=step_number,
+                    allowed=allowed,
+                    planner_before=planner_before,
+                    planner_after=planner_before,
+                    paper_after=paper_before,
+                    execution={
+                        "exit_code": 0,
+                        "stdout": "dry_run: command not executed",
+                        "stderr": "",
+                    },
+                    result_status="dry_run_planned",
+                )
+                steps.append(step)
+                return self._final_summary(
+                    status="dry_run",
+                    stop_reason="dry_run_planned",
+                    steps=steps,
+                    planner=planner_before,
+                    paper=paper_before,
+                    parked_candidates_this_run=parked_candidates_this_run,
+                    last_result_status="dry_run_planned",
+                    last_command=allowed.command_text,
+                )
             evidence_stamp = self._evidence_stamp(planner_before)
-            if seen_commands.get(allowed.command_text) == evidence_stamp:
+            action_key = self._action_key(
+                allowed=allowed,
+                evidence_stamp=evidence_stamp,
+            )
+            if action_key in seen_actions:
                 return self._final_summary(
                     status="stopped",
                     stop_reason="loop_detected",
@@ -192,19 +281,26 @@ class ResearchAutopilotRunner:
                     parked_candidates_this_run=parked_candidates_this_run,
                     last_result_status=last_result_status,
                     last_command=allowed.command_text,
+                    no_advance_reason="same_safe_action_returned_without_state_change",
+                    loop_diagnostics=self._loop_diagnostics(
+                        action_key=action_key,
+                        previous_step=seen_actions[action_key],
+                        current_step_number=step_number,
+                        allowed=allowed,
+                        evidence_stamp=evidence_stamp,
+                        planner=planner_before,
+                        parked_candidates_this_run=parked_candidates_this_run,
+                    ),
                 )
-            if candidate_key and candidate_key in seen_candidates:
-                return self._final_summary(
-                    status="stopped",
-                    stop_reason="loop_detected",
-                    steps=steps,
-                    planner=planner_before,
-                    paper=paper_before,
-                    parked_candidates_this_run=parked_candidates_this_run,
-                    last_result_status=last_result_status,
-                    last_command=allowed.command_text,
-                )
-            execution = self.command_executor(list(allowed.argv))
+            command_timeout_seconds = self._remaining_command_timeout_seconds(
+                max_runtime_seconds=max_runtime_seconds,
+                started_monotonic=started_monotonic,
+            )
+            self._active_command_timeout_seconds = command_timeout_seconds
+            try:
+                execution = self.command_executor(list(allowed.argv))
+            finally:
+                self._active_command_timeout_seconds = None
             planner_after = self._build_planner_report(parked_candidates_this_run=parked_candidates_this_run)
             paper_after = self.paper_reporter.build_report()
             current_planner = planner_after
@@ -226,12 +322,19 @@ class ResearchAutopilotRunner:
             )
             self._persist_step(step)
             steps.append(step)
-            seen_commands[allowed.command_text] = evidence_stamp
-            if candidate_key:
-                seen_candidates.add(candidate_key)
+            seen_actions[action_key] = step
             last_command = allowed.command_text
             last_result_status = result_status
-            if result_status not in {"command_failed", "runtime_blocked"} and str(step.get("step_advanced", "") or "") == "no":
+            generated_failure_can_replan = (
+                str(step.get("classification_applied", "") or "") == "rejected_generated_idea"
+            )
+            if (
+                (
+                    result_status not in {"command_failed", "runtime_blocked", "max_runtime_exhausted"}
+                    or generated_failure_can_replan
+                )
+                and str(step.get("step_advanced", "") or "") == "no"
+            ):
                 if str(step.get("classification_applied", "") or "") in CLASSIFICATION_STOP_VALUES:
                     if step["candidate"] and step["candidate"] not in parked_candidates_this_run:
                         parked_candidates_this_run.append(step["candidate"])
@@ -272,6 +375,22 @@ class ResearchAutopilotRunner:
                             last_command=allowed.command_text,
                             no_advance_reason=str(step.get("no_advance_reason", "") or "planner_state_unchanged_after_execution"),
                         )
+                    loop_diagnostics = (
+                        self._loop_diagnostics(
+                            action_key=self._action_key(
+                                allowed=allowed,
+                                evidence_stamp=self._evidence_stamp(replanned),
+                            ),
+                            previous_step=step,
+                            current_step_number=step_number + 1,
+                            allowed=allowed,
+                            evidence_stamp=self._evidence_stamp(replanned),
+                            planner=replanned,
+                            parked_candidates_this_run=parked_candidates_this_run,
+                        )
+                        if replan_outcome == "loop_detected"
+                        else {}
+                    )
                     return self._final_summary(
                         status="stopped",
                         stop_reason=replan_outcome,
@@ -282,6 +401,7 @@ class ResearchAutopilotRunner:
                         last_result_status=result_status,
                         last_command=allowed.command_text,
                         no_advance_reason=str(step.get("no_advance_reason", "") or "planner_state_unchanged_after_execution"),
+                        loop_diagnostics=loop_diagnostics,
                     )
                 return self._final_summary(
                     status="stopped",
@@ -335,8 +455,12 @@ class ResearchAutopilotRunner:
             f"last_result_status={report.get('last_result_status', '')}",
             f"current_known_best_candidate={report.get('current_known_best_candidate', '')}",
             f"current_paper_candidate={report.get('current_paper_candidate', '')}",
+            f"enabled_exact_variant_id={report.get('enabled_exact_variant_id', '')}",
             f"paper_candidate_status={report.get('paper_candidate_status', '')}",
+            f"paper_approval_readiness={report.get('paper_approval_readiness', '')}",
             f"paper_trading_allowed={report.get('paper_trading_allowed', '')}",
+            f"paper_orders_placed={report.get('paper_orders_placed', '')}",
+            f"live_trading_allowed={report.get('live_trading_allowed', '')}",
             f"candidate_ready_for_manual_paper_audit={report.get('candidate_ready_for_manual_paper_audit', '')}",
             f"portfolio_research_status={report.get('portfolio_research_status', '')}",
             f"research_universe_status={report.get('research_universe_status', '')}",
@@ -416,7 +540,7 @@ class ResearchAutopilotRunner:
             raise ValueError("execute flag not allowed for this command")
         if "--json" in argv:
             raise ValueError("json output is not supported for autopilot execution")
-        candidate_key = self._candidate_key(planner_report)
+        candidate_key = self._candidate_key(planner_report) or self._candidate_key_from_argv(argv)
         expected = dict(planner_report.get("next_actionable_research_candidate") or {})
         if expected:
             self._require_flag_value(argv, "--base-strategy", str(expected.get("base_strategy_id", "") or ""))
@@ -439,12 +563,31 @@ class ResearchAutopilotRunner:
             raise ValueError(f"unexpected {flag} value")
 
     def _execute_subprocess_command(self, argv: list[str]) -> dict[str, Any]:
-        completed = subprocess.run(argv, capture_output=True, text=True, check=False)
+        timeout = getattr(self, "_active_command_timeout_seconds", None)
+        try:
+            completed = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            return {
+                "exit_code": 124,
+                "stdout": str(exc.stdout or ""),
+                "stderr": f"command_timed_out_after_seconds={timeout}",
+            }
         return {
             "exit_code": int(completed.returncode),
             "stdout": str(completed.stdout or ""),
             "stderr": str(completed.stderr or ""),
         }
+
+    def _remaining_command_timeout_seconds(
+        self,
+        *,
+        max_runtime_seconds: int | None,
+        started_monotonic: float,
+    ) -> float | None:
+        if max_runtime_seconds is None or max_runtime_seconds <= 0:
+            return None
+        remaining = float(max_runtime_seconds) - (monotonic() - started_monotonic)
+        return max(1.0, remaining)
 
     def _build_planner_report(self, *, parked_candidates_this_run: list[str]) -> dict[str, Any]:
         return self.planner.build_report(
@@ -456,9 +599,15 @@ class ResearchAutopilotRunner:
         if paper_status in STOP_REASONS_REQUIRING_MANUAL_REVIEW:
             return "candidate_ready_for_manual_paper_audit"
         if str(paper.get("paper_trading_allowed", "") or "") == "yes":
-            return "stopped_because_manual_review_required"
+            return "stopped_because_exact_paper_candidate_already_approved"
         next_action = str(planner.get("next_portfolio_action", "") or "")
         if next_action in STOP_NEXT_ACTIONS:
+            if (
+                next_action == "no_actionable_candidate"
+                and str(planner.get("research_universe_status", "") or "") == "exhausted_current_strategy_set"
+                and self._safe_exhaustion_expansion_command_available(planner)
+            ):
+                return ""
             if str(planner.get("research_universe_status", "") or "") == "exhausted_current_strategy_set":
                 return "stopped_because_strategy_universe_exhausted"
             return (
@@ -472,6 +621,26 @@ class ResearchAutopilotRunner:
             return "manual_runtime_action_required"
         return ""
 
+    def _safe_exhaustion_expansion_command_available(self, planner: dict[str, Any]) -> bool:
+        command_text = str(
+            planner.get("next_actionable_research_command", "")
+            or planner.get("next_safe_operator_command", "")
+            or ""
+        ).strip()
+        if not command_text:
+            return False
+        try:
+            allowed = self.validate_command(
+                command_text=command_text,
+                planner_report=planner,
+            )
+        except ValueError:
+            return False
+        return allowed.primary_flag in {
+            "--research-expansion-planner",
+            "--generate-new-strategy-family-research-only",
+        }
+
     def _post_execution_stop(
         self,
         *,
@@ -480,10 +649,12 @@ class ResearchAutopilotRunner:
         execution: dict[str, Any],
         result_status: str,
     ) -> str:
-        if int(execution.get("exit_code", 0) or 0) != 0:
-            return "stopped_because_command_failure"
+        if result_status == "max_runtime_exhausted":
+            return "stopped_because_max_runtime"
         if result_status == "runtime_blocked":
             return "stopped_because_data_runtime_action_required"
+        if int(execution.get("exit_code", 0) or 0) != 0:
+            return "stopped_because_command_failure"
         return self._preflight_stop(planner=planner, paper=paper)
 
     def _build_step_summary(
@@ -516,6 +687,27 @@ class ResearchAutopilotRunner:
             before_action_identity=before_action_identity,
             after_action_identity=after_action_identity,
         )
+        if result_status == "max_runtime_exhausted":
+            classification_applied = ""
+            classification_reason = ""
+        generated_failure = self._generated_candidate_failure_summary(
+            planner_before=planner_before,
+            planner_after=planner_after,
+            execution=execution,
+            result_status=result_status,
+            classification_applied=classification_applied,
+            classification_reason=classification_reason,
+        )
+        if generated_failure and (not classification_applied or result_status == "command_failed"):
+            if str(generated_failure.get("failure_status", "") or "") == "runtime_blocked":
+                classification_applied = "runtime_blocked"
+            else:
+                classification_applied = "rejected_generated_idea"
+            classification_reason = str(generated_failure.get("failure_reason", "") or "generated_candidate_rejected")
+        if classification_applied == "rejected_generated_idea" and generated_failure:
+            classification_reason = str(generated_failure.get("failure_reason", "") or classification_reason)
+        if classification_applied == "runtime_blocked" and generated_failure:
+            classification_reason = str(generated_failure.get("failure_reason", "") or classification_reason)
         step_advanced = self._step_advanced_value(
             before_candidate=before_candidate,
             after_candidate=after_candidate,
@@ -575,42 +767,146 @@ class ResearchAutopilotRunner:
             ),
             "paper_candidate_status_after": str(paper_after.get("paper_candidate_status", "") or ""),
             "paper_trading_allowed_after": str(paper_after.get("paper_trading_allowed", "") or ""),
+            "generated_candidate_id": str(generated_failure.get("candidate_id", "") or ""),
+            "generated_candidate_failure_status": str(generated_failure.get("failure_status", "") or ""),
+            "generated_candidate_failure_category": str(generated_failure.get("failure_category", "") or ""),
+            "generated_candidate_failure_reason": str(generated_failure.get("failure_reason", "") or ""),
+            "generated_candidate_lifecycle_status_after": str(generated_failure.get("lifecycle_status_after", "") or ""),
             "recorded_at": datetime.now().astimezone().isoformat(),
         }
 
     def _persist_step(self, step: dict[str, Any]) -> None:
         candidate = str(step.get("candidate", "") or "portfolio/unknown/unknown")
         base_strategy_id, profile_id, timeframe = (candidate.split("/", 2) + ["", ""])[:3]
-        digest = sha1(json.dumps(step, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:12]
-        self.usage_ledger.record_strategy_variant_evaluation(
-            evaluation_id=f"research-autopilot:{step['step_number']}:{digest}",
-            variant_id="research-autopilot",
-            base_strategy_id=base_strategy_id or "portfolio",
-            profile_id=profile_id or "autopilot",
-            timeframe=timeframe or "research",
-            replay_id=f"research-autopilot-{datetime.now().astimezone().strftime('%Y%m%d-%H%M%S')}",
-            dataset_id="research_autopilot_step_summary",
-            asset_class="mixed",
-            symbols_tested=[],
-            sample_size=0,
-            gross_return=0.0,
-            net_return_after_costs=0.0,
-            fees_cost=0.0,
-            spread_cost=0.0,
-            slippage_cost=0.0,
-            win_rate=0.0,
-            drawdown=None,
-            baseline_variant_id="",
-            baseline_strategy_key=candidate,
-            baseline_net_return_after_costs=0.0,
-            baseline_win_rate=0.0,
-            beats_baseline=False,
-            beats_thresholds=False,
-            recommended_status="evaluated",
-            evaluated_at=datetime.now().astimezone(),
-            notes=SAFETY_STATEMENT,
-            raw={"report_type": "research_autopilot_step_summary", **step, "safety_statement": SAFETY_STATEMENT},
+        stable_step = {
+            key: value
+            for key, value in step.items()
+            if key not in {"recorded_at", "stdout_preview", "stderr_preview"}
+        }
+        digest = sha1(json.dumps(stable_step, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:12]
+        evaluation_id = f"research-autopilot:{step['step_number']}:{digest}"
+        step["evidence_id"] = evaluation_id
+        try:
+            self.usage_ledger.record_strategy_variant_evaluation(
+                evaluation_id=evaluation_id,
+                variant_id="research-autopilot",
+                base_strategy_id=base_strategy_id or "portfolio",
+                profile_id=profile_id or "autopilot",
+                timeframe=timeframe or "research",
+                replay_id=f"research-autopilot-{datetime.now().astimezone().strftime('%Y%m%d-%H%M%S')}",
+                dataset_id="research_autopilot_step_summary",
+                asset_class="mixed",
+                symbols_tested=[],
+                sample_size=0,
+                gross_return=0.0,
+                net_return_after_costs=0.0,
+                fees_cost=0.0,
+                spread_cost=0.0,
+                slippage_cost=0.0,
+                win_rate=0.0,
+                drawdown=None,
+                baseline_variant_id="",
+                baseline_strategy_key=candidate,
+                baseline_net_return_after_costs=0.0,
+                baseline_win_rate=0.0,
+                beats_baseline=False,
+                beats_thresholds=False,
+                recommended_status="evaluated",
+                evaluated_at=datetime.now().astimezone(),
+                notes=SAFETY_STATEMENT,
+                raw={"report_type": "research_autopilot_step_summary", **step, "safety_statement": SAFETY_STATEMENT},
+            )
+        except Exception as exc:
+            message = str(exc).lower()
+            if "unique" in message or "duplicate" in message or "primary key" in message:
+                step["evidence_status"] = "already_recorded"
+                self._persist_generated_candidate_failure(step)
+                return
+            raise
+        else:
+            step["evidence_status"] = "recorded"
+        self._persist_generated_candidate_failure(step)
+
+    def _persist_generated_candidate_failure(self, step: dict[str, Any]) -> None:
+        if str(step.get("classification_applied", "") or "") not in {
+            "rejected_generated_idea",
+            "runtime_blocked",
+        }:
+            return
+        candidate_id = str(step.get("generated_candidate_id", "") or "").strip()
+        if not candidate_id:
+            candidate_id = self._generated_candidate_id_for_step(step)
+        if not candidate_id:
+            step["generated_candidate_failure_persistence_status"] = "skipped_missing_candidate_id"
+            return
+        updater = getattr(self.usage_ledger, "update_strategy_variant_definition_status", None)
+        if not callable(updater):
+            step["generated_candidate_failure_persistence_status"] = "skipped_no_definition_status_writer"
+            return
+        now = datetime.now().astimezone()
+        failure_status = str(step.get("generated_candidate_failure_status", "") or "failed_replay_prep")
+        failure_category = str(step.get("generated_candidate_failure_category", "") or "other_exact_reason")
+        terminal_status = (
+            failure_status
+            if failure_status in {"insufficient_sample", "runtime_blocked"}
+            else "rejected_generated_idea"
         )
+        notes = {
+            "status": terminal_status,
+            "lifecycle_status": terminal_status,
+            "research_status": terminal_status,
+            "failure_status": failure_status,
+            "failure_category": failure_category,
+            "failure_reason": str(step.get("generated_candidate_failure_reason", "") or step.get("classification_reason", "") or ""),
+            "exact_gate_failed": failure_category,
+            "generated_candidate_evidence_at": now.isoformat(),
+            "autopilot_classification_timestamp": now.isoformat(),
+            "autopilot_step_evidence_id": str(step.get("evidence_id", "") or ""),
+            "classification_applied": str(step.get("classification_applied", "") or ""),
+            "classification_reason": str(step.get("classification_reason", "") or ""),
+            "candidate": str(step.get("candidate", "") or ""),
+            "command": str(step.get("command", "") or ""),
+            "research_only": True,
+            "paper_trading_allowed": "no",
+            "paper_candidate_status": "blocked",
+        }
+        try:
+            updater(
+                variant_id=candidate_id,
+                evaluation_status=terminal_status,
+                latest_evaluation_at=now,
+                notes=json.dumps(notes, sort_keys=True),
+            )
+        except Exception as exc:
+            step["generated_candidate_failure_persistence_status"] = "failed"
+            step["generated_candidate_failure_persistence_error"] = f"{type(exc).__name__}: {exc}"
+        else:
+            step["generated_candidate_failure_persistence_status"] = "recorded"
+            step["generated_candidate_id"] = candidate_id
+
+    def _generated_candidate_id_for_step(self, step: dict[str, Any]) -> str:
+        candidate_key = str(step.get("candidate", "") or step.get("before_candidate", "") or "")
+        parts = candidate_key.split("/")
+        if len(parts) < 3:
+            return ""
+        if not hasattr(self.usage_ledger, "list_strategy_variant_definitions"):
+            return ""
+        try:
+            rows = self.usage_ledger.list_strategy_variant_definitions(
+                base_strategy_id=parts[0],
+                profile_id=parts[1],
+                timeframe=parts[2],
+            )
+        except Exception:
+            return ""
+        for row in reversed(list(rows or [])):
+            params = dict(row.get("params_json", {}) or {})
+            metadata = dict(params.get("__research_candidate_metadata__", {}) or {})
+            if metadata:
+                return str(row.get("variant_id", "") or metadata.get("candidate_id", "") or "")
+            if str(row.get("generation_reason", "") or "") == "research_expansion_candidate":
+                return str(row.get("variant_id", "") or "")
+        return ""
 
     def _final_summary(
         self,
@@ -624,8 +920,37 @@ class ResearchAutopilotRunner:
         last_result_status: str,
         last_command: str,
         no_advance_reason: str = "",
+        loop_diagnostics: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         data_runtime_diagnostics = self._data_runtime_stop_diagnostics(planner)
+        paper_candidate_status = str(paper.get("paper_candidate_status", "") or "")
+        paper_operator_action = str(
+            paper.get("next_required_operator_action", "")
+            or paper.get("next_required_action", "")
+            or ""
+        )
+        prefer_paper_operator_action = (
+            paper_candidate_status in {"eligible", "approved"}
+            or str(paper.get("paper_trading_allowed", "") or "") == "yes"
+        )
+        if prefer_paper_operator_action and not paper_operator_action:
+            paper_operator_action = (
+                "monitor_exact_paper_candidate"
+                if str(paper.get("paper_trading_allowed", "") or "") == "yes"
+                else "manual_paper_approval_required"
+            )
+        next_required_operator_action = (
+            paper_operator_action
+            if prefer_paper_operator_action
+            else str(
+                planner.get("next_required_operator_action", "")
+                or ((planner.get("next_data_runtime_action", {}) or {}).get("data_or_runtime_action", ""))
+                or ((planner.get("next_data_runtime_action", {}) or {}).get("action", ""))
+                or planner.get("next_portfolio_action", "")
+                or paper_operator_action
+                or ""
+            )
+        )
         parking_step = next(
             (
                 step for step in reversed(steps)
@@ -643,8 +968,17 @@ class ResearchAutopilotRunner:
             "last_result_status": last_result_status,
             "current_known_best_candidate": self._summary_key(paper.get("current_known_best_candidate")),
             "current_paper_candidate": self._summary_key(paper.get("current_paper_candidate")),
+            "enabled_exact_variant_id": str(
+                paper.get("enabled_exact_variant_id", "")
+                or paper.get("enabled_variant_id", "")
+                or ""
+            ),
             "paper_candidate_status": str(paper.get("paper_candidate_status", "") or ""),
+            "paper_approval_readiness": str(paper.get("paper_approval_readiness", "") or ""),
             "paper_trading_allowed": str(paper.get("paper_trading_allowed", "") or ""),
+            "paper_orders_placed": paper.get("paper_orders_placed", ""),
+            "recent_paper_order_attempts": paper.get("recent_paper_order_attempts", ""),
+            "live_trading_allowed": str(paper.get("live_trading_allowed", "") or "no"),
             "candidate_ready_for_manual_paper_audit": (
                 "yes"
                 if stop_reason == "candidate_ready_for_manual_paper_audit"
@@ -679,14 +1013,7 @@ class ResearchAutopilotRunner:
             ),
             "data_runtime_action_detected": "yes" if data_runtime_diagnostics["detected"] else "no",
             "data_runtime_stop_selection_reason": data_runtime_diagnostics["reason"],
-            "next_required_operator_action": str(
-                planner.get("next_required_operator_action", "")
-                or ((planner.get("next_data_runtime_action", {}) or {}).get("data_or_runtime_action", ""))
-                or ((planner.get("next_data_runtime_action", {}) or {}).get("action", ""))
-                or planner.get("next_portfolio_action", "")
-                or paper.get("next_required_action", "")
-                or ""
-            ),
+            "next_required_operator_action": next_required_operator_action,
             "terminal_research_state": str(planner.get("terminal_research_state", "") or ""),
             "no_actionable_reason": str(planner.get("no_actionable_reason", "") or ""),
             "next_safe_operator_action": str(
@@ -710,6 +1037,7 @@ class ResearchAutopilotRunner:
                 planner.get("why_next_safe_operator_command_blank", "") or ""
             ),
             "next_check_command": str(planner.get("next_check_command", "") or ""),
+            "loop_diagnostics": dict(loop_diagnostics or {}),
             "step_log": steps,
             "safety_statement": SAFETY_STATEMENT,
         }
@@ -753,12 +1081,68 @@ class ResearchAutopilotRunner:
     def _candidate_key(self, planner_report: dict[str, Any]) -> str:
         candidate = dict(planner_report.get("next_actionable_research_candidate") or {})
         if not candidate:
-            return ""
+            return self._candidate_key_from_command(
+                str(
+                    planner_report.get("next_actionable_research_command", "")
+                    or planner_report.get("next_safe_operator_command", "")
+                    or ""
+                )
+            )
         return (
             f"{str(candidate.get('base_strategy_id', '') or '')}/"
             f"{str(candidate.get('profile_id', '') or '')}/"
             f"{str(candidate.get('timeframe', '') or '')}"
         )
+
+    def _candidate_key_from_command(self, command_text: str) -> str:
+        stripped = str(command_text or "").strip()
+        if not stripped:
+            return ""
+        try:
+            argv = shlex.split(stripped)
+        except ValueError:
+            return ""
+        return self._candidate_key_from_argv(argv)
+
+    def _candidate_key_from_argv(self, argv: list[str]) -> str:
+        candidate = self._candidate_from_argv(argv)
+        if not candidate:
+            return ""
+        return (
+            f"{candidate['base_strategy_id']}/"
+            f"{candidate['profile_id']}/"
+            f"{candidate['timeframe']}"
+        )
+
+    def _candidate_from_command(self, command_text: str) -> dict[str, Any]:
+        stripped = str(command_text or "").strip()
+        if not stripped:
+            return {}
+        try:
+            argv = shlex.split(stripped)
+        except ValueError:
+            return {}
+        return self._candidate_from_argv(argv)
+
+    def _candidate_from_argv(self, argv: list[str]) -> dict[str, Any]:
+        base_strategy_id = self._argv_flag_value(argv, "--base-strategy")
+        profile_id = self._argv_flag_value(argv, "--profile-id")
+        timeframe = self._argv_flag_value(argv, "--timeframe")
+        if not all((base_strategy_id, profile_id, timeframe)):
+            return {}
+        return {
+            "base_strategy_id": base_strategy_id,
+            "profile_id": profile_id,
+            "timeframe": timeframe,
+        }
+
+    def _argv_flag_value(self, argv: list[str], flag: str) -> str:
+        if flag not in argv:
+            return ""
+        index = argv.index(flag)
+        if index + 1 >= len(argv):
+            return ""
+        return str(argv[index + 1] or "")
 
     def _summary_key(self, value: Any) -> str:
         if isinstance(value, str):
@@ -774,12 +1158,181 @@ class ResearchAutopilotRunner:
         return str(value or "")
 
     def _evidence_stamp(self, planner_report: dict[str, Any]) -> str:
-        candidate = dict(planner_report.get("next_actionable_research_candidate") or {})
-        return json.dumps(candidate, sort_keys=True, default=str)
+        candidate = self._candidate_from_report(planner_report)
+        payload = {
+            "candidate": candidate,
+            "next_actionable_research_command": str(planner_report.get("next_actionable_research_command", "") or ""),
+            "next_safe_operator_command": str(planner_report.get("next_safe_operator_command", "") or ""),
+            "next_portfolio_action": str(planner_report.get("next_portfolio_action", "") or ""),
+            "next_actionable_research_reason": str(planner_report.get("next_actionable_research_reason", "") or ""),
+        }
+        return json.dumps(payload, sort_keys=True, default=str)
 
     def _candidate_status(self, planner_report: dict[str, Any]) -> str:
         candidate = dict(planner_report.get("next_actionable_research_candidate") or {})
         return str(candidate.get("research_status", "") or "")
+
+    def _selected_candidate_not_actionable_reason(self, planner_report: dict[str, Any]) -> str:
+        candidate = self._candidate_from_report(planner_report)
+        if not candidate:
+            return ""
+        status = str(candidate.get("research_status", "") or "")
+        if status in SELECTED_CANDIDATE_BLOCKED_STATUSES:
+            return f"research_status_{status}"
+        exhaustion_state = dict(candidate.get("exhaustion_state") or {})
+        if bool(exhaustion_state.get("active")):
+            return "research_status_exhausted"
+        parked_until = str(candidate.get("parked_until", "") or "")
+        if parked_until and status not in {"active_research", "insufficient_data", "untested_strategy"}:
+            return "candidate_parked_until_new_data_or_cooldown"
+        return ""
+
+    def _action_key(self, *, allowed: AllowedCommand, evidence_stamp: str) -> str:
+        return sha1(
+            json.dumps(
+                {
+                    "candidate": allowed.candidate_key,
+                    "primary_flag": allowed.primary_flag,
+                    "command": allowed.command_text,
+                    "evidence_stamp": evidence_stamp,
+                },
+                sort_keys=True,
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+
+    def _loop_diagnostics(
+        self,
+        *,
+        action_key: str,
+        previous_step: dict[str, Any],
+        current_step_number: int,
+        allowed: AllowedCommand,
+        evidence_stamp: str,
+        planner: dict[str, Any],
+        parked_candidates_this_run: list[str],
+    ) -> dict[str, Any]:
+        return {
+            "repeated_action_key": action_key,
+            "previous_matching_step": self._loop_step_summary(previous_step),
+            "current_step": {
+                "step_number": current_step_number,
+                "candidate": allowed.candidate_key,
+                "command": allowed.command_text,
+                "primary_flag": allowed.primary_flag,
+                "evidence_stamp": evidence_stamp,
+            },
+            "planner_output_before_repeated_action": self._planner_loop_snapshot(planner),
+            "why_repeated_action_was_selected": str(
+                planner.get("next_actionable_research_reason", "")
+                or planner.get("reason", "")
+                or planner.get("next_portfolio_action", "")
+                or "planner_returned_same_safe_action"
+            ),
+            "why_parked_deprioritised_candidates_were_not_skipped": self._parked_skip_diagnostics(
+                planner=planner,
+                parked_candidates_this_run=parked_candidates_this_run,
+            ),
+            "why_under_tested_next_actions_were_not_selected": self._under_tested_selection_diagnostics(planner),
+        }
+
+    def _loop_step_summary(self, step: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "step_number": int(step.get("step_number", 0) or 0),
+            "candidate": str(step.get("candidate", "") or ""),
+            "command": str(step.get("command", "") or ""),
+            "primary_flag": str(step.get("primary_flag", "") or ""),
+            "result_status": str(step.get("result_status", "") or ""),
+            "step_advanced": str(step.get("step_advanced", "") or ""),
+            "classification_applied": str(step.get("classification_applied", "") or ""),
+            "classification_reason": str(step.get("classification_reason", "") or ""),
+        }
+
+    def _planner_loop_snapshot(self, planner: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "next_actionable_research_candidate": self._candidate_key(planner),
+            "next_actionable_research_command": str(planner.get("next_actionable_research_command", "") or ""),
+            "next_safe_operator_command": str(planner.get("next_safe_operator_command", "") or ""),
+            "next_portfolio_action": str(planner.get("next_portfolio_action", "") or ""),
+            "next_actionable_research_reason": str(planner.get("next_actionable_research_reason", "") or ""),
+            "blocked_or_parked_candidate": self._summary_key(planner.get("blocked_or_parked_candidate")),
+            "current_known_best_candidate": self._summary_key(planner.get("current_known_best_candidate")),
+            "run_scoped_parked_candidates_received": list(
+                planner.get("run_scoped_parked_candidates_received", []) or []
+            ),
+            "ranked_alternatives_considered": list(
+                ((planner.get("next_actionable_research_candidate_diagnostics", {}) or {}).get(
+                    "ranked_alternatives_considered", []
+                ))
+                or []
+            )[:25],
+        }
+
+    def _parked_skip_diagnostics(
+        self,
+        *,
+        planner: dict[str, Any],
+        parked_candidates_this_run: list[str],
+    ) -> dict[str, Any]:
+        diagnostics = dict(planner.get("next_actionable_research_candidate_diagnostics", {}) or {})
+        selected_key = self._candidate_key(planner)
+        blocked_statuses = {
+            "deprioritise",
+            "deprioritise_until_new_data",
+            "exhausted",
+            "parked_until_new_data",
+            "retire_candidate",
+        }
+        blocked_ranked = [
+            {
+                "candidate_key": self._summary_key(item),
+                "research_status": str(item.get("research_status", "") or ""),
+                "parked_until": str(item.get("parked_until", "") or ""),
+            }
+            for item in list(planner.get("ranked_strategies", []) or [])
+            if str(item.get("research_status", "") or "") in blocked_statuses
+        ][:25]
+        reason = "planner_did_not_return_a_run_scoped_parked_candidate"
+        if selected_key and selected_key in set(parked_candidates_this_run):
+            reason = "planner_returned_candidate_already_parked_in_this_run"
+        elif bool(diagnostics.get("parked_candidate_returned")):
+            reason = str(diagnostics.get("returned_parked_candidate_reason", "") or "planner_returned_parked_candidate")
+        return {
+            "selected_candidate": selected_key,
+            "run_scoped_parked_candidates": list(parked_candidates_this_run),
+            "planner_parked_candidates_received": list(diagnostics.get("parked_candidates_received", []) or []),
+            "parked_candidate_returned": bool(diagnostics.get("parked_candidate_returned")),
+            "reason": reason,
+            "blocked_or_deprioritised_ranked_candidates": blocked_ranked,
+        }
+
+    def _under_tested_selection_diagnostics(self, planner: dict[str, Any]) -> list[dict[str, Any]]:
+        considered = {
+            str(item.get("candidate_key", "") or ""): dict(item)
+            for item in list(
+                ((planner.get("next_actionable_research_candidate_diagnostics", {}) or {}).get(
+                    "ranked_alternatives_considered", []
+                ))
+                or []
+            )
+        }
+        rows: list[dict[str, Any]] = []
+        for key in ("untested_strategies", "data_gap_strategies", "promising_but_failed_audit"):
+            for item in list(planner.get(key, []) or []):
+                candidate_key = self._summary_key(item)
+                diagnostic = dict(considered.get(candidate_key) or {})
+                rows.append(
+                    {
+                        "candidate_key": candidate_key,
+                        "research_status": str(item.get("research_status", "") or ""),
+                        "selected": bool(diagnostic.get("selected", False)),
+                        "rejection_reason": str(
+                            diagnostic.get("rejection_reason", "")
+                            or "not_in_next_actionable_selection_diagnostics"
+                        ),
+                    }
+                )
+        return rows[:25]
 
     def _no_advance_reason(
         self,
@@ -789,6 +1342,8 @@ class ResearchAutopilotRunner:
     ) -> str:
         if step_advanced != "no":
             return ""
+        if result_status == "max_runtime_exhausted":
+            return "max_runtime_exhausted_before_planner_could_update"
         if result_status == "command_failed":
             return "command_failed_before_planner_could_update"
         if result_status == "runtime_blocked":
@@ -803,7 +1358,14 @@ class ResearchAutopilotRunner:
         planner_after: dict[str, Any],
         paper_after: dict[str, Any],
     ) -> str:
-        if int(execution.get("exit_code", 0) or 0) != 0:
+        exit_code = int(execution.get("exit_code", 0) or 0)
+        if exit_code == 124 and "command_timed_out_after_seconds=" in str(execution.get("stderr", "") or ""):
+            return "max_runtime_exhausted"
+        if exit_code != 0 and self._is_transient_db_lock_timeout(
+            f"{execution.get('stderr', '')} {execution.get('stdout', '')}"
+        ):
+            return "runtime_blocked"
+        if exit_code != 0:
             return "command_failed"
         stdout = str(execution.get("stdout", "") or "")
         classification_applied, _classification_reason = self._classification_applied(
@@ -909,30 +1471,75 @@ class ResearchAutopilotRunner:
             and before_action_identity == after_action_identity
             and paper_status == "blocked"
         ):
-            generated_lifecycle = str(
-                ((planner_after.get("next_actionable_research_candidate") or {}).get("lifecycle_status", "")) or ""
+            generated_context = self._is_generated_candidate_context(
+                planner_before=planner_before,
+                planner_after=planner_after,
+                action_identity=before_action_identity,
             )
+            candidate_after = self._candidate_from_report(planner_after)
+            metadata_after = dict(candidate_after.get("generated_candidate_metadata") or {})
+            runtime_after = dict(candidate_after.get("generated_candidate_runtime_summary") or {})
+            generated_lifecycle = str(
+                ((planner_after.get("next_actionable_research_candidate") or {}).get("lifecycle_status", ""))
+                or candidate_after.get("generated_candidate_lifecycle_status")
+                or candidate_after.get("lifecycle_status")
+                or metadata_after.get("lifecycle_status")
+                or metadata_after.get("evaluation_status")
+                or metadata_after.get("research_status")
+                or runtime_after.get("coverage_status")
+                or ""
+            )
+            if generated_context and generated_lifecycle == "near_miss_research_candidate":
+                return "", ""
+            if generated_context and generated_lifecycle in {
+                "needs_full_history_replay",
+                "coverage_unproven",
+            }:
+                if str(before_action_identity.get("command_type", "") or "") == "run-strategy-variant-research":
+                    return (
+                        "parked_until_new_data",
+                        f"generated_candidate_still_{generated_lifecycle}_after_replay",
+                    )
+                return "", ""
             explicit_reason = self._post_precompute_negative_reason(
                 planner_before=planner_before,
                 planner_after=planner_after,
             )
             if explicit_reason:
+                if generated_context:
+                    return ("rejected_generated_idea", explicit_reason)
                 return ("deprioritise_until_new_data", explicit_reason)
             runtime_reason = self._generated_candidate_no_progress_reason(
                 planner_before=planner_before,
                 planner_after=planner_after,
             )
             if runtime_reason:
+                if generated_context:
+                    return ("rejected_generated_idea", runtime_reason)
                 return ("deprioritise_until_new_data", runtime_reason)
             if generated_lifecycle == "insufficient_data":
+                if generated_context:
+                    return ("rejected_generated_idea", "generated_candidate_had_no_usable_samples")
                 return ("deprioritise_until_new_data", "generated_candidate_had_no_usable_samples")
             if generated_lifecycle in {
                 "deprioritise_until_new_data",
                 "no_viable_signal",
                 "no_viable_signal_after_variant_research",
                 "insufficient_history_after_variant_research",
+                "rejected_generated_idea",
+                "unexecutable",
             }:
+                if generated_context:
+                    return ("rejected_generated_idea", "generated_candidate_was_classified_deprioritised")
                 return ("deprioritise_until_new_data", "generated_candidate_was_classified_deprioritised")
+            if (
+                str(before_action_identity.get("command_type", "") or "") == "run-strategy-variant-research"
+                and generated_context
+            ):
+                return (
+                    "rejected_generated_idea",
+                    "variant_research_completed_but_same_generated_candidate_remains_next_action",
+                )
             if str(before_action_identity.get("command_type", "") or "") == "run-strategy-variant-research":
                 return (
                     "deprioritise_until_new_data",
@@ -956,6 +1563,8 @@ class ResearchAutopilotRunner:
         classification = str(candidate.get("no_progress_classification", "") or "")
         if not classification:
             return ""
+        if classification in {"coverage_unproven", "needs_full_history_replay"}:
+            return ""
         reason = str(candidate.get("no_progress_reason", "") or "").strip()
         if classification == "missing_required_features":
             missing_required_fields = list(candidate.get("missing_required_fields", []) or [])
@@ -975,6 +1584,404 @@ class ResearchAutopilotRunner:
             return "generated_candidate_variant_research_runtime_blocked"
         if reason:
             return reason
+        return ""
+
+    def _generated_candidate_failure_summary(
+        self,
+        *,
+        planner_before: dict[str, Any],
+        planner_after: dict[str, Any],
+        execution: dict[str, Any],
+        result_status: str,
+        classification_applied: str,
+        classification_reason: str,
+    ) -> dict[str, str]:
+        action_identity = self._action_identity_dict(planner_before)
+        if not self._is_generated_candidate_context(
+            planner_before=planner_before,
+            planner_after=planner_after,
+            action_identity=action_identity,
+        ):
+            return {}
+        if str(action_identity.get("command_type", "") or "") not in {
+            "run-strategy-variant-research",
+            "variant-research-cycle",
+        }:
+            return {}
+        if result_status == "max_runtime_exhausted":
+            return {}
+        exit_code = int(execution.get("exit_code", 0) or 0)
+        if (
+            classification_applied != "rejected_generated_idea"
+            and result_status != "command_failed"
+            and exit_code == 0
+        ):
+            return {}
+        reason = str(classification_reason or "").strip()
+        if result_status == "command_failed" or exit_code != 0:
+            stderr = str(execution.get("stderr", "") or "").strip()
+            stdout = str(execution.get("stdout", "") or "").strip()
+            reason = f"replay_command_failed:exit_code={exit_code}"
+            if stderr or stdout:
+                reason = f"{reason}:{(stderr or stdout)[:180]}"
+        if not reason:
+            reason = "unlock_gate_failed:generated_candidate_did_not_advance_after_variant_research"
+        candidate = self._candidate_from_report(planner_after) or self._candidate_from_report(planner_before)
+        if (
+            self._generated_candidate_coverage_unproven(candidate)
+            and result_status != "command_failed"
+            and exit_code == 0
+        ):
+            return {}
+        runtime_failure = self._generated_candidate_runtime_failure_details(
+            candidate=candidate,
+            fallback_reason=reason,
+            result_status=result_status,
+            execution=execution,
+        )
+        metadata = dict(candidate.get("generated_candidate_metadata") or {})
+        return {
+            "candidate_id": str(
+                metadata.get("candidate_id", "")
+                or self._generated_candidate_id_from_definition(candidate)
+                or ""
+            ),
+            "failure_status": str(runtime_failure.get("failure_status", "") or "failed_replay_prep"),
+            "failure_category": str(
+                runtime_failure.get("failure_category", "")
+                or self._generated_candidate_failure_category(
+                    reason=reason,
+                    execution=execution,
+                    result_status=result_status,
+                )
+            ),
+            "failure_reason": str(runtime_failure.get("failure_reason", "") or reason),
+            "lifecycle_status_after": str(
+                runtime_failure.get("failure_status", "") or "rejected_generated_idea"
+            ),
+            "classification_applied": classification_applied,
+        }
+
+    def _generated_candidate_coverage_unproven(self, candidate: dict[str, Any]) -> bool:
+        if not candidate:
+            return False
+        lifecycle = str(candidate.get("generated_candidate_lifecycle_status", "") or candidate.get("lifecycle_status", "") or "")
+        if lifecycle in {"needs_full_history_replay", "coverage_unproven"}:
+            return True
+        metadata = dict(candidate.get("generated_candidate_metadata") or {})
+        runtime_summary = dict(candidate.get("generated_candidate_runtime_summary") or {})
+        values = [
+            metadata.get("evaluation_status"),
+            metadata.get("lifecycle_status"),
+            metadata.get("research_status"),
+            runtime_summary.get("coverage_status"),
+            metadata.get("coverage_status"),
+        ]
+        if any(str(value or "") in {"needs_full_history_replay", "coverage_unproven"} for value in values):
+            return True
+        full_used = str(
+            runtime_summary.get("full_available_history_used")
+            or metadata.get("full_available_history_used")
+            or ""
+        )
+        return full_used == "no"
+
+    def _generated_candidate_coverage_reason(self, candidate: dict[str, Any]) -> str:
+        metadata = dict(candidate.get("generated_candidate_metadata") or {})
+        runtime_summary = dict(candidate.get("generated_candidate_runtime_summary") or {})
+        replay_coverage = dict(
+            runtime_summary.get("replay_coverage")
+            or metadata.get("replay_coverage")
+            or {}
+        )
+        return str(
+            runtime_summary.get("coverage_unproven_reason")
+            or metadata.get("coverage_unproven_reason")
+            or replay_coverage.get("if_no_exact_reason")
+            or ""
+        )
+
+    def _generated_candidate_runtime_failure_details(
+        self,
+        *,
+        candidate: dict[str, Any],
+        fallback_reason: str,
+        result_status: str,
+        execution: dict[str, Any],
+    ) -> dict[str, str]:
+        if result_status == "command_failed" or int(execution.get("exit_code", 0) or 0) != 0:
+            if self._is_transient_db_lock_timeout(
+                f"{fallback_reason} {execution.get('stderr', '')} {execution.get('stdout', '')}"
+            ):
+                return {
+                    "failure_status": "runtime_blocked",
+                    "failure_category": "runtime_blocked",
+                    "failure_reason": "runtime_blocked:transient_db_lock_timeout",
+                }
+            return {
+                "failure_status": "failed_replay_prep",
+                "failure_category": self._generated_candidate_failure_category(
+                    reason=fallback_reason,
+                    execution=execution,
+                    result_status=result_status,
+                ),
+                "failure_reason": fallback_reason,
+            }
+        if self._generated_candidate_coverage_unproven(candidate):
+            coverage_reason = self._generated_candidate_coverage_reason(candidate)
+            return {
+                "failure_status": "needs_full_history_replay",
+                "failure_category": "coverage_unproven",
+                "failure_reason": coverage_reason or "coverage_unproven:needs_full_history_replay",
+            }
+        sample_size = int(candidate.get("latest_sample_size", candidate.get("sample_size", 0)) or 0)
+        best_variant_sample_size = int(
+            ((candidate.get("generated_candidate_runtime_summary", {}) or {}).get("best_variant_sample_size"))
+            or ((candidate.get("generated_candidate_metadata", {}) or {}).get("best_variant_sample_size"))
+            or 0
+        )
+        net_return = float(
+            candidate.get("latest_net_return_after_costs", candidate.get("net_return_after_costs", 0.0))
+            or 0.0
+        )
+        win_rate = float(candidate.get("win_rate", 0.0) or 0.0)
+        latest_evaluation = self._latest_strategy_variant_evaluation_for_candidate(candidate)
+        latest_evaluation_sample_size = int(latest_evaluation.get("sample_size", 0) or 0)
+        if latest_evaluation_sample_size > 0:
+            sample_size = latest_evaluation_sample_size
+            net_return = float(latest_evaluation.get("net_return_after_costs", net_return) or 0.0)
+            win_rate = float(latest_evaluation.get("win_rate", win_rate) or 0.0)
+        if sample_size > 0 or best_variant_sample_size > 0:
+            effective_sample_size = max(sample_size, best_variant_sample_size)
+            min_required = max(1, int(getattr(self.config, "research_min_proposals", 1) or 1))
+            if effective_sample_size < min_required:
+                return {
+                    "failure_status": "insufficient_sample",
+                    "failure_category": "insufficient_sample",
+                    "failure_reason": (
+                        "insufficient_sample:full_history_replay_result_too_thin:"
+                        f"sample_size={effective_sample_size}:min_required={min_required}:"
+                        f"net_return_after_costs={net_return}:win_rate={win_rate}"
+                    ),
+                }
+            return {
+                "failure_status": "rejected_generated_idea",
+                "failure_category": "performance_bad",
+                "failure_reason": (
+                    "performance_bad:nonzero_replay_result_rejected:"
+                    f"sample_size={effective_sample_size}:"
+                    f"net_return_after_costs={net_return}:win_rate={win_rate}"
+                ),
+            }
+        zero_sample = dict(candidate.get("generated_candidate_zero_sample_outcome") or {})
+        no_progress_classification = str(
+            zero_sample.get("no_progress_classification")
+            or candidate.get("no_progress_classification")
+            or ""
+        )
+        zero_sample_reason = str(
+            zero_sample.get("zero_sample_reason")
+            or candidate.get("zero_sample_reason")
+            or ""
+        )
+        runtime_blocker = str(
+            zero_sample.get("runtime_blocker")
+            or ((candidate.get("generated_candidate_runtime_summary", {}) or {}).get("runtime_blocker"))
+            or candidate.get("runtime_blocker")
+            or ""
+        )
+        missing_fields = list(
+            zero_sample.get("missing_required_fields", [])
+            or candidate.get("missing_required_fields", [])
+            or []
+        )
+        if no_progress_classification == "missing_required_features" or missing_fields:
+            return {
+                "failure_status": "failed_replay_prep",
+                "failure_category": "missing_data",
+                "failure_reason": (
+                    "missing_data:missing_required_replay_features:"
+                    + ",".join(str(item) for item in missing_fields if str(item or "").strip())
+                ),
+            }
+        if no_progress_classification == "insufficient_history" or runtime_blocker in {
+            "insufficient_crypto_history",
+            "insufficient_history",
+            "no_bars_for_timeframe",
+        }:
+            return {
+                "failure_status": "failed_replay_prep",
+                "failure_category": "missing_data",
+                "failure_reason": runtime_blocker or zero_sample_reason or fallback_reason,
+            }
+        if no_progress_classification in {"signal_rules_too_strict", "no_usable_signals"}:
+            return {
+                "failure_status": "rejected_generated_idea",
+                "failure_category": "insufficient_signals",
+                "failure_reason": f"insufficient_signals:{zero_sample_reason or no_progress_classification}",
+            }
+        category = self._generated_candidate_failure_category(
+            reason=fallback_reason,
+            execution=execution,
+            result_status=result_status,
+        )
+        if category == "unlock_gate_failed" and (
+            "same_generated_candidate" in fallback_reason
+            or "did_not_advance" in fallback_reason
+        ):
+            category = "insufficient_signals"
+        return {
+            "failure_status": "rejected_generated_idea" if category != "missing_data" else "failed_replay_prep",
+            "failure_category": category,
+            "failure_reason": fallback_reason,
+        }
+
+    def _latest_strategy_variant_evaluation_for_candidate(self, candidate: dict[str, Any]) -> dict[str, Any]:
+        getter = getattr(self.usage_ledger, "list_strategy_variant_evaluations", None)
+        if not callable(getter) or not candidate:
+            return {}
+        try:
+            rows = getter(
+                base_strategy_id=str(candidate.get("base_strategy_id", "") or ""),
+                profile_id=str(candidate.get("profile_id", "") or ""),
+                timeframe=str(candidate.get("timeframe", "") or ""),
+                limit=25,
+            )
+        except Exception:
+            return {}
+        for row in list(rows or []):
+            evaluation = dict(row)
+            raw = dict(evaluation.get("raw_json", {}) or {})
+            if str(evaluation.get("variant_id", "") or "") == "research-autopilot":
+                continue
+            if str(evaluation.get("dataset_id", "") or "") == "research_autopilot_step_summary":
+                continue
+            if str(raw.get("report_type", "") or "") == "research_autopilot_step_summary":
+                continue
+            return evaluation
+        return {}
+
+    def _is_generated_candidate_context(
+        self,
+        *,
+        planner_before: dict[str, Any],
+        planner_after: dict[str, Any],
+        action_identity: dict[str, Any],
+    ) -> bool:
+        candidate = self._candidate_from_report(planner_after) or self._candidate_from_report(planner_before)
+        generated_action_types = {
+            "run_generated_variant_research",
+            "run_near_miss_follow_on_research",
+        }
+        if not candidate:
+            return str(action_identity.get("action_type", "") or "") in generated_action_types
+        if str(action_identity.get("action_type", "") or "") in generated_action_types:
+            return True
+        if dict(candidate.get("generated_candidate_metadata") or {}):
+            return True
+        lifecycle = str(
+            candidate.get("generated_candidate_lifecycle_status")
+            or candidate.get("lifecycle_status")
+            or ""
+        )
+        if lifecycle:
+            return True
+        base_strategy_id = str(candidate.get("base_strategy_id", "") or action_identity.get("base_strategy_id", "") or "")
+        profile_id = str(candidate.get("profile_id", "") or action_identity.get("profile_id", "") or "")
+        generated_prefixes = (
+            "range_breakout_",
+            "liquidation_wick_reclaim_",
+            "dip_rebound_",
+            "trend_",
+            "volatility_breakout_",
+            "snapback_",
+            "steady_flow_",
+        )
+        if base_strategy_id.startswith(("crypto_research.", "crypto_momentum.")) and profile_id.startswith(generated_prefixes):
+            return True
+        if base_strategy_id in {
+            "momentum.volatility_breakout",
+            "mean_reversion.snapback",
+            "liquidity_probe.steady_flow",
+        } and profile_id.startswith(("volatility_breakout_", "snapback_", "steady_flow_")):
+            return True
+        return bool(self._generated_candidate_id_from_definition(candidate))
+
+    def _generated_candidate_failure_category(
+        self,
+        *,
+        reason: str,
+        execution: dict[str, Any],
+        result_status: str,
+    ) -> str:
+        reason_text = str(reason or "").lower()
+        if self._is_transient_db_lock_timeout(
+            f"{reason} {execution.get('stderr', '')} {execution.get('stdout', '')}"
+        ):
+            return "runtime_blocked"
+        if result_status != "command_failed" and int(execution.get("exit_code", 0) or 0) == 0:
+            if (
+                "same_generated_candidate" in reason_text
+                or "did_not_advance" in reason_text
+                or "not_consumed" in reason_text
+            ):
+                return "insufficient_signals"
+        text = f"{reason} {execution.get('stderr', '')} {execution.get('stdout', '')}".lower()
+        if result_status == "command_failed" or int(execution.get("exit_code", 0) or 0) != 0:
+            if "unsupported strategy/profile" in text:
+                return "missing_strategy_implementation"
+            if "unsupported replay timeframe" in text:
+                return "unsupported_timeframe"
+            return "replay_command_failed"
+        if "unsupported_timeframe" in text or "unsupported replay timeframe" in text:
+            return "unsupported_timeframe"
+        if "missing_strategy" in text or "unsupported strategy/profile" in text:
+            return "missing_strategy_implementation"
+        if "no_bars" in text or "history" in text or "missing_data" in text or "insufficient_history" in text:
+            return "missing_data"
+        if (
+            "signal_rules_too_strict" in text
+            or "no_usable" in text
+            or "zero_samples" in text
+            or "no_viable_signal" in text
+            or "classified_deprioritised" in text
+        ):
+            return "insufficient_signals"
+        if "unlock" in text or "same_generated_candidate" in text or "not_consumed" in text:
+            return "unlock_gate_failed"
+        return "other_exact_reason"
+
+    def _is_transient_db_lock_timeout(self, text: str) -> bool:
+        normalized = str(text or "").lower()
+        return any(
+            marker in normalized
+            for marker in (
+                "lock timeout",
+                "locknotavailable",
+                "database is locked",
+                "could not obtain lock",
+                "canceling statement due to lock timeout",
+            )
+        )
+
+    def _generated_candidate_id_from_definition(self, candidate: dict[str, Any]) -> str:
+        if not candidate or not hasattr(self.usage_ledger, "list_strategy_variant_definitions"):
+            return ""
+        try:
+            rows = self.usage_ledger.list_strategy_variant_definitions(
+                base_strategy_id=str(candidate.get("base_strategy_id", "") or ""),
+                profile_id=str(candidate.get("profile_id", "") or ""),
+                timeframe=str(candidate.get("timeframe", "") or ""),
+            )
+        except Exception:
+            return ""
+        for row in reversed(list(rows or [])):
+            params = dict(row.get("params_json", {}) or {})
+            metadata = dict(params.get("__research_candidate_metadata__", {}) or {})
+            if metadata:
+                return str(row.get("variant_id", "") or metadata.get("candidate_id", "") or "")
+            if str(row.get("generation_reason", "") or "") == "research_expansion_candidate":
+                return str(row.get("variant_id", "") or "")
         return ""
 
     def _post_precompute_negative_reason(
@@ -1004,6 +2011,14 @@ class ResearchAutopilotRunner:
 
     def _candidate_from_report(self, planner_report: dict[str, Any]) -> dict[str, Any]:
         candidate_summary = dict(planner_report.get("next_actionable_research_candidate") or {})
+        if not candidate_summary:
+            candidate_summary = self._candidate_from_command(
+                str(
+                    planner_report.get("next_actionable_research_command", "")
+                    or planner_report.get("next_safe_operator_command", "")
+                    or ""
+                )
+            )
         if not candidate_summary:
             return {}
         for item in list(planner_report.get("ranked_strategies", []) or []):
@@ -1059,7 +2074,7 @@ class ResearchAutopilotRunner:
         classification_applied: str,
         result_status: str,
     ) -> str:
-        if result_status in {"command_failed", "runtime_blocked"}:
+        if result_status in {"command_failed", "runtime_blocked", "max_runtime_exhausted"}:
             return "no"
         rotated_candidate = before_candidate != after_candidate
         rotated_command = before_command != after_command
@@ -1074,13 +2089,21 @@ class ResearchAutopilotRunner:
         return "no"
 
     def _action_identity_dict(self, planner_report: dict[str, Any]) -> dict[str, str]:
+        command_text = str(
+            planner_report.get("next_actionable_research_command", "")
+            or planner_report.get("next_safe_operator_command", "")
+            or ""
+        )
+        candidate = dict(planner_report.get("next_actionable_research_candidate") or {})
+        if not candidate:
+            candidate = self._candidate_from_command(command_text)
         return {
-            "base_strategy_id": str((planner_report.get("next_actionable_research_candidate") or {}).get("base_strategy_id", "") or ""),
-            "profile_id": str((planner_report.get("next_actionable_research_candidate") or {}).get("profile_id", "") or ""),
-            "timeframe": str((planner_report.get("next_actionable_research_candidate") or {}).get("timeframe", "") or ""),
-            "variant_id": self._command_flag_value(str(planner_report.get("next_actionable_research_command", "") or ""), "--variant-id"),
+            "base_strategy_id": str(candidate.get("base_strategy_id", "") or ""),
+            "profile_id": str(candidate.get("profile_id", "") or ""),
+            "timeframe": str(candidate.get("timeframe", "") or ""),
+            "variant_id": self._command_flag_value(command_text, "--variant-id"),
             "action_type": str(planner_report.get("next_portfolio_action", "") or ""),
-            "command_type": self._command_type(str(planner_report.get("next_actionable_research_command", "") or "")),
+            "command_type": self._command_type(command_text),
         }
 
     def _command_type(self, command_text: str) -> str:

@@ -139,6 +139,24 @@ function commandGroups(): array
                     'what' => 'Explains where execution-allowed strategies are getting filtered out, including candidate counts, raw signals, stage rejections, and closest misses.',
                 ],
                 [
+                    'command' => 'Momentum breakout replay funnel',
+                    'example' => '.venv-mac/bin/python main.py --momentum-breakout-replay-funnel',
+                    'tone' => 'read',
+                    'what' => 'Shows the read-only replay diagnostic funnel for momentum.volatility_breakout/volatility_breakout/15Min, including available bars, replay-window coverage, data/session filters, raw breakout signals, rejection reasons, proposals, trades, outcomes, and outcomes by symbol.',
+                ],
+                [
+                    'command' => 'Momentum breakout sensitivity sweep',
+                    'example' => '.venv-mac/bin/python main.py --momentum-breakout-sensitivity-sweep',
+                    'tone' => 'read',
+                    'what' => 'Runs a read-only parameter sensitivity sweep around the current volatility breakout filters and reports signal counts, trade counts, net performance after realistic equity costs, drawdown, symbol spread, cadence, and recent-window survivability without loosening paper trading gates.',
+                ],
+                [
+                    'command' => 'Persist momentum breakout sweep rejection',
+                    'example' => '.venv-mac/bin/python main.py --persist-momentum-breakout-sweep-rejection --timeframe 15Min --days 365',
+                    'tone' => 'maint',
+                    'what' => 'Persists a completed all-negative momentum.volatility_breakout sensitivity sweep as rejected/parked research evidence so the portfolio planner moves on instead of treating the identity as under-tested. This does not approve paper/live or loosen gates.',
+                ],
+                [
                     'command' => 'Proposal suppression funnel',
                     'example' => '.venv-mac/bin/python main.py --proposal-suppression-funnel',
                     'tone' => 'read',
@@ -215,6 +233,12 @@ function commandGroups(): array
                     'example' => '.venv-mac/bin/python main.py --postgres-preflight',
                     'tone' => 'read',
                     'what' => 'Shows safe PostgreSQL runtime diagnostics, launchd wiring, backend selection, control-tick readability, and heartbeat snapshot write/read checks without printing secrets.',
+                ],
+                [
+                    'command' => 'Verbose operator diagnostics',
+                    'example' => '.venv-mac/bin/python main.py --proposal-pipeline-diagnostics --verbose',
+                    'tone' => 'read',
+                    'what' => 'Adds verbose diagnostic detail to supported read-only operator reports while preserving their normal safety behavior.',
                 ],
             ],
         ],
@@ -301,6 +325,12 @@ function commandGroups(): array
                     'what' => 'Shows the read-only next-step planner for one strategy/profile/timeframe, including the next research-only experiment, why it was chosen, and the proposed safe follow-up command.',
                 ],
                 [
+                    'command' => 'Strategy research planner and execute safe next step',
+                    'example' => '.venv-mac/bin/python main.py --strategy-research-planner --base-strategy mean_reversion.snapback --profile-id snapback --timeframe 1Hour --execute-next-research-step',
+                    'tone' => 'maint',
+                    'what' => 'Runs the planner and executes only the selected safe research-only follow-up step when one is available; it does not approve paper, enable live, or loosen runtime gates.',
+                ],
+                [
                     'command' => 'Diagnose next best strategy',
                     'example' => '.venv-mac/bin/python main.py --diagnose-next-best-strategy --base-strategy mean_reversion.snapback --profile-id snapback --timeframe 1Hour',
                     'tone' => 'maint',
@@ -313,16 +343,76 @@ function commandGroups(): array
                     'what' => 'Runs the bounded research-only autopilot. It executes only allowlisted next research commands, replans after parked candidates, continues to other safe candidates when available, and stops before any paper or live action.',
                 ],
                 [
+                    'command' => 'God research cycle',
+                    'example' => '.venv-mac/bin/python main.py --research-god-cycle --max-steps 50 --max-runtime-minutes 60',
+                    'tone' => 'maint',
+                    'what' => 'Runs the reusable top-level research-only loop. It asks the portfolio planner for the next safe action, executes only allowlisted research commands, persists evidence, replans until bounded stop conditions, writes a timestamped human report, and sends one final email/Slack summary when configured. It does not approve paper/live, enable broker routes, loosen thresholds, or place live trades.',
+                ],
+                [
+                    'command' => 'God research cycle dry run',
+                    'example' => '.venv-mac/bin/python main.py --research-god-cycle --max-steps 50 --max-runtime-minutes 60 --dry-run --no-notify',
+                    'tone' => 'read',
+                    'what' => 'Shows the next safe God Cycle research action and final report shape without executing planner commands or sending operator notifications.',
+                ],
+                [
+                    'command' => 'God research cycle notification test',
+                    'example' => '.venv-mac/bin/python main.py --research-god-cycle --max-steps 1 --max-runtime-minutes 5 --dry-run --notify-test',
+                    'tone' => 'read',
+                    'what' => 'Exercises the God Cycle report delivery path through configured email and Slack using a bounded dry run, while keeping all research, paper, broker, and live gates unchanged.',
+                ],
+                [
                     'command' => 'Strategy variant research report',
                     'example' => '.venv-mac/bin/python main.py --strategy-variant-research-report --base-strategy mean_reversion.snapback --profile-id snapback --timeframe 1Hour',
                     'tone' => 'read',
                     'what' => 'Shows the persisted read-only strategy-variant research report for one strategy/profile/timeframe, including evaluated variants and their replay evidence.',
                 ],
                 [
+                    'command' => 'Strategy variant diagnostics',
+                    'example' => '.venv-mac/bin/python main.py --strategy-variant-diagnostics --base-strategy momentum.volatility_breakout --profile-id volatility_breakout --timeframe 15Min',
+                    'tone' => 'read',
+                    'what' => 'Shows read-only diagnostics for one strategy/profile/timeframe variant set, including whether evidence volume, profitability, and blockers point to rarity or over-strict filtering.',
+                ],
+                [
                     'command' => 'Run strategy variant research',
                     'example' => '.venv-mac/bin/python main.py --run-strategy-variant-research --base-strategy crypto_research.range_breakout --profile-id range_breakout_wide_signal --timeframe 15Min',
                     'tone' => 'maint',
                     'what' => 'Runs bounded research-only variant generation and evaluation for a supported strategy family, persists replay evidence, and keeps paper/live approval unchanged.',
+                ],
+                [
+                    'command' => 'Run bounded strategy variant research',
+                    'example' => '.venv-mac/bin/python main.py --run-strategy-variant-research --base-strategy crypto_research.range_breakout --profile-id range_breakout_wide_signal --timeframe 15Min --max-symbols 12 --max-variants 6 --max-replay-days 30 --max-runtime-seconds 300 --smoke-mode --existing-data-only --skip-coverage-scan',
+                    'tone' => 'maint',
+                    'what' => 'Runs the strategy-variant research path with explicit symbol, variant, replay-day, runtime, smoke-test, existing-data, and coverage-scan bounds so exploratory work stays controlled and research-only.',
+                ],
+                [
+                    'command' => 'Variant research cycle',
+                    'example' => '.venv-mac/bin/python main.py --variant-research-cycle --base-strategy mean_reversion.snapback --profile-id snapback --timeframe 1Hour --max-symbols 12 --max-variants 6',
+                    'tone' => 'maint',
+                    'what' => 'Runs one bounded variant-research cycle for a selected strategy/profile/timeframe and records research evidence without approving paper or changing live behavior.',
+                ],
+                [
+                    'command' => 'Research near-miss snapback profile',
+                    'example' => '.venv-mac/bin/python main.py --variant-research-cycle --base-strategy mean_reversion.snapback --profile-id snapback_generated_equity_6ac8a2d355 --timeframe 1Hour',
+                    'tone' => 'maint',
+                    'what' => 'Runs the follow-on research cycle for the generated snapback near-miss profile. Use this when the planner surfaces a near_miss_research_candidate and you want win-rate-improvement variants while paper/live gates stay closed.',
+                ],
+                [
+                    'command' => 'Research profile with tight bounds',
+                    'example' => '.venv-mac/bin/python main.py --variant-research-cycle --base-strategy mean_reversion.snapback --profile-id snapback_generated_equity_6ac8a2d355 --timeframe 1Hour --max-symbols 12 --max-variants 6 --max-replay-days 90 --max-runtime-seconds 600',
+                    'tone' => 'maint',
+                    'what' => 'Runs the same generated profile research path with explicit symbol, variant, replay-window, and runtime limits so follow-on profile work stays bounded and auditable.',
+                ],
+                [
+                    'command' => 'Research profile smoke check',
+                    'example' => '.venv-mac/bin/python main.py --variant-research-cycle --base-strategy mean_reversion.snapback --profile-id snapback_generated_equity_6ac8a2d355 --timeframe 1Hour --smoke-mode --existing-data-only --skip-coverage-scan',
+                    'tone' => 'maint',
+                    'what' => 'Runs a quick existing-data-only smoke pass for the exact strategy/profile/timeframe before spending a full research budget.',
+                ],
+                [
+                    'command' => 'Research crypto profile example',
+                    'example' => '.venv-mac/bin/python main.py --variant-research-cycle --base-strategy crypto_research.dip_rebound --profile-id dip_rebound_intraday_retest_8a8b6b4744 --timeframe 15Min --max-symbols 12 --max-variants 6',
+                    'tone' => 'maint',
+                    'what' => 'Example of researching a crypto generated profile. Swap the base strategy, profile id, and timeframe from the portfolio planner output, then keep bounds explicit for exploratory runs.',
                 ],
                 [
                     'command' => 'Strategy loss diagnosis',
@@ -377,6 +467,12 @@ function commandGroups(): array
                     'example' => '.venv-mac/bin/python main.py --optimise-or-precompute-replay-dataset --base-strategy crypto_research.dip_rebound --profile-id dip_rebound --timeframe 15Min',
                     'tone' => 'maint',
                     'what' => 'Prepares bounded research-only replay dataset coverage and runtime-blocker summaries for one strategy/profile/timeframe without changing paper/live state.',
+                ],
+                [
+                    'command' => 'Precompute specific replay cache',
+                    'example' => '.venv-mac/bin/python main.py --precompute-specific-replay-cache --base-strategy momentum.volatility_breakout --profile-id volatility_breakout --timeframe 15Min',
+                    'tone' => 'maint',
+                    'what' => 'Precomputes the replay cache for one exact strategy/profile/timeframe to speed later diagnostics while leaving paper/live approvals and trading gates unchanged.',
                 ],
                 [
                     'command' => 'Prepare replay dataset',
@@ -493,6 +589,12 @@ function commandGroups(): array
                     'what' => 'Runs a tiny one-symbol, one-day probe through the existing Alpaca historical crypto bars downloader and the existing idempotent historical-bar upsert path. Use this first to confirm older 15Min crypto history is downloading and persisting before running a wider fill. Research-only: no paper trades, no live changes, no threshold changes, and no promotion-policy changes.',
                 ],
                 [
+                    'command' => 'Backfill or resample crypto 1Day bars',
+                    'example' => '.venv-mac/bin/python main.py --backfill-or-resample-crypto-1day-bars --crypto-symbols BTC/USD,ETH/USD --days 365',
+                    'tone' => 'maint',
+                    'what' => 'Backfills or resamples crypto 1Day bars for the selected crypto symbols through the existing historical-bar storage path. This is data preparation only: no paper trades, live changes, threshold changes, or promotion-policy changes.',
+                ],
+                [
                     'command' => 'Download older crypto 15Min data for configured symbols',
                     'example' => '.venv-mac/bin/python main.py --backfill-or-resample-crypto-15min-bars --days 30',
                     'tone' => 'maint',
@@ -575,6 +677,12 @@ function commandGroups(): array
                     'example' => '.venv-mac/bin/python main.py --promotion-evaluate --strategy-id mean_reversion.snapback --profile-id snapback',
                     'tone' => 'read',
                     'what' => 'Reviews replay and paper-sim evidence for one strategy/profile without auto-approving broker paper execution.',
+                ],
+                [
+                    'command' => 'Promotion blocker report',
+                    'example' => '.venv-mac/bin/python main.py --promotion-blocker-report --strategy-id momentum.volatility_breakout --profile-id volatility_breakout',
+                    'tone' => 'read',
+                    'what' => 'Shows the read-only blocker report for a strategy/profile promotion review, including evidence gaps and policy gates without approving broker paper or live execution.',
                 ],
                 [
                     'command' => 'Approve broker paper',

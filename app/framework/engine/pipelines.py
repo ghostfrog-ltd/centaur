@@ -111,3 +111,14 @@ def _build_live_trade_approval(*args: Any, **kwargs: Any):
     import app.heartbeat.support as support
 
     return support._build_live_trade_approval(*args, **kwargs)
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve legacy support helpers after heartbeat circular imports settle."""
+    import app.heartbeat.support as support
+
+    if hasattr(support, name):
+        value = getattr(support, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

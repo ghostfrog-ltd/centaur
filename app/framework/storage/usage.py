@@ -31,6 +31,29 @@ except ImportError:  # pragma: no cover
     RealDictCursor = None
 
 
+class RuntimeDatabaseReadBlockedError(RuntimeError):
+    """Raised when runtime DB safety bounds are exceeded before a read can finish."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        runtime_phase: str,
+        db_operation: str,
+        retry_count: int,
+        elapsed_seconds: float,
+        research_cycle_id: str = "",
+        details: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.runtime_phase = runtime_phase
+        self.db_operation = db_operation
+        self.retry_count = retry_count
+        self.elapsed_seconds = elapsed_seconds
+        self.research_cycle_id = research_cycle_id
+        self.details = details
+
+
 class UsageLedger:
     """Persistence gateway for live operations, reports, and audit trails.
 
@@ -59,6 +82,9 @@ class UsageLedger:
         self.query_timeout_ms = query_timeout_ms
         self.lock_timeout_ms = lock_timeout_ms
         self.bootstrap_lock_timeout_ms = max(1, int(lock_timeout_ms or 5_000))
+        self._latest_runtime_db_diagnostic_fields: dict[str, Any] = {}
+        self._runtime_phase_invocations: dict[tuple[str, str], int] = {}
+        self._forced_one_shot_runtime_started_at = monotonic()
 
         if self._should_try_postgres():
             try:
@@ -85,6 +111,9 @@ class UsageLedger:
         self._ensure_sqlite_schema()
         if self.fallback_reason:
             self.backend_detail = f"{self.db_path} | fallback={self.fallback_reason}"
+
+    def latest_runtime_db_diagnostic(self) -> dict[str, Any]:
+        return dict(self._latest_runtime_db_diagnostic_fields)
 
     def record_api_call(
         self,
@@ -1330,6 +1359,39 @@ class UsageLedger:
             normalized_rows.append(normalized)
         return normalized_rows
 
+    def summarize_historical_bars_range(
+        self,
+        *,
+        timeframe: str,
+        sources: list[str],
+        start_at: datetime | None = None,
+        end_at: datetime | None = None,
+        symbols: list[str] | None = None,
+    ) -> dict[str, Any]:
+        if self.backend == "postgres":
+            row = self._summarize_historical_bars_range_postgres(
+                timeframe=timeframe,
+                sources=sources,
+                start_at=start_at,
+                end_at=end_at,
+                symbols=symbols or [],
+            )
+        else:
+            row = self._summarize_historical_bars_range_sqlite(
+                timeframe=timeframe,
+                sources=sources,
+                start_at=start_at,
+                end_at=end_at,
+                symbols=symbols or [],
+            )
+        normalized = dict(row or {})
+        for key in ("earliest_bar_timestamp", "latest_bar_timestamp"):
+            if key in normalized:
+                normalized[key] = self._normalize_db_datetime_value(normalized[key])
+        normalized.setdefault("matching_rows", 0)
+        normalized.setdefault("distinct_timestamps", 0)
+        return normalized
+
     def get_previous_bars(
         self,
         *,
@@ -1533,96 +1595,6 @@ class UsageLedger:
             rows = self._list_strategy_promotions_sqlite()
         return self._normalize_strategy_promotion_rows(rows)
 
-    def get_paper_canary_state(self) -> dict[str, Any] | None:
-        if self.backend == "postgres":
-            row = self._get_paper_canary_state_postgres()
-        else:
-            row = self._get_paper_canary_state_sqlite()
-        if row is None:
-            return None
-        return self._normalize_paper_canary_state_row(row)
-
-    def activate_paper_canary(
-        self,
-        *,
-        started_at: datetime,
-        strategy_id: str,
-        profile_id: str,
-        timeframe: str,
-        operator_override: str,
-        broker_id: str,
-        execution_mode: str,
-    ) -> None:
-        row = {
-            "state_id": "current",
-            "active": 1,
-            "started_at": started_at.isoformat(),
-            "updated_at": started_at.isoformat(),
-            "strategy_id": str(strategy_id or "").strip(),
-            "profile_id": str(profile_id or "").strip(),
-            "timeframe": str(timeframe or "").strip(),
-            "operator_override": str(operator_override or "").strip(),
-            "broker_id": str(broker_id or "").strip().lower(),
-            "execution_mode": str(execution_mode or "").strip().lower(),
-            "last_signal_at": None,
-            "last_entry_at": None,
-            "last_rejection_at": None,
-            "last_rejection_reason": "",
-            "recent_rejection_reasons_json": self._to_json([]),
-        }
-        self._upsert_paper_canary_state(row=row)
-
-    def update_paper_canary_state(
-        self,
-        *,
-        updated_at: datetime,
-        last_signal_at: datetime | None = None,
-        last_entry_at: datetime | None = None,
-        rejection_reason: str = "",
-    ) -> None:
-        current = self.get_paper_canary_state() or {}
-        if not current:
-            return
-        recent_rejections = list(current.get("recent_rejection_reasons", []) or [])
-        normalized_reason = str(rejection_reason or "").strip()
-        if normalized_reason:
-            recent_rejections.append(normalized_reason)
-            recent_rejections = recent_rejections[-5:]
-        row = {
-            "state_id": "current",
-            "active": 1 if bool(current.get("active")) else 0,
-            "started_at": (
-                current.get("started_at").isoformat()
-                if isinstance(current.get("started_at"), datetime)
-                else current.get("started_at")
-            ),
-            "updated_at": updated_at.isoformat(),
-            "strategy_id": str(current.get("strategy_id", "") or ""),
-            "profile_id": str(current.get("profile_id", "") or ""),
-            "timeframe": str(current.get("timeframe", "") or ""),
-            "operator_override": str(current.get("operator_override", "") or ""),
-            "broker_id": str(current.get("broker_id", "") or ""),
-            "execution_mode": str(current.get("execution_mode", "") or ""),
-            "last_signal_at": last_signal_at.isoformat() if last_signal_at is not None else (
-                current.get("last_signal_at").isoformat()
-                if isinstance(current.get("last_signal_at"), datetime)
-                else current.get("last_signal_at")
-            ),
-            "last_entry_at": last_entry_at.isoformat() if last_entry_at is not None else (
-                current.get("last_entry_at").isoformat()
-                if isinstance(current.get("last_entry_at"), datetime)
-                else current.get("last_entry_at")
-            ),
-            "last_rejection_at": updated_at.isoformat() if normalized_reason else (
-                current.get("last_rejection_at").isoformat()
-                if isinstance(current.get("last_rejection_at"), datetime)
-                else current.get("last_rejection_at")
-            ),
-            "last_rejection_reason": normalized_reason or str(current.get("last_rejection_reason", "") or ""),
-            "recent_rejection_reasons_json": self._to_json(recent_rejections),
-        }
-        self._upsert_paper_canary_state(row=row)
-
     def get_strategy_promotion(
         self,
         *,
@@ -1700,8 +1672,12 @@ class UsageLedger:
         cooldown_minutes: int,
         recommendation: str,
         blocker_reasons: list[str],
+        exact_variant_approval: dict[str, Any] | None = None,
     ) -> None:
         current = self.get_strategy_promotion(strategy_id=strategy_id, profile_id=profile_id) or {}
+        data_integrity = dict(current.get("data_integrity_json", {}) or {})
+        if exact_variant_approval:
+            data_integrity["manual_promotion_approval"] = dict(exact_variant_approval)
         row = {
             "strategy_id": str(strategy_id),
             "profile_id": str(profile_id),
@@ -1719,7 +1695,7 @@ class UsageLedger:
             "blocker_reasons_json": self._to_json(blocker_reasons),
             "replay_summary_json": self._to_json(current.get("replay_summary_json", {})),
             "paper_sim_summary_json": self._to_json(current.get("paper_sim_summary_json", {})),
-            "data_integrity_json": self._to_json(current.get("data_integrity_json", {})),
+            "data_integrity_json": self._to_json(data_integrity),
             "updated_at": datetime.now().astimezone().isoformat(),
             "approved_at": datetime.now().astimezone().isoformat(),
             "rejected_at": None,
@@ -1786,38 +1762,11 @@ class UsageLedger:
             normalized_rows.append(normalized)
         return normalized_rows
 
-    def _normalize_paper_canary_state_row(
-        self,
-        row: dict[str, Any],
-    ) -> dict[str, Any]:
-        normalized = dict(row)
-        for key in (
-            "started_at",
-            "updated_at",
-            "last_signal_at",
-            "last_entry_at",
-            "last_rejection_at",
-        ):
-            if key in normalized:
-                normalized[key] = self._normalize_db_datetime_value(normalized[key])
-        normalized["active"] = bool(normalized.get("active"))
-        normalized["recent_rejection_reasons"] = self._from_json(
-            normalized.get("recent_rejection_reasons_json"),
-            default=[],
-        )
-        return normalized
-
     def _upsert_strategy_promotion(self, *, row: dict[str, Any]) -> None:
         if self.backend == "postgres":
             self._upsert_strategy_promotion_postgres(row=row)
         else:
             self._upsert_strategy_promotion_sqlite(row=row)
-
-    def _upsert_paper_canary_state(self, *, row: dict[str, Any]) -> None:
-        if self.backend == "postgres":
-            self._upsert_paper_canary_state_postgres(row=row)
-        else:
-            self._upsert_paper_canary_state_sqlite(row=row)
 
     def record_research_cycle_decisions(
         self,
@@ -1924,6 +1873,7 @@ class UsageLedger:
         created_by: str,
         generation_reason: str,
         parent_variant_id: str = "",
+        enabled: bool = False,
         evaluation_status: str = "pending",
         latest_evaluation_at: datetime | None = None,
         notes: str = "",
@@ -1939,6 +1889,7 @@ class UsageLedger:
             "created_by": str(created_by or "").strip(),
             "generation_reason": str(generation_reason or "").strip(),
             "parent_variant_id": str(parent_variant_id or "").strip(),
+            "enabled": 1 if enabled else 0,
             "evaluation_status": str(evaluation_status or "pending").strip(),
             "latest_evaluation_at": latest_evaluation_at,
             "notes": str(notes or ""),
@@ -1969,6 +1920,39 @@ class UsageLedger:
             self._update_strategy_variant_definition_status_postgres(row=row)
         else:
             self._update_strategy_variant_definition_status_sqlite(row=row)
+
+    def set_strategy_variant_enabled(
+        self,
+        *,
+        variant_id: str,
+        enabled: bool,
+    ) -> None:
+        normalized_variant_id = str(variant_id or "").strip()
+        if not normalized_variant_id:
+            return
+        if self.backend == "postgres":
+            self._set_strategy_variant_enabled_postgres(
+                variant_id=normalized_variant_id,
+                enabled=enabled,
+            )
+        else:
+            self._set_strategy_variant_enabled_sqlite(
+                variant_id=normalized_variant_id,
+                enabled=enabled,
+            )
+
+    def enable_only_strategy_variant(
+        self,
+        *,
+        variant_id: str,
+    ) -> None:
+        normalized_variant_id = str(variant_id or "").strip()
+        if not normalized_variant_id:
+            return
+        if self.backend == "postgres":
+            self._enable_only_strategy_variant_postgres(variant_id=normalized_variant_id)
+        else:
+            self._enable_only_strategy_variant_sqlite(variant_id=normalized_variant_id)
 
     def list_strategy_variant_definitions(
         self,
@@ -2267,6 +2251,7 @@ class UsageLedger:
         for key in ("created_at", "latest_evaluation_at"):
             if key in normalized:
                 normalized[key] = self._normalize_db_datetime_value(normalized[key])
+        normalized["enabled"] = bool(normalized.get("enabled"))
         if "params_json" in normalized:
             normalized["params_json"] = self._from_json(normalized["params_json"], default={})
         return normalized
@@ -4181,27 +4166,6 @@ class UsageLedger:
             )
             connection.execute(
                 """
-                CREATE TABLE IF NOT EXISTS paper_canary_state (
-                    state_id TEXT PRIMARY KEY,
-                    active INTEGER NOT NULL DEFAULT 0,
-                    started_at TEXT,
-                    updated_at TEXT NOT NULL,
-                    strategy_id TEXT NOT NULL DEFAULT '',
-                    profile_id TEXT NOT NULL DEFAULT '',
-                    timeframe TEXT NOT NULL DEFAULT '',
-                    operator_override TEXT NOT NULL DEFAULT '',
-                    broker_id TEXT NOT NULL DEFAULT 'alpaca_paper',
-                    execution_mode TEXT NOT NULL DEFAULT 'paper_canary',
-                    last_signal_at TEXT,
-                    last_entry_at TEXT,
-                    last_rejection_at TEXT,
-                    last_rejection_reason TEXT NOT NULL DEFAULT '',
-                    recent_rejection_reasons_json TEXT NOT NULL DEFAULT '[]'
-                )
-                """
-            )
-            connection.execute(
-                """
                 CREATE TABLE IF NOT EXISTS research_cycle_decisions (
                     cycle_id TEXT NOT NULL,
                     created_at TEXT NOT NULL,
@@ -4262,6 +4226,7 @@ class UsageLedger:
                     created_by TEXT NOT NULL DEFAULT '',
                     generation_reason TEXT NOT NULL DEFAULT '',
                     parent_variant_id TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 0,
                     evaluation_status TEXT NOT NULL DEFAULT 'pending',
                     latest_evaluation_at TEXT,
                     notes TEXT NOT NULL DEFAULT ''
@@ -4273,6 +4238,11 @@ class UsageLedger:
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_strategy_variant_definitions_identity
                 ON strategy_variant_definitions (base_strategy_id, profile_id, timeframe, params_hash)
                 """
+            )
+            self._ensure_sqlite_columns(
+                connection,
+                table_name="strategy_variant_definitions",
+                columns={"enabled": "INTEGER NOT NULL DEFAULT 0"},
             )
             connection.execute(
                 """
@@ -4406,6 +4376,17 @@ class UsageLedger:
                 )
                 return
             except Exception as exc:
+                if self._is_postgres_bootstrap_lock_timeout(exc):
+                    self._verify_postgres_startup_without_bootstrap()
+                    self._log_startup_db_diagnostic(
+                        startup_phase="postgres_schema_bootstrap",
+                        db_operation="ensure_postgres_schema",
+                        transaction_boundary="lock_timeout_verified_existing_schema",
+                        retry_count=attempt - 1,
+                        lock_wait_context="pg_advisory_xact_lock(centaur_usage_schema)",
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                    return
                 if (
                     not self._is_postgres_deadlock_error(exc)
                     or attempt >= max_attempts
@@ -4547,18 +4528,8 @@ class UsageLedger:
             with connection.cursor() as cursor:
                 self._log_startup_db_diagnostic(
                     startup_phase="postgres_schema_bootstrap",
-                    db_operation="ensure_postgres_namespace",
-                    transaction_boundary="transaction_open",
-                    retry_count=0,
-                    lock_wait_context="-",
-                )
-                self._ensure_postgres_namespace(cursor)
-                # Status/report commands can start together; serialize bootstrap DDL
-                # so concurrent CREATE INDEX IF NOT EXISTS calls do not race.
-                self._log_startup_db_diagnostic(
-                    startup_phase="postgres_schema_bootstrap",
                     db_operation="acquire_schema_bootstrap_lock",
-                    transaction_boundary="before_lock_wait",
+                    transaction_boundary="transaction_open",
                     retry_count=0,
                     lock_wait_context="pg_advisory_xact_lock(centaur_usage_schema)",
                 )
@@ -4569,6 +4540,14 @@ class UsageLedger:
                 cursor.execute(
                     "SELECT pg_advisory_xact_lock(hashtext('centaur_usage_schema'))"
                 )
+                self._log_startup_db_diagnostic(
+                    startup_phase="postgres_schema_bootstrap",
+                    db_operation="ensure_postgres_namespace",
+                    transaction_boundary="lock_acquired",
+                    retry_count=0,
+                    lock_wait_context="pg_advisory_xact_lock(centaur_usage_schema)",
+                )
+                self._ensure_postgres_namespace(cursor)
                 self._log_startup_db_diagnostic(
                     startup_phase="postgres_schema_bootstrap",
                     db_operation="schema_bootstrap_ddl",
@@ -5847,27 +5826,6 @@ class UsageLedger:
                 )
                 cursor.execute(
                     """
-                    CREATE TABLE IF NOT EXISTS paper_canary_state (
-                        state_id TEXT PRIMARY KEY,
-                        active INTEGER NOT NULL DEFAULT 0,
-                        started_at TIMESTAMPTZ NULL,
-                        updated_at TIMESTAMPTZ NOT NULL,
-                        strategy_id TEXT NOT NULL DEFAULT '',
-                        profile_id TEXT NOT NULL DEFAULT '',
-                        timeframe TEXT NOT NULL DEFAULT '',
-                        operator_override TEXT NOT NULL DEFAULT '',
-                        broker_id TEXT NOT NULL DEFAULT 'alpaca_paper',
-                        execution_mode TEXT NOT NULL DEFAULT 'paper_canary',
-                        last_signal_at TIMESTAMPTZ NULL,
-                        last_entry_at TIMESTAMPTZ NULL,
-                        last_rejection_at TIMESTAMPTZ NULL,
-                        last_rejection_reason TEXT NOT NULL DEFAULT '',
-                        recent_rejection_reasons_json JSONB NOT NULL DEFAULT '[]'::jsonb
-                    )
-                    """
-                )
-                cursor.execute(
-                    """
                     CREATE TABLE IF NOT EXISTS research_cycle_decisions (
                         cycle_id TEXT NOT NULL,
                         created_at TIMESTAMPTZ NOT NULL,
@@ -5928,6 +5886,7 @@ class UsageLedger:
                         created_by TEXT NOT NULL DEFAULT '',
                         generation_reason TEXT NOT NULL DEFAULT '',
                         parent_variant_id TEXT NOT NULL DEFAULT '',
+                        enabled INTEGER NOT NULL DEFAULT 0,
                         evaluation_status TEXT NOT NULL DEFAULT 'pending',
                         latest_evaluation_at TIMESTAMPTZ,
                         notes TEXT NOT NULL DEFAULT ''
@@ -5938,6 +5897,12 @@ class UsageLedger:
                     """
                     CREATE UNIQUE INDEX IF NOT EXISTS idx_strategy_variant_definitions_identity
                     ON strategy_variant_definitions (base_strategy_id, profile_id, timeframe, params_hash)
+                    """
+                )
+                cursor.execute(
+                    """
+                    ALTER TABLE strategy_variant_definitions
+                    ADD COLUMN IF NOT EXISTS enabled INTEGER NOT NULL DEFAULT 0
                     """
                 )
                 cursor.execute(
@@ -10264,6 +10229,49 @@ class UsageLedger:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def _summarize_historical_bars_range_sqlite(
+        self,
+        *,
+        timeframe: str,
+        sources: list[str],
+        start_at: datetime | None,
+        end_at: datetime | None,
+        symbols: list[str],
+    ) -> dict[str, Any]:
+        if not sources:
+            return {
+                "matching_rows": 0,
+                "distinct_timestamps": 0,
+                "earliest_bar_timestamp": None,
+                "latest_bar_timestamp": None,
+            }
+
+        conditions = ["timeframe = ?", f"source IN ({','.join('?' for _ in sources)})"]
+        params: list[Any] = [timeframe, *sources]
+        if start_at is not None:
+            conditions.append("bar_timestamp >= ?")
+            params.append(start_at.isoformat())
+        if end_at is not None:
+            conditions.append("bar_timestamp <= ?")
+            params.append(end_at.isoformat())
+        if symbols:
+            conditions.append(f"symbol IN ({','.join('?' for _ in symbols)})")
+            params.extend(symbols)
+        where_clause = " AND ".join(conditions)
+        with self._connect_sqlite() as connection:
+            row = connection.execute(
+                f"""
+                SELECT COUNT(*) AS matching_rows,
+                       COUNT(DISTINCT bar_timestamp) AS distinct_timestamps,
+                       MIN(bar_timestamp) AS earliest_bar_timestamp,
+                       MAX(bar_timestamp) AS latest_bar_timestamp
+                FROM market_data_historical_bars
+                WHERE {where_clause}
+                """,
+                tuple(params),
+            ).fetchone()
+        return dict(row or {})
+
     def _get_historical_bars_for_window_sqlite(
         self,
         *,
@@ -10623,6 +10631,31 @@ class UsageLedger:
             operation=lambda: self._summarize_historical_bars_postgres_once(as_of=as_of),
         )
 
+    def _summarize_historical_bars_range_postgres(
+        self,
+        *,
+        timeframe: str,
+        sources: list[str],
+        start_at: datetime | None,
+        end_at: datetime | None,
+        symbols: list[str],
+    ) -> dict[str, Any]:
+        return self._run_postgres_read_with_deadlock_retry(
+            startup_phase="runtime_historical_bar_read",
+            runtime_phase="historical_bars_status",
+            db_operation="summarize_historical_bars_range",
+            db_table="market_data_historical_bars",
+            query_purpose="bounded_replay_range_summary",
+            transaction_boundary="transaction_open",
+            operation=lambda: self._summarize_historical_bars_range_postgres_once(
+                timeframe=timeframe,
+                sources=sources,
+                start_at=start_at,
+                end_at=end_at,
+                symbols=symbols,
+            ),
+        )
+
     def _summarize_historical_bar_coverage_sqlite(
         self,
         *,
@@ -10739,6 +10772,50 @@ class UsageLedger:
                 )
                 rows = cursor.fetchall()
         return [dict(row) for row in rows]
+
+    def _summarize_historical_bars_range_postgres_once(
+        self,
+        *,
+        timeframe: str,
+        sources: list[str],
+        start_at: datetime | None,
+        end_at: datetime | None,
+        symbols: list[str],
+    ) -> dict[str, Any]:
+        if not sources:
+            return {
+                "matching_rows": 0,
+                "distinct_timestamps": 0,
+                "earliest_bar_timestamp": None,
+                "latest_bar_timestamp": None,
+            }
+        conditions = ["timeframe = %s", "source = ANY(%s)"]
+        params: list[Any] = [timeframe, sources]
+        if start_at is not None:
+            conditions.append("bar_timestamp >= %s")
+            params.append(start_at)
+        if end_at is not None:
+            conditions.append("bar_timestamp <= %s")
+            params.append(end_at)
+        if symbols:
+            conditions.append("symbol = ANY(%s)")
+            params.append(symbols)
+        where_clause = " AND ".join(conditions)
+        with self._connect_postgres() as connection:
+            with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+                cursor.execute(
+                    f"""
+                    SELECT COUNT(*) AS matching_rows,
+                           COUNT(DISTINCT bar_timestamp) AS distinct_timestamps,
+                           MIN(bar_timestamp) AS earliest_bar_timestamp,
+                           MAX(bar_timestamp) AS latest_bar_timestamp
+                    FROM market_data_historical_bars
+                    WHERE {where_clause}
+                    """,
+                    tuple(params),
+                )
+                row = cursor.fetchone() or {}
+        return dict(row)
 
     def _summarize_historical_bars_postgres_once(
         self,
@@ -11821,30 +11898,6 @@ class UsageLedger:
                 row = cursor.fetchone()
         return dict(row) if row is not None else None
 
-    def _get_paper_canary_state_sqlite(self) -> dict[str, Any] | None:
-        with self._connect_sqlite() as connection:
-            row = connection.execute(
-                """
-                SELECT *
-                FROM paper_canary_state
-                WHERE state_id = 'current'
-                """
-            ).fetchone()
-        return dict(row) if row is not None else None
-
-    def _get_paper_canary_state_postgres(self) -> dict[str, Any] | None:
-        with self._connect_postgres(scope="execution") as connection:
-            with connection.cursor(cursor_factory=RealDictCursor) as cursor:
-                cursor.execute(
-                    """
-                    SELECT *
-                    FROM paper_canary_state
-                    WHERE state_id = 'current'
-                    """
-                )
-                row = cursor.fetchone()
-        return dict(row) if row is not None else None
-
     def _upsert_strategy_promotion_sqlite(self, *, row: dict[str, Any]) -> None:
         with self._connect_sqlite() as connection:
             connection.execute(
@@ -11960,101 +12013,6 @@ class UsageLedger:
                         row["updated_at"],
                         row["approved_at"],
                         row["rejected_at"],
-                    ),
-                )
-
-    def _upsert_paper_canary_state_sqlite(self, *, row: dict[str, Any]) -> None:
-        with self._connect_sqlite() as connection:
-            connection.execute(
-                """
-                INSERT INTO paper_canary_state (
-                    state_id, active, started_at, updated_at, strategy_id, profile_id,
-                    timeframe, operator_override, broker_id, execution_mode,
-                    last_signal_at, last_entry_at, last_rejection_at,
-                    last_rejection_reason, recent_rejection_reasons_json
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(state_id) DO UPDATE SET
-                    active = excluded.active,
-                    started_at = excluded.started_at,
-                    updated_at = excluded.updated_at,
-                    strategy_id = excluded.strategy_id,
-                    profile_id = excluded.profile_id,
-                    timeframe = excluded.timeframe,
-                    operator_override = excluded.operator_override,
-                    broker_id = excluded.broker_id,
-                    execution_mode = excluded.execution_mode,
-                    last_signal_at = excluded.last_signal_at,
-                    last_entry_at = excluded.last_entry_at,
-                    last_rejection_at = excluded.last_rejection_at,
-                    last_rejection_reason = excluded.last_rejection_reason,
-                    recent_rejection_reasons_json = excluded.recent_rejection_reasons_json
-                """,
-                (
-                    row["state_id"],
-                    row["active"],
-                    row["started_at"],
-                    row["updated_at"],
-                    row["strategy_id"],
-                    row["profile_id"],
-                    row["timeframe"],
-                    row["operator_override"],
-                    row["broker_id"],
-                    row["execution_mode"],
-                    row["last_signal_at"],
-                    row["last_entry_at"],
-                    row["last_rejection_at"],
-                    row["last_rejection_reason"],
-                    row["recent_rejection_reasons_json"],
-                ),
-            )
-
-    def _upsert_paper_canary_state_postgres(self, *, row: dict[str, Any]) -> None:
-        with self._connect_postgres(scope="execution") as connection:
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    """
-                    INSERT INTO paper_canary_state (
-                        state_id, active, started_at, updated_at, strategy_id, profile_id,
-                        timeframe, operator_override, broker_id, execution_mode,
-                        last_signal_at, last_entry_at, last_rejection_at,
-                        last_rejection_reason, recent_rejection_reasons_json
-                    )
-                    VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb
-                    )
-                    ON CONFLICT(state_id) DO UPDATE SET
-                        active = EXCLUDED.active,
-                        started_at = EXCLUDED.started_at,
-                        updated_at = EXCLUDED.updated_at,
-                        strategy_id = EXCLUDED.strategy_id,
-                        profile_id = EXCLUDED.profile_id,
-                        timeframe = EXCLUDED.timeframe,
-                        operator_override = EXCLUDED.operator_override,
-                        broker_id = EXCLUDED.broker_id,
-                        execution_mode = EXCLUDED.execution_mode,
-                        last_signal_at = EXCLUDED.last_signal_at,
-                        last_entry_at = EXCLUDED.last_entry_at,
-                        last_rejection_at = EXCLUDED.last_rejection_at,
-                        last_rejection_reason = EXCLUDED.last_rejection_reason,
-                        recent_rejection_reasons_json = EXCLUDED.recent_rejection_reasons_json
-                    """,
-                    (
-                        row["state_id"],
-                        row["active"],
-                        row["started_at"],
-                        row["updated_at"],
-                        row["strategy_id"],
-                        row["profile_id"],
-                        row["timeframe"],
-                        row["operator_override"],
-                        row["broker_id"],
-                        row["execution_mode"],
-                        row["last_signal_at"],
-                        row["last_entry_at"],
-                        row["last_rejection_at"],
-                        row["last_rejection_reason"],
-                        row["recent_rejection_reasons_json"],
                     ),
                 )
 
@@ -12359,9 +12317,9 @@ class UsageLedger:
                 INSERT INTO strategy_variant_definitions (
                     variant_id, base_strategy_id, profile_id, timeframe, params_hash, params_json,
                     created_at, created_by, generation_reason, parent_variant_id,
-                    evaluation_status, latest_evaluation_at, notes
+                    enabled, evaluation_status, latest_evaluation_at, notes
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     row["variant_id"],
@@ -12374,6 +12332,7 @@ class UsageLedger:
                     row["created_by"],
                     row["generation_reason"],
                     row["parent_variant_id"],
+                    row["enabled"],
                     row["evaluation_status"],
                     self._serialize_datetime(row["latest_evaluation_at"]),
                     row["notes"],
@@ -12414,9 +12373,9 @@ class UsageLedger:
                     INSERT INTO strategy_variant_definitions (
                         variant_id, base_strategy_id, profile_id, timeframe, params_hash, params_json,
                         created_at, created_by, generation_reason, parent_variant_id,
-                        evaluation_status, latest_evaluation_at, notes
+                        enabled, evaluation_status, latest_evaluation_at, notes
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s)
                     RETURNING *
                     """,
                     (
@@ -12430,6 +12389,7 @@ class UsageLedger:
                         row["created_by"],
                         row["generation_reason"],
                         row["parent_variant_id"],
+                        row["enabled"],
                         row["evaluation_status"],
                         row["latest_evaluation_at"],
                         row["notes"],
@@ -12499,6 +12459,75 @@ class UsageLedger:
                         ),
                     )
 
+    def _set_strategy_variant_enabled_sqlite(self, *, variant_id: str, enabled: bool) -> None:
+        with self._connect_sqlite() as connection:
+            connection.execute(
+                """
+                UPDATE strategy_variant_definitions
+                SET enabled = ?
+                WHERE variant_id = ?
+                """,
+                (1 if enabled else 0, variant_id),
+            )
+
+    def _set_strategy_variant_enabled_postgres(self, *, variant_id: str, enabled: bool) -> None:
+        with self._connect_postgres() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    UPDATE strategy_variant_definitions
+                    SET enabled = %s
+                    WHERE variant_id = %s
+                    """,
+                    (1 if enabled else 0, variant_id),
+                )
+
+    def _enable_only_strategy_variant_sqlite(self, *, variant_id: str) -> None:
+        with self._connect_sqlite() as connection:
+            row = connection.execute(
+                """
+                SELECT base_strategy_id, profile_id, timeframe
+                FROM strategy_variant_definitions
+                WHERE variant_id = ?
+                LIMIT 1
+                """,
+                (variant_id,),
+            ).fetchone()
+            if row is None:
+                return
+            connection.execute(
+                """
+                UPDATE strategy_variant_definitions
+                SET enabled = CASE WHEN variant_id = ? THEN 1 ELSE 0 END
+                WHERE base_strategy_id = ? AND profile_id = ? AND timeframe = ?
+                """,
+                (variant_id, row["base_strategy_id"], row["profile_id"], row["timeframe"]),
+            )
+
+    def _enable_only_strategy_variant_postgres(self, *, variant_id: str) -> None:
+        with self._connect_postgres() as connection:
+            with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+                cursor.execute(
+                    """
+                    SELECT base_strategy_id, profile_id, timeframe
+                    FROM strategy_variant_definitions
+                    WHERE variant_id = %s
+                    LIMIT 1
+                    """,
+                    (variant_id,),
+                )
+                row = cursor.fetchone()
+                if row is None:
+                    return
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    UPDATE strategy_variant_definitions
+                    SET enabled = CASE WHEN variant_id = %s THEN 1 ELSE 0 END
+                    WHERE base_strategy_id = %s AND profile_id = %s AND timeframe = %s
+                    """,
+                    (variant_id, row["base_strategy_id"], row["profile_id"], row["timeframe"]),
+                )
     def _list_strategy_variant_definitions_sqlite(
         self,
         *,
@@ -13956,7 +13985,7 @@ class UsageLedger:
 
         inferred_mode = "live" if environment == "live" else "paper"
         mode = str(order.get("mode") or inferred_mode).strip().lower()
-        if mode not in {"shadow", "paper", "paper_canary", "live_dry", "live"}:
+        if mode not in {"shadow", "paper", "live_dry", "live"}:
             mode = inferred_mode
 
         source_environment = str(order.get("source_environment") or "").strip().lower()
@@ -14126,6 +14155,14 @@ class UsageLedger:
         }
         if error:
             fields["error"] = error.replace("\n", " ").strip()
+        fields["logged_at"] = datetime.now().astimezone().isoformat()
+        self._latest_runtime_db_diagnostic_fields = dict(fields)
+        observer = getattr(self, "_runtime_db_diagnostic_observer", None)
+        if callable(observer):
+            try:
+                observer(fields)
+            except Exception:
+                pass
         print(
             "runtime_db_diagnostic "
             + " ".join(f"{key}={value}" for key, value in fields.items()),
@@ -14145,8 +14182,18 @@ class UsageLedger:
         operation,
         research_cycle_id_if_known: str = "",
     ):
-        max_attempts = 3
+        config = getattr(self, "config", None)
+        max_attempts = max(
+            1,
+            int(getattr(config, "postgres_read_retry_max_attempts", 3) or 3),
+        )
         backoff_seconds = 0.25
+        self._enforce_runtime_read_safety_bounds(
+            runtime_phase=runtime_phase,
+            db_operation=db_operation,
+            research_cycle_id_if_known=research_cycle_id_if_known,
+            retry_count=0,
+        )
         for attempt in range(1, max_attempts + 1):
             self._log_runtime_db_diagnostic(
                 startup_phase=startup_phase,
@@ -14189,6 +14236,69 @@ class UsageLedger:
                     error=f"{type(exc).__name__}: {exc}",
                 )
                 sleep(backoff_seconds * attempt)
+
+    def _enforce_runtime_read_safety_bounds(
+        self,
+        *,
+        runtime_phase: str,
+        db_operation: str,
+        research_cycle_id_if_known: str,
+        retry_count: int,
+    ) -> None:
+        if os.getenv("CENTAUR_CURRENT_PROCESS_IS_FORCED_ONE_SHOT", "no") != "yes":
+            return
+        phase_counts = getattr(self, "_runtime_phase_invocations", None)
+        if phase_counts is None:
+            phase_counts = {}
+            self._runtime_phase_invocations = phase_counts
+        phase_key = (runtime_phase, db_operation)
+        invocation_count = phase_counts.get(phase_key, 0) + 1
+        phase_counts[phase_key] = invocation_count
+        max_iterations = max(
+            1,
+            int(getattr(getattr(self, "config", None), "autonomous_runtime_phase_max_iterations", 24) or 24),
+        )
+        started_at = getattr(self, "_forced_one_shot_runtime_started_at", None)
+        if started_at is None:
+            started_at = monotonic()
+            self._forced_one_shot_runtime_started_at = started_at
+        elapsed_seconds = max(0.0, monotonic() - started_at)
+        max_runtime_seconds = max(
+            1,
+            int(
+                getattr(
+                    getattr(self, "config", None),
+                    "forced_one_shot_research_max_runtime_seconds",
+                    120,
+                )
+                or 120
+            ),
+        )
+        if invocation_count > max_iterations:
+            raise RuntimeDatabaseReadBlockedError(
+                "autonomous_forced_one_shot_runtime_phase_iteration_limit_exceeded",
+                runtime_phase=runtime_phase,
+                db_operation=db_operation,
+                retry_count=retry_count,
+                elapsed_seconds=elapsed_seconds,
+                research_cycle_id=research_cycle_id_if_known,
+                details=(
+                    f"runtime phase {runtime_phase}/{db_operation} exceeded "
+                    f"{max_iterations} invocations"
+                ),
+            )
+        if elapsed_seconds > float(max_runtime_seconds):
+            raise RuntimeDatabaseReadBlockedError(
+                "autonomous_forced_one_shot_runtime_limit_exceeded",
+                runtime_phase=runtime_phase,
+                db_operation=db_operation,
+                retry_count=retry_count,
+                elapsed_seconds=elapsed_seconds,
+                research_cycle_id=research_cycle_id_if_known,
+                details=(
+                    f"forced one-shot runtime exceeded {max_runtime_seconds}s"
+                ),
+            )
 
     def _log_connection_diagnostic(
         self,
@@ -14250,6 +14360,10 @@ class UsageLedger:
             return True
         message = str(exc).lower()
         return "lock timeout" in message or "deadlock detected" in message
+
+    def _is_postgres_bootstrap_lock_timeout(self, exc: Exception) -> bool:
+        message = str(exc).lower()
+        return "lock timeout" in message
 
     def _connect_sqlite(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.db_path)

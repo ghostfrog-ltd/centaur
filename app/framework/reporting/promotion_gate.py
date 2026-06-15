@@ -9,6 +9,7 @@ from app.framework.runtime.attention_alerts import approval_request_id
 from app.framework.storage.usage import UsageLedger
 from app.framework.strategies.base import StrategyProfile
 from app.framework.strategies.registry import build_strategy_registry
+from app.framework.reporting.candidate_paper_readiness import CandidatePaperReadinessReport
 
 PROMOTION_STAGES = (
     "research_only",
@@ -66,6 +67,7 @@ class PromotionGateReport:
         profile = self._resolve_profile(
             strategy_id=target_strategy_id,
             profile_id=target_profile_id,
+            allow_generated_research_profile=True,
         )
         from app.framework.reporting.proposal_pipeline_diagnostics import (
             ProposalPipelineDiagnosticsReport,
@@ -310,6 +312,8 @@ class PromotionGateReport:
         *,
         strategy_id: str,
         profile_id: str,
+        timeframe: str = "",
+        variant_id: str = "",
         max_paper_notional_usd: float,
         max_open_trades: int,
         cooldown_minutes: int,
@@ -317,7 +321,26 @@ class PromotionGateReport:
     ) -> dict[str, Any]:
         if not confirmed:
             raise ValueError("explicit_confirmation_required")
-        profile = self._resolve_profile(strategy_id=strategy_id, profile_id=profile_id)
+        variant_id = str(variant_id or "").strip()
+        timeframe = str(timeframe or "").strip()
+        exact_variant_approval = bool(variant_id or timeframe)
+        if exact_variant_approval and (not variant_id or not timeframe):
+            raise ValueError("approval_refused_exact_variant_identity_required")
+        if exact_variant_approval:
+            return self._approve_exact_variant_for_paper(
+                strategy_id=strategy_id,
+                profile_id=profile_id,
+                timeframe=timeframe,
+                variant_id=variant_id,
+                max_paper_notional_usd=max_paper_notional_usd,
+                max_open_trades=max_open_trades,
+                cooldown_minutes=cooldown_minutes,
+            )
+        profile = self._resolve_profile(
+            strategy_id=strategy_id,
+            profile_id=profile_id,
+            allow_generated_research_profile=exact_variant_approval,
+        )
         evaluation = self.evaluate(strategy_id=profile.strategy_id, profile_id=profile.profile_id)
         current_stage = str(evaluation.get("current_stage", "") or "").strip()
         if current_stage == "research_only":
@@ -354,6 +377,174 @@ class PromotionGateReport:
             strategy_id=profile.strategy_id,
             profile_id=profile.profile_id,
         ) or {}
+
+    def _approve_exact_variant_for_paper(
+        self,
+        *,
+        strategy_id: str,
+        profile_id: str,
+        timeframe: str,
+        variant_id: str,
+        max_paper_notional_usd: float,
+        max_open_trades: int,
+        cooldown_minutes: int,
+    ) -> dict[str, Any]:
+        max_paper_notional_usd = 10.0 if float(max_paper_notional_usd or 0.0) <= 0 else float(max_paper_notional_usd)
+        max_open_trades = 10 if int(max_open_trades or 0) <= 0 else int(max_open_trades)
+        cooldown_minutes = int(cooldown_minutes or 0)
+        if float(max_paper_notional_usd) > 10.0:
+            raise ValueError("approval_refused_notional_cap")
+        if int(max_open_trades) > 10:
+            raise ValueError("approval_refused_open_trade_cap")
+        if int(cooldown_minutes) < 0:
+            raise ValueError("approval_refused_cooldown_too_low")
+
+        profile = self._resolve_profile(
+            strategy_id=strategy_id,
+            profile_id=profile_id,
+            allow_generated_research_profile=True,
+        )
+        readiness = CandidatePaperReadinessReport(
+            config=self.config,
+            usage_ledger=self.usage_ledger,
+        ).build_report(
+            strategy_id=strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+            variant_id=variant_id,
+        )
+        self._assert_exact_variant_readiness(
+            readiness=readiness,
+            strategy_id=strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+            variant_id=variant_id,
+        )
+        decision = self._paper_candidate_decision_report()
+        self._assert_exact_variant_decision(
+            decision=decision,
+            strategy_id=strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+            variant_id=variant_id,
+        )
+
+        # Exact generated approval has two auditable authorities: this manual
+        # promotion record and the single enabled variant row used at runtime.
+        enable_only = getattr(self.usage_ledger, "enable_only_strategy_variant", None)
+        if callable(enable_only):
+            enable_only(variant_id=variant_id)
+        self.usage_ledger.approve_strategy_for_paper(
+            strategy_id=profile.strategy_id,
+            profile_id=profile.profile_id,
+            research_only_profile=bool(profile.parameters.get("research_only")),
+            max_paper_notional_usd=max_paper_notional_usd,
+            max_open_trades=max_open_trades,
+            cooldown_minutes=cooldown_minutes,
+            recommendation="manual_exact_variant_paper_approval",
+            blocker_reasons=[],
+            exact_variant_approval={
+                "strategy_id": strategy_id,
+                "profile_id": profile_id,
+                "timeframe": timeframe,
+                "variant_id": variant_id,
+                "paper_approved": True,
+                "max_paper_notional_usd": float(max_paper_notional_usd),
+                "max_open_trades": int(max_open_trades),
+                "cooldown_minutes": int(cooldown_minutes),
+                "approved_by": "manual_confirm_promotion_approval",
+                "manual_confirmation": True,
+            },
+        )
+        self.usage_ledger.resolve_attention_alerts_for_approval_request(
+            approval_request_id=approval_request_id(
+                strategy_id=profile.strategy_id,
+                profile_id=profile.profile_id,
+            ),
+            status="resolved",
+            reason="exact_variant_paper_approved_manually",
+        )
+        return self.usage_ledger.get_strategy_promotion(
+            strategy_id=profile.strategy_id,
+            profile_id=profile.profile_id,
+        ) or {}
+
+    def _paper_candidate_decision_report(self) -> dict[str, Any]:
+        from app.framework.reporting.paper_candidate_decision_report import PaperCandidateDecisionReport
+
+        return PaperCandidateDecisionReport(
+            config=self.config,
+            usage_ledger=self.usage_ledger,
+        ).build_report()
+
+    def _assert_exact_variant_readiness(
+        self,
+        *,
+        readiness: dict[str, Any],
+        strategy_id: str,
+        profile_id: str,
+        timeframe: str,
+        variant_id: str,
+    ) -> None:
+        checks = {
+            "strategy_id": strategy_id,
+            "profile_id": profile_id,
+            "timeframe": timeframe,
+            "candidate_variant_id": variant_id,
+            "variant_definition_loaded": "yes",
+            "paper_contract_loaded": "yes",
+            "replay_contract_loaded": "yes",
+            "paper_would_execute_exact_same_rules": "yes",
+            "paper_approval_readiness": "ready_for_manual_paper_approval",
+            "live_trading_allowed": "no",
+        }
+        failures = [
+            f"{key}_mismatch"
+            for key, expected in checks.items()
+            if str(readiness.get(key, "") or "") != str(expected)
+        ]
+        live_execution_enabled = bool(getattr(self.config, "live_execution_enabled", False))
+        live_kill_switch = bool(getattr(self.config, "live_execution_kill_switch", True))
+        if live_execution_enabled and not live_kill_switch:
+            failures.append("live_execution_enabled_without_kill_switch")
+        if failures:
+            blockers = list(readiness.get("blockers", []) or [])
+            blockers.extend(failures)
+            raise ValueError(
+                "approval_refused_candidate_paper_readiness"
+                + (f":{','.join(str(item) for item in blockers)}" if blockers else "")
+            )
+
+    def _assert_exact_variant_decision(
+        self,
+        *,
+        decision: dict[str, Any],
+        strategy_id: str,
+        profile_id: str,
+        timeframe: str,
+        variant_id: str,
+    ) -> None:
+        checks = {
+            "strategy_id": strategy_id,
+            "profile_id": profile_id,
+            "timeframe": timeframe,
+            "current_paper_candidate": variant_id,
+            "enabled_exact_variant_id": variant_id,
+            "candidate_exit_contract_loaded": "yes",
+            "paper_runtime_uses_candidate_contract": "yes",
+            "paper_approval_readiness": "ready_for_manual_paper_approval",
+            "live_trading_allowed": "no",
+        }
+        failures = [
+            f"{key}_mismatch"
+            for key, expected in checks.items()
+            if str(decision.get(key, "") or "") != str(expected)
+        ]
+        if failures:
+            raise ValueError(
+                "approval_refused_current_paper_candidate_mismatch"
+                + (f":{','.join(failures)}" if failures else "")
+            )
 
     def reject(
         self,
@@ -474,7 +665,13 @@ class PromotionGateReport:
         )
         return "\n".join(lines)
 
-    def _resolve_profile(self, *, strategy_id: str, profile_id: str) -> StrategyProfile:
+    def _resolve_profile(
+        self,
+        *,
+        strategy_id: str,
+        profile_id: str,
+        allow_generated_research_profile: bool = False,
+    ) -> StrategyProfile:
         registry: dict[tuple[str, str], StrategyProfile] = {}
         for strategy in build_strategy_registry():
             for profile in strategy.build_profiles(self.config):
@@ -485,7 +682,94 @@ class PromotionGateReport:
             matching = [profile for (sid, _), profile in registry.items() if sid == strategy_id]
             if len(matching) == 1:
                 return matching[0]
+        if allow_generated_research_profile and strategy_id and profile_id:
+            generated = self._generated_research_profile_from_variant_definition(
+                strategy_id=strategy_id,
+                profile_id=profile_id,
+            )
+            if generated:
+                return generated
         raise ValueError("strategy_profile_not_found")
+
+    def _generated_research_profile_from_variant_definition(
+        self,
+        *,
+        strategy_id: str,
+        profile_id: str,
+    ) -> StrategyProfile | None:
+        if not self._is_known_generated_research_profile(
+            strategy_id=strategy_id,
+            profile_id=profile_id,
+        ):
+            return None
+        definitions = self.usage_ledger.list_strategy_variant_definitions(
+            base_strategy_id=strategy_id,
+            profile_id=profile_id,
+        )
+        if not definitions:
+            return None
+        latest = sorted(
+            definitions,
+            key=lambda row: str(row.get("latest_evaluation_at", "") or row.get("created_at", "") or ""),
+            reverse=True,
+        )[0]
+        params = dict(latest.get("params_json", {}) or {})
+        public_params = {key: value for key, value in params.items() if not str(key).startswith("__")}
+        profile_defaults = self._generated_profile_defaults(
+            strategy_id=strategy_id,
+            params=public_params,
+        )
+        public_params["research_only"] = True
+        public_params["generated_research_profile"] = True
+        return StrategyProfile(
+            strategy_id=strategy_id,
+            family=strategy_id.rsplit(".", 1)[0] if "." in strategy_id else strategy_id,
+            profile_id=profile_id,
+            label=f"Generated Research {profile_id}",
+            asset_classes=("equity",),
+            holding_window_code=profile_defaults["holding_window_code"],
+            holding_window_minutes=int(
+                public_params.get("holding_window_minutes", profile_defaults["holding_window_minutes"]) or 0
+            ),
+            stop_loss_pct=float(public_params.get("stop_loss_pct", profile_defaults["stop_loss_pct"]) or 0.0),
+            target_multiple=float(public_params.get("target_multiple", profile_defaults["target_multiple"]) or 0.0),
+            max_signals_per_tick=int(profile_defaults["max_signals_per_tick"]),
+            min_signal_score=float(public_params.get("min_signal_score", profile_defaults["min_signal_score"]) or 0.0),
+            variant_id=str(latest.get("variant_id", "") or ""),
+            parameters=public_params,
+        )
+
+    def _is_known_generated_research_profile(self, *, strategy_id: str, profile_id: str) -> bool:
+        return (
+            strategy_id == "mean_reversion.snapback"
+            and profile_id.startswith("snapback_generated_equity")
+        ) or (
+            strategy_id == "momentum.volatility_breakout"
+            and profile_id.startswith("volatility_breakout_generated_equity")
+        ) or (
+            strategy_id == "liquidity_probe.steady_flow"
+            and profile_id.startswith("steady_flow_generated_equity")
+        )
+
+    def _generated_profile_defaults(self, *, strategy_id: str, params: dict[str, Any]) -> dict[str, Any]:
+        holding_window_minutes = int(params.get("holding_window_minutes", 60) or 60)
+        if strategy_id == "mean_reversion.snapback":
+            return {
+                "holding_window_code": "1h",
+                "holding_window_minutes": holding_window_minutes,
+                "stop_loss_pct": 0.01,
+                "target_multiple": 1.5,
+                "max_signals_per_tick": 2,
+                "min_signal_score": 52.0,
+            }
+        return {
+            "holding_window_code": "generated",
+            "holding_window_minutes": holding_window_minutes,
+            "stop_loss_pct": 0.01,
+            "target_multiple": 1.5,
+            "max_signals_per_tick": 1,
+            "min_signal_score": 50.0,
+        }
 
     def _diagnostic_strategy(
         self,
@@ -540,7 +824,87 @@ class PromotionGateReport:
                     "live": bool(latest.get("live_fitness_includes_backtest")),
                 },
             }
+        variant_entry = self._latest_variant_research_entry(
+            strategy_id=strategy_id,
+            profile_id=profile_id,
+        )
+        if variant_entry:
+            return variant_entry
         return ((report.get("strategies", {}) or {}).get(strategy_id, {}) or {})
+
+    def _latest_variant_research_entry(self, *, strategy_id: str, profile_id: str) -> dict[str, Any]:
+        if not self._is_known_generated_research_profile(strategy_id=strategy_id, profile_id=profile_id):
+            return {}
+        from app.framework.reporting.strategy_variant_research import StrategyVariantResearchService
+
+        service = StrategyVariantResearchService(config=self.config, usage_ledger=self.usage_ledger)
+        rows = self.usage_ledger.list_strategy_variant_evaluations(
+            base_strategy_id=strategy_id,
+            profile_id=profile_id,
+            limit=500,
+        )
+        evaluated = [row for row in rows if int(row.get("sample_size", 0) or 0) > 0]
+        if not evaluated:
+            return {}
+
+        def ranked_key(row: dict[str, Any]) -> tuple[Any, ...]:
+            failures = [
+                reason for reason in service.explain_variant_failure(row)
+                if reason != "failed_unknown_reason"
+            ]
+            net_return = float(row.get("net_return_after_costs", 0.0) or 0.0)
+            drawdown = row.get("drawdown")
+            gap = float(drawdown or 0.0) - abs(net_return) if drawdown is not None else 0.0
+            return (
+                len(failures),
+                0 if net_return >= 0.10 else 1,
+                0 if float(row.get("win_rate", 0.0) or 0.0) >= 0.50 else 1,
+                gap,
+                -net_return,
+                -float(row.get("win_rate", 0.0) or 0.0),
+                -int(row.get("sample_size", 0) or 0),
+                str(row.get("evaluated_at", "") or ""),
+            )
+
+        best = sorted(evaluated, key=ranked_key)[0]
+        failure_reasons = [
+            reason for reason in service.explain_variant_failure(best)
+            if reason != "failed_unknown_reason"
+        ]
+        net_return = float(best.get("net_return_after_costs", 0.0) or 0.0)
+        win_rate = float(best.get("win_rate", 0.0) or 0.0)
+        sample_size = int(best.get("sample_size", 0) or 0)
+        if not failure_reasons:
+            classification = "paper_candidate"
+        elif sample_size >= 1000 and net_return >= 0.10 and win_rate >= 0.50:
+            classification = "promising_research"
+        else:
+            classification = "research_only"
+        blockers = list(failure_reasons)
+        raw = dict(best.get("raw_json", {}) or best.get("raw", {}) or {})
+        diagnostics = dict(raw.get("diagnostics", {}) or {})
+        coverage = dict(diagnostics.get("replay_coverage", {}) or {})
+        if coverage and str(coverage.get("full_available_history_used", "") or "") != "yes":
+            blockers.append("variant_replay_full_history_not_confirmed")
+        return {
+            "classification": classification,
+            "promotion_recommendation": classification,
+            "proposal_count": sample_size,
+            "replay_windows_with_data": 1 if sample_size > 0 else 0,
+            "replay_windows_required": 1,
+            "sample_size_status": "ok" if sample_size > 0 else "empty",
+            "gross_performance_pct": float(best.get("gross_return", net_return) or 0.0),
+            "net_performance_pct": net_return,
+            "net_win_rate": win_rate,
+            "blocked_from_execution_reasons": blockers,
+            "paper_blocker_reasons": blockers,
+            "paper_policy_notes": [
+                "generated_variant_research_evidence",
+                f"variant_id={best.get('variant_id', '') or ''}",
+            ],
+            "live_blocker_reasons": [*blockers, "generated_research_profile_not_live_approved"],
+            "allocation_includes_backtest_evidence": {"paper": False, "live": False},
+        }
 
     def _fmt_dt(self, value: Any) -> str:
         if isinstance(value, datetime):
