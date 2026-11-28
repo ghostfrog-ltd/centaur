@@ -21,6 +21,7 @@ Why:
 Implementation notes:
 - research/evidence only: no change to execution, risk, broker routing, exits, approvals, or paper/live gates
 - existing persisted replay evidence, variant evaluations, and promotion summaries were produced with the bias and should be treated as optimistic until re-run
+- corrected `--candidate-slot-replay-report --dry-run` for `7bb2d5e1c655` (3y, 101 symbols, 4671 decisions): win rate 42.5% (was 85%), -0.37% average per trade after costs, all 37 months negative, $10-slot model -$172.52 on $100; `paper_approval_readiness=blocked_candidate_contract_through_paper_runtime_replay`
 - the paper approval for `7bb2d5e1c655` is unchanged; revoking or keeping it is an operator decision
 - the holding window is still measured from the signal bar's start, so the time exit lands at entry + hold for close-priced entries (one bar shorter for `next_bar_reclaim`)
 - regression tests: `tests/test_shadow_checkpoint_lookahead.py`
