@@ -211,7 +211,13 @@ class ControlGraphTests(unittest.TestCase):
             api_daily_cost_warning_usd=1.0,
             api_daily_cost_limit_usd=2.0,
         )
-        control_module.UsageLedger = lambda config: _UsageLedger()
+        ledger_kwargs: list[dict[str, object]] = []
+
+        def _reloaded_ledger(**kwargs):
+            ledger_kwargs.append(dict(kwargs))
+            return _UsageLedger()
+
+        control_module.UsageLedger = _reloaded_ledger
         try:
             runner = ControlPipelineRunner(
                 steps=[],
@@ -231,7 +237,35 @@ class ControlGraphTests(unittest.TestCase):
             control_module.UsageLedger = original_usage_ledger
 
         self.assertEqual(len(calls), 1)
+        # Per-tick reload must not re-run schema bootstrap (it ran at process start).
+        self.assertEqual(len(ledger_kwargs), 1)
+        self.assertIs(ledger_kwargs[0].get("skip_schema_bootstrap"), True)
 
+
+    def test_runner_without_ledger_bootstraps_schema_at_process_start(self) -> None:
+        """The first ledger in a heartbeat process runs full schema bootstrap."""
+        original_usage_ledger = control_module.UsageLedger
+        ledger_kwargs: list[dict[str, object]] = []
+
+        def _first_ledger(**kwargs):
+            ledger_kwargs.append(dict(kwargs))
+            return _UsageLedger()
+
+        control_module.UsageLedger = _first_ledger
+        try:
+            ControlPipelineRunner(
+                steps=[],
+                logger=_Logger(),
+                config=SimpleNamespace(
+                    api_daily_cost_warning_usd=1.0,
+                    api_daily_cost_limit_usd=2.0,
+                ),
+            )
+        finally:
+            control_module.UsageLedger = original_usage_ledger
+
+        self.assertEqual(len(ledger_kwargs), 1)
+        self.assertFalse(ledger_kwargs[0].get("skip_schema_bootstrap", False))
 
 if __name__ == "__main__":
     unittest.main()

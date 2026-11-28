@@ -130,7 +130,9 @@ def process_threshold_advisor_once(
     preview = request.get("current_signal_preview")
     current_signal_preview = preview if isinstance(preview, list) else []
     config = load_runtime_config()
-    ledger = UsageLedger(config=config)
+    # Spawned only by the heartbeat, which bootstrapped the schema at process
+    # start; skip the ~20s bootstrap per advisor run. Verify still fails closed.
+    ledger = UsageLedger(config=config, skip_schema_bootstrap=True)
     result = ThresholdAdvisor(config=config, usage_ledger=ledger).effective_threshold(
         tick_id=tick_id,
         now=processed_at,

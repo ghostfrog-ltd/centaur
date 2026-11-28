@@ -6,6 +6,20 @@ Last updated: 2026-11-28
 
 ## 2026-11-28
 
+### Run Schema Bootstrap Once per Heartbeat Process, Not per Tick
+Decision:
+- the heartbeat service still reloads `RuntimeConfig` every tick, but the per-tick `UsageLedger` now uses `skip_schema_bootstrap=True`; full bootstrap runs once when the process builds its first ledger
+- the heartbeat-spawned threshold-advisor subprocess also uses `skip_schema_bootstrap=True`
+- unchanged: the verify path still fails closed when the operations schemas or core tables are missing (no SQLite fallback); CLI commands, the dashboard, and the autonomous-learning worker keep their existing bootstrap behaviour
+- schema changes ship with code, which the heartbeat only loads on restart, so a restart still applies new DDL
+
+Why:
+- full bootstrap (DDL plus full-table instrument backfill `UPDATE`s over GB-sized tables, under an advisory lock) took ~20-21s versus 0.02-0.05s for the verify path, and ran before nearly every tick plus in each advisor subprocess, adding 6-26s of untracked time between ticks and `ALTER TABLE` lock waits behind autovacuum
+
+Evidence:
+- recent rows already carry canonical instrument ids at insert (0 missing in the last day of latest bars, in paper orders, and in shadow proposals); the 21 shadow outcomes still missing ids were not repaired by the per-tick backfill either, so moving backfill to process start changes no stored data in practice
+- one-off maintenance the same day: `VACUUM ANALYZE live.paper_trade_orders` cleared ~1.8M dead row versions (578 orders unchanged by fingerprint); the expectancy-guard order query went from 4.1s to 31 ms. Planner statistics look lost across the database, so autovacuum had never visited several large tables
+
 ### Filter Paper-Readiness Evaluation Reads by Report Type in the Store
 Decision:
 - `list_strategy_variant_evaluations` gains an optional `report_type`, applied *after* the newest-`limit` window (subquery), on both PostgreSQL and SQLite

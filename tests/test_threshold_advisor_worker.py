@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from app.framework.engine.threshold_advisor_worker import (
     ThresholdAdvisorWorkerPaths,
+    process_threshold_advisor_once,
     request_threshold_advisor_update,
 )
 
@@ -68,6 +69,41 @@ class ThresholdAdvisorWorkerTests(unittest.TestCase):
             self.assertTrue(paths.request_path.exists())
             self.assertTrue(paths.worker_lock_path.exists())
 
+
+    def test_worker_process_skips_schema_bootstrap(self) -> None:
+        """The heartbeat bootstrapped the schema; the per-tick advisor must not redo it."""
+        ledger_calls: list[dict[str, object]] = []
+
+        def _ledger(**kwargs):
+            ledger_calls.append(dict(kwargs))
+            return SimpleNamespace()
+
+        class _Advisor:
+            def __init__(self, **_kwargs):
+                pass
+
+            def effective_threshold(self, **_kwargs):
+                return {"applied": False, "effective_threshold": -7.0, "action": "hold"}
+
+        with TemporaryDirectory() as temp_dir:
+            paths = ThresholdAdvisorWorkerPaths(root=Path(temp_dir))
+            with (
+                patch("app.framework.engine.threshold_advisor_worker.UsageLedger", side_effect=_ledger),
+                patch("app.framework.engine.threshold_advisor_worker.ThresholdAdvisor", _Advisor),
+                patch(
+                    "app.framework.engine.threshold_advisor_worker.load_runtime_config",
+                    return_value=SimpleNamespace(),
+                ),
+            ):
+                result = process_threshold_advisor_once(
+                    paths=paths,
+                    now=datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc),
+                )
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["trade_authority"], "none")
+        self.assertEqual(len(ledger_calls), 1)
+        self.assertIs(ledger_calls[0].get("skip_schema_bootstrap"), True)
 
 if __name__ == "__main__":
     unittest.main()
