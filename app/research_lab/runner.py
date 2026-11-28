@@ -29,16 +29,33 @@ MUTATE_SHARE = 0.6
 GAP_MONTH_SHARE = 0.5  # a month with < 50% of the median month's bars is a data gap
 
 
-def universe_cost_pct(config: RuntimeConfig, universe: str) -> float:
-    """Round-trip cost in percent, from the same config knobs shadow/replay use."""
+# Lab cost model (2026-11-28, docs/DECISION_LOG.md "Research Lab Uses Measured Costs").
+# Real broker fees replace the shadow/replay `$0.03` fixed drag, which is a
+# deliberate pessimism pad rather than a fee (0.30 points at $10 notional):
+#   crypto: Alpaca tier-1 taker fee 25 bps per side (IOC marketable limits are
+#           taker); measured paper crypto fills cost ~20 bps round trip vs the
+#           reference price, covered by the configured spread + slippage.
+#   equity: commission-free; 2 bps pad for SEC/FINRA sell-side fees; measured
+#           paper equity fills were no worse than the reference price, so the
+#           configured spread + slippage (8 bps) stays as a conservative pad.
+# The heartbeat's shadow/replay scoring is unchanged.
+CRYPTO_TAKER_FEE_BPS = 25.0
+EQUITY_REGULATORY_FEE_BPS = 2.0
 
-    notional = max(float(getattr(config, "paper_execution_default_notional_usd", 10.0) or 10.0), 1.0)
-    fixed_pct = float(config.shadow_fixed_round_trip_cost_usd) / notional * 100.0
+
+def universe_cost_pct(config: RuntimeConfig, universe: str) -> float:
+    """Round-trip cost in percent for the lab (see the cost model note above)."""
+
     if universe == "crypto_1h":
-        bps = 2 * config.simulated_crypto_fee_bps + config.simulated_crypto_spread_bps + 2 * config.simulated_crypto_slippage_bps
+        bps = 2 * CRYPTO_TAKER_FEE_BPS + config.simulated_crypto_spread_bps + 2 * config.simulated_crypto_slippage_bps
     else:
-        bps = config.shadow_execution_spread_bps + config.shadow_entry_slippage_bps + config.shadow_exit_slippage_bps
-    return round(fixed_pct + float(bps) / 100.0, 4)
+        bps = (
+            config.shadow_execution_spread_bps
+            + config.shadow_entry_slippage_bps
+            + config.shadow_exit_slippage_bps
+            + EQUITY_REGULATORY_FEE_BPS
+        )
+    return round(float(bps) / 100.0, 4)
 
 
 class ResearchLabRunner:

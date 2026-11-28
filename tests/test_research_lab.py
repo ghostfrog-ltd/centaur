@@ -189,7 +189,7 @@ class RunnerTests(unittest.TestCase):
     def test_costs_come_from_config(self):
         config = self._runner(_FakeStore(), datetime(2025, 6, 1, tzinfo=UTC)).config
         self.assertAlmostEqual(universe_cost_pct(config, "crypto_1h"), 0.78)
-        self.assertAlmostEqual(universe_cost_pct(config, "equity_1h"), 0.38)
+        self.assertAlmostEqual(universe_cost_pct(config, "equity_1h"), 0.10)
 
     def test_planted_edge_survives_lockbox_and_is_never_retested(self):
         store = _FakeStore()

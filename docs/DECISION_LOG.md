@@ -6,6 +6,17 @@ Last updated: 2026-11-28
 
 ## 2026-11-28
 
+### Research Lab Uses Measured Costs
+Decision:
+- the lab's round-trip costs are now crypto 0.78% (Alpaca tier-1 taker fee 25 bps per side + configured spread 12 bps + slippage 8 bps per side) and equity 0.10% (configured spread 4 bps + slippage 2+2 bps + 2 bps SEC/FINRA pad); the shadow/replay `SHADOW_FIXED_ROUND_TRIP_COST_USD=0.03` drag no longer applies to the lab
+- shadow/replay scoring used by the heartbeat is unchanged
+
+Why:
+- the `$0.03` fixed drag was added on 2026-05-28 as "a configurable pessimistic round-trip drag", not a broker fee; at `$10` notional it is 0.30 points per trade, most of the old 0.38% equity cost
+- Alpaca equities are commission-free; measured paper equity fills (203 buys, 205 sells) were no worse than the reference price (buys about 10 bps better, sells about 3 bps better), so the 8 bps spread/slippage pad stays conservative
+- Alpaca tier-1 crypto fees are 15 bps maker / 25 bps taker per side; Centaur's IOC marketable limits are taker; measured paper crypto fills cost about 20 bps round trip versus the reference price (9 buys, 8 sells), in line with the configured spread + slippage
+- Alpaca paper fills may be kinder than live fills, so equity live evidence should be checked before trusting thin edges
+
 ### Research Lab Replaces the God Cycle as the Self-Running Research Loop
 Decision:
 - add `app/research_lab/` (`--research-lab-run`, `--research-lab-report`, `scripts/run_research_lab_nightly.sh`): a self-running search over simple long-only bar rules (move over 1/3/6/24 bars, trend vs 200-bar average, volume ratio, RSI band, stop/target/hold) for `crypto_1h` and `equity_1h`
@@ -21,7 +32,7 @@ Why:
 Safety and evidence:
 - research-only: never enables `strategy_variant_definitions`, never writes `strategy_promotions`, creates no proposals or orders, and is not called from the heartbeat; paper still needs an exact enabled variant plus manual approval
 - fills are conservative: entry at the next bar's open, the stop wins when a bar touches both stop and target, gaps through the stop exit at the open, equities flatten at the session close and never carry a signal overnight
-- costs come from existing config knobs: equity 0.38% round trip (shadow spread/slippage + `$0.03` fixed on `$10`), crypto 0.78% (simulated crypto fee x2 + spread + slippage x2, plus the fixed cost)
+- costs at launch came from existing config knobs (equity 0.38%, crypto 0.78%, both including the `$0.03` fixed drag); superseded the same day by "Research Lab Uses Measured Costs"
 - the engine agrees with the corrected replay on crypto_pullback `14996a7d95f1` (-0.40% vs -0.39% per trade in the year before freeze)
 - evidence is stored in the bounded `research_lab` schema (runs, kept candidates, trial counts; near-misses capped at 20 per universe); the lab creates its own schema, never via the heartbeat bootstrap
 - equity 15Min bars had no data for Aug-Oct 2026; refilled with `--backfill-alpaca-equity-bars --timeframes 15Min --years 1 --backfill-from-start` (upsert only)
