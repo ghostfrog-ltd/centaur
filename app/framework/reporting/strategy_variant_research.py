@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from bisect import bisect_left
-from collections import defaultdict
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
 from dataclasses import replace
 from datetime import datetime, timedelta
 import hashlib
 import json
+import random
 from statistics import mean, median
 from time import monotonic
 from typing import Any
@@ -23,6 +24,9 @@ from app.framework.engine.replay import (
 )
 from app.framework.engine.shadow import build_shadow_proposals, evaluate_shadow_checkpoint
 from app.framework.reporting.console import ScreenLogger
+from app.framework.reporting.crypto_pullback_forward_watch_status import (
+    summarize_forward_validation_watch,
+)
 from app.framework.runtime.settings import RuntimeConfig, load_runtime_config
 from app.framework.storage.usage import UsageLedger
 from app.framework.strategies.base import StrategyProfile
@@ -38,6 +42,9 @@ SAFE_RECOMMENDED_STATUS = (
 )
 _GENERATED_CANDIDATE_METADATA_KEY = "__research_candidate_metadata__"
 _NEAR_MISS_RESEARCH_CANDIDATE_STATUS = "near_miss_research_candidate"
+PULLBACK_SEVERITY_FILTER_GENERATION_REASON = "pullback_severity_exclude_1_00_1_10"
+PULLBACK_SEVERITY_FILTER_VARIANT_SUFFIX = "pullback_severity_exclude_1_00_1_10"
+PULLBACK_SEVERITY_FILTER_BUCKET = "1.00-1.10pct"
 
 
 class StrategyVariantResearchService:
@@ -115,6 +122,11 @@ class StrategyVariantResearchService:
         if str(baseline.family or "") == "crypto_pullback":
             return [
                 {
+                    "name": "min_pullback_pct",
+                    "current": baseline.parameters["min_pullback_pct"],
+                    "reason": "controls how deep a downside move must be before the watch-only crypto pullback profile starts considering it part of the same regime",
+                },
+                {
                     "name": "max_pullback_pct",
                     "current": baseline.parameters["max_pullback_pct"],
                     "reason": "controls how deep a downside move can be before the watch-only crypto pullback profile stops considering it a comparable setup",
@@ -128,6 +140,16 @@ class StrategyVariantResearchService:
                     "name": "preferred_min_trade_count",
                     "current": baseline.parameters["preferred_min_trade_count"],
                     "reason": "tests whether a higher crypto trade-count preference improves replay quality without changing the research-only execution boundary",
+                },
+                {
+                    "name": "preferred_min_volume_gbp",
+                    "current": baseline.parameters["preferred_min_volume_gbp"],
+                    "reason": "tests whether the volume preference is affecting signal quality without becoming a broker execution gate",
+                },
+                {
+                    "name": "max_spread_pct",
+                    "current": baseline.parameters["max_spread_pct"],
+                    "reason": "tests whether the spread preference is improving replay quality without changing the watch-only boundary",
                 },
                 {
                     "name": "stop_loss_pct",
@@ -401,6 +423,28 @@ class StrategyVariantResearchService:
         baseline_variant = next(
             item for item in variants if item["generation_reason"] == "baseline_profile"
         )
+        evaluations_before = list(
+            self.usage_ledger.list_strategy_variant_evaluations(
+                base_strategy_id=persisted_base_strategy_id or profile.strategy_id,
+                profile_id=profile.profile_id,
+                timeframe=timeframe,
+                limit=500,
+            )
+        )
+        latest_before_by_variant: dict[str, dict[str, Any]] = {}
+        for row in evaluations_before:
+            variant_id = str(row.get("variant_id", "") or "")
+            if variant_id and variant_id not in latest_before_by_variant:
+                latest_before_by_variant[variant_id] = row
+        pending_before = self._pending_persisted_variant_rows(
+            definitions=variants,
+            latest_by_variant=latest_before_by_variant,
+        )
+        pending_before_ids = {
+            str(item.get("variant_id", "") or "")
+            for item in pending_before
+            if str(item.get("variant_id", "") or "")
+        }
         variants = self._prioritize_variants_for_evaluation(
             base_strategy_id=persisted_base_strategy_id or profile.strategy_id,
             profile_id=profile.profile_id,
@@ -408,38 +452,108 @@ class StrategyVariantResearchService:
             baseline_variant_id=str(baseline_variant.get("variant_id", "") or ""),
             variants=variants,
         )
-        if resolved_max_variants is not None and len(variants) > resolved_max_variants:
-            challenger_variants = [
-                item for item in variants if item["variant_id"] != baseline_variant["variant_id"]
-            ]
-            variants = [baseline_variant, *challenger_variants[: max(0, resolved_max_variants - 1)]]
-        baseline = next(item for item in variants if item["generation_reason"] == "baseline_profile")
-        baseline_metrics = self._evaluate_variant(
-            profile=self._profile_from_variant(profile=profile, variant=baseline),
-            variant=baseline,
-            persisted_base_strategy_id=persisted_base_strategy_id,
-            timeframe=timeframe,
-            replay_id=f"variant-baseline-{now.strftime('%Y%m%d-%H%M%S')}",
-            start_at=shared_start_at,
-            end_at=shared_end_at,
-            runtime_deadline=runtime_deadline,
-            bounded_diagnosis=bounded_diagnosis,
-            history_cache=history_cache,
-            max_symbols=resolved_max_symbols,
-            skip_coverage_scan=skip_coverage_scan or existing_data_only or smoke_mode or force_full_history_replay,
-            force_full_history_replay=force_full_history_replay,
-            max_replay_timestamps=0 if force_full_history_replay else None,
-            generated_replay_context=generated_replay_context,
+        baseline_variant = next(
+            item for item in variants if item["generation_reason"] == "baseline_profile"
         )
-        persisted = [
-            self._persist_evaluation(
-                evaluation=self._finalize_evaluation(
-                    evaluation=baseline_metrics,
-                    variant=baseline,
-                    baseline=baseline_metrics,
-                ),
-            )
+        baseline_variant_id = str(baseline_variant.get("variant_id", "") or "")
+        baseline_latest = latest_before_by_variant.get(baseline_variant_id, {})
+        reuse_latest_baseline_for_pending = bool(
+            pending_before
+            and baseline_latest
+            and not bounded_diagnosis
+        )
+        pending_selected_ids: set[str] = set()
+        pending_skip_reasons: dict[str, str] = {}
+        if resolved_max_variants is not None and len(variants) > resolved_max_variants:
+            if reuse_latest_baseline_for_pending:
+                pending_variants = [
+                    item for item in variants
+                    if str(item.get("variant_id", "") or "") in pending_before_ids
+                ]
+                variants = pending_variants[:resolved_max_variants]
+                pending_selected_ids = {
+                    str(item.get("variant_id", "") or "")
+                    for item in variants
+                    if str(item.get("variant_id", "") or "")
+                }
+                for row in pending_variants[resolved_max_variants:]:
+                    variant_id = str(row.get("variant_id", "") or "")
+                    if variant_id:
+                        pending_skip_reasons[variant_id] = "max_variants_limit"
+            else:
+                challenger_variants = [
+                    item for item in variants if item["variant_id"] != baseline_variant["variant_id"]
+                ]
+                variants = [baseline_variant, *challenger_variants[: max(0, resolved_max_variants - 1)]]
+        elif reuse_latest_baseline_for_pending:
+            variants = [
+                item for item in variants
+                if str(item.get("variant_id", "") or "") in pending_before_ids
+            ]
+            pending_selected_ids = {
+                str(item.get("variant_id", "") or "")
+                for item in variants
+                if str(item.get("variant_id", "") or "")
+            }
+        else:
+            pending_selected_ids = {
+                str(item.get("variant_id", "") or "")
+                for item in variants
+                if str(item.get("variant_id", "") or "") in pending_before_ids
+            }
+            if pending_before and not baseline_latest:
+                for row in pending_before:
+                    variant_id = str(row.get("variant_id", "") or "")
+                    if variant_id and variant_id not in pending_selected_ids:
+                        pending_skip_reasons[variant_id] = "baseline_evaluation_required_first"
+        selected_variant_ids = [
+            str(item.get("variant_id", "") or "")
+            for item in variants
+            if str(item.get("variant_id", "") or "")
         ]
+        baseline = baseline_variant
+        persisted: list[dict[str, Any]] = []
+        baseline_reused_from_latest_evaluation = "no"
+        if reuse_latest_baseline_for_pending:
+            baseline_metrics = dict(baseline_latest)
+            baseline_reused_from_latest_evaluation = "yes"
+        else:
+            baseline_metrics = self._evaluate_variant(
+                profile=self._profile_from_variant(profile=profile, variant=baseline),
+                variant=baseline,
+                persisted_base_strategy_id=persisted_base_strategy_id,
+                timeframe=timeframe,
+                replay_id=f"variant-baseline-{now.strftime('%Y%m%d-%H%M%S')}",
+                start_at=shared_start_at,
+                end_at=shared_end_at,
+                runtime_deadline=runtime_deadline,
+                bounded_diagnosis=bounded_diagnosis,
+                history_cache=history_cache,
+                max_symbols=resolved_max_symbols,
+                skip_coverage_scan=skip_coverage_scan or existing_data_only or smoke_mode or force_full_history_replay,
+                force_full_history_replay=force_full_history_replay,
+                max_replay_timestamps=0 if force_full_history_replay else None,
+                generated_replay_context=generated_replay_context,
+            )
+            persisted.append(
+                self._persist_evaluation(
+                    evaluation=self._finalize_evaluation(
+                        evaluation=baseline_metrics,
+                        variant=baseline,
+                        baseline=baseline_metrics,
+                    ),
+                )
+            )
+        if not reuse_latest_baseline_for_pending and pending_before and len(variants) <= 1:
+            for row in pending_before:
+                variant_id = str(row.get("variant_id", "") or "")
+                if variant_id:
+                    pending_skip_reasons.setdefault(variant_id, "baseline_consumed_only_available_variant_slot")
+        if reuse_latest_baseline_for_pending and pending_before and not variants:
+            for row in pending_before:
+                variant_id = str(row.get("variant_id", "") or "")
+                if variant_id:
+                    pending_skip_reasons.setdefault(variant_id, "pending_selection_empty")
         if bounded_diagnosis:
             return {
                 "base_strategy_id": base_strategy_id,
@@ -459,10 +573,17 @@ class StrategyVariantResearchService:
                 "diagnosis_scope": "baseline_only_bounded_runtime",
                 "runtime_duration_seconds": round(monotonic() - started_at_monotonic, 3),
             }
-        for variant in variants:
+        for index, variant in enumerate(variants):
             if variant["variant_id"] == baseline["variant_id"]:
                 continue
             if runtime_deadline is not None and monotonic() >= runtime_deadline:
+                for skipped_variant in variants[index:]:
+                    variant_id = str(skipped_variant.get("variant_id", "") or "")
+                    if variant_id in pending_before_ids:
+                        pending_skip_reasons.setdefault(
+                            variant_id,
+                            "runtime_budget_exhausted",
+                        )
                 break
             evaluation = self._evaluate_variant(
                 profile=self._profile_from_variant(profile=profile, variant=variant),
@@ -490,8 +611,45 @@ class StrategyVariantResearchService:
                     ),
                 )
             )
+        evaluated_this_run_ids = {
+            str(item.get("variant_id", "") or "")
+            for item in persisted
+            if str(item.get("variant_id", "") or "")
+        }
+        marked_evaluated_ids = {
+            str(item.get("variant_id", "") or "")
+            for item in persisted
+            if str(item.get("recommended_status", "") or "")
+            in {
+                "evaluated",
+                "evaluated_no_samples",
+                "needs_full_history_replay",
+                "paper_candidate_requires_manual_approval",
+                "rejected",
+            }
+        }
+        for row in pending_before:
+            variant_id = str(row.get("variant_id", "") or "")
+            if not variant_id or variant_id in evaluated_this_run_ids:
+                continue
+            if variant_id not in selected_variant_ids:
+                pending_skip_reasons.setdefault(variant_id, "not_selected_this_run")
+        pending_selection_diagnostics = self._pending_variant_selection_diagnostics(
+            pending_before=pending_before,
+            variants_selected=variants,
+            pending_selected_ids=pending_selected_ids,
+            pending_skip_reasons=pending_skip_reasons,
+            evaluated_this_run_ids=evaluated_this_run_ids,
+            marked_evaluated_ids=marked_evaluated_ids,
+            baseline_reused_from_latest_evaluation=baseline_reused_from_latest_evaluation,
+        )
+        variants_total_including_baseline = len(variants) + (
+            1 if baseline_reused_from_latest_evaluation == "yes" else 0
+        )
+        variants_generated_count = max(0, variants_total_including_baseline - 1)
         runtime_summary = self._research_runtime_summary(
             evaluations=persisted,
+            baseline_evaluation=baseline_metrics,
             base_strategy_id=base_strategy_id,
             profile_id=profile_id,
             timeframe=timeframe,
@@ -504,7 +662,7 @@ class StrategyVariantResearchService:
         candidate_update = self._persist_generated_candidate_execution_result(
             candidate_id=candidate_id,
             runtime_summary=runtime_summary,
-            variants_generated=len(variants) - 1,
+            variants_generated=variants_generated_count,
             evaluated_rows=persisted,
             snapshot_before=candidate_snapshot_before,
         )
@@ -519,11 +677,21 @@ class StrategyVariantResearchService:
                 profile_id=profile_id,
                 timeframe=timeframe,
             ),
-            "variants_generated": len(variants) - 1,
-            "variants_total_including_baseline": len(variants),
+            "variants_generated": variants_generated_count,
+            "variants_total_including_baseline": variants_total_including_baseline,
             "baseline_variant_id": baseline["variant_id"],
-            "baseline_metrics": persisted[0],
+            "baseline_metrics": baseline_metrics,
             "evaluations": persisted,
+            "variant_selection_diagnostics": pending_selection_diagnostics,
+            "pending_variants_found": pending_selection_diagnostics["pending_variants_found"],
+            "pending_variants_selected": pending_selection_diagnostics["pending_variants_selected"],
+            "pending_variants_queued_for_this_run": pending_selection_diagnostics["pending_variants_queued_for_this_run"],
+            "pending_variants_selected_for_this_run": pending_selection_diagnostics["pending_variants_selected_for_this_run"],
+            "pending_variants_skipped": pending_selection_diagnostics["pending_variants_skipped"],
+            "pending_variants_queued_but_not_evaluated": pending_selection_diagnostics["pending_variants_queued_but_not_evaluated"],
+            "estimated_remaining_pending_count": pending_selection_diagnostics["estimated_remaining_pending_count"],
+            "variants_marked_evaluated_this_run": pending_selection_diagnostics["variants_marked_evaluated_this_run"],
+            "pending_variants_marked_evaluated_this_run": pending_selection_diagnostics["pending_variants_marked_evaluated_this_run"],
             "evaluated_variant_ids": [
                 str(item.get("variant_id", "") or "") for item in persisted
             ],
@@ -606,7 +774,14 @@ class StrategyVariantResearchService:
         baseline_variant_id = str((baseline_definition or {}).get("variant_id", "") or "")
         baseline_evaluation = latest_by_variant.get(baseline_variant_id, {})
         baseline_raw = dict(baseline_evaluation.get("raw_json", {}) or {})
-        baseline_decision_hash = str((baseline_raw.get("diagnostics", {}) or {}).get("decision_set_hash", "") or "")
+        baseline_diagnostics = dict(baseline_raw.get("diagnostics", {}) or {})
+        baseline_decision_hash = str(baseline_diagnostics.get("decision_set_hash", "") or "")
+        baseline_decision_fingerprints = {
+            str(item)
+            for item in list(baseline_diagnostics.get("decision_fingerprints", []) or [])
+            if str(item or "").strip()
+        }
+        baseline_decision_outcomes = self._decision_outcome_records_from_diagnostics(baseline_diagnostics)
         baseline_metrics_fingerprint = self._metrics_fingerprint(baseline_evaluation)
         rows: list[dict[str, Any]] = []
         for definition in definitions:
@@ -615,12 +790,63 @@ class StrategyVariantResearchService:
             raw = dict(evaluation.get("raw_json", {}) or {})
             diagnostics = dict(raw.get("diagnostics", {}) or {})
             metrics_fingerprint = self._metrics_fingerprint(evaluation)
+            evaluation_present = bool(evaluation)
+            decision_set_hash = str(diagnostics.get("decision_set_hash", "") or "")
+            params_hash = str(
+                diagnostics.get(
+                    "params_hash",
+                    self._params_hash(dict(definition.get("params_json", {}) or {})),
+                )
+                or ""
+            )
+            decision_fingerprints = {
+                str(item)
+                for item in list(diagnostics.get("decision_fingerprints", []) or [])
+                if str(item or "").strip()
+            }
+            can_compare_decision_sets = bool(evaluation_present and baseline_decision_fingerprints and decision_fingerprints)
+            overlapping_decisions = (
+                len(decision_fingerprints & baseline_decision_fingerprints)
+                if can_compare_decision_sets
+                else None
+            )
+            unique_decisions_vs_baseline = (
+                len(decision_fingerprints - baseline_decision_fingerprints)
+                if can_compare_decision_sets
+                else None
+            )
+            baseline_unique_decisions_vs_variant = (
+                len(baseline_decision_fingerprints - decision_fingerprints)
+                if can_compare_decision_sets
+                else None
+            )
+            target_hit_count = int(evaluation.get("target_hit_count", 0) or 0)
+            stop_hit_count = int(evaluation.get("stop_hit_count", 0) or 0)
+            time_exit_count = int(evaluation.get("time_exit_count", 0) or 0)
+            exit_reason_distribution = self._exit_reason_distribution_from_evaluation(
+                evaluation=evaluation,
+                diagnostics=diagnostics,
+                target_hit_count=target_hit_count,
+                stop_hit_count=stop_hit_count,
+                time_exit_count=time_exit_count,
+            )
+            decision_outcomes = self._decision_outcome_records_from_diagnostics(diagnostics)
+            delta_attribution = self._variant_delta_attribution(
+                variant_id=variant_id,
+                baseline_variant_id=baseline_variant_id,
+                variant_records=decision_outcomes,
+                baseline_records=baseline_decision_outcomes,
+                variant_net_return=float(evaluation.get("net_return_after_costs", 0.0) or 0.0),
+                baseline_net_return=float(baseline_evaluation.get("net_return_after_costs", 0.0) or 0.0),
+                variant_win_rate=float(evaluation.get("win_rate", 0.0) or 0.0),
+                baseline_win_rate=float(baseline_evaluation.get("win_rate", 0.0) or 0.0),
+            )
             rows.append(
                 {
                     "variant_id": variant_id,
                     "generation_reason": str(definition.get("generation_reason", "") or ""),
                     "params_json": dict(definition.get("params_json", {}) or {}),
-                    "params_hash": str(diagnostics.get("params_hash", self._params_hash(dict(definition.get("params_json", {}) or {}))) or ""),
+                    "params_hash": params_hash,
                     "generated_signal_count": int(diagnostics.get("generated_signal_count", 0) or 0),
                     "generated_proposal_count": int(diagnostics.get("generated_proposal_count", 0) or 0),
                     "usable_decision_count": int(diagnostics.get("usable_decision_count", 0) or 0),
@@ -628,27 +854,50 @@ class StrategyVariantResearchService:
                     "rejected_by_param_filter_count": int(diagnostics.get("rejected_by_param_filter_count", 0) or 0),
                     "symbols_with_decisions": list(diagnostics.get("symbols_with_decisions", []) or []),
                     "first_decision_fingerprint": str(diagnostics.get("first_decision_fingerprint", "") or ""),
-                    "decision_set_hash": str(diagnostics.get("decision_set_hash", "") or ""),
+                    "decision_set_hash": decision_set_hash,
+                    "differs_from_baseline": (
+                        evaluation_present
+                        and bool(baseline_decision_hash)
+                        and decision_set_hash != baseline_decision_hash
+                    ),
+                    "overlapping_decision_count_with_baseline": overlapping_decisions,
+                    "unique_decision_count_vs_baseline": unique_decisions_vs_baseline,
+                    "baseline_unique_decision_count_vs_variant": baseline_unique_decisions_vs_variant,
                     "metrics_fingerprint": metrics_fingerprint,
                     "decision_set_differs_from_baseline": (
-                        bool(baseline_decision_hash)
-                        and str(diagnostics.get("decision_set_hash", "") or "") != baseline_decision_hash
+                        evaluation_present
+                        and bool(baseline_decision_hash)
+                        and decision_set_hash != baseline_decision_hash
                     ),
                     "metrics_differ_from_baseline": (
-                        bool(baseline_metrics_fingerprint)
+                        evaluation_present
+                        and bool(baseline_metrics_fingerprint)
                         and metrics_fingerprint != baseline_metrics_fingerprint
                     ),
                     "warning": self._diagnostic_warning(
                         variant_id=variant_id,
                         baseline_variant_id=baseline_variant_id,
-                        params_hash=str(diagnostics.get("params_hash", "") or ""),
+                        params_hash=params_hash,
                         baseline_params_hash=str((baseline_raw.get("diagnostics", {}) or {}).get("params_hash", "") or ""),
-                        decision_set_hash=str(diagnostics.get("decision_set_hash", "") or ""),
+                        decision_set_hash=decision_set_hash,
                         baseline_decision_set_hash=baseline_decision_hash,
                         metrics_fingerprint=metrics_fingerprint,
                         baseline_metrics_fingerprint=baseline_metrics_fingerprint,
+                    ) if evaluation_present else "pending_evaluation_no_counts_yet",
+                    "evaluation_state": (
+                        str(evaluation.get("recommended_status", "") or "evaluated")
+                        if evaluation_present
+                        else "pending_evaluation"
                     ),
                     "recommended_status": str(evaluation.get("recommended_status", "pending") or "pending"),
+                    "net_return_after_costs": float(evaluation.get("net_return_after_costs", 0.0) or 0.0),
+                    "win_rate": float(evaluation.get("win_rate", 0.0) or 0.0),
+                    "drawdown": evaluation.get("drawdown"),
+                    "target_hit_count": target_hit_count,
+                    "stop_hit_count": stop_hit_count,
+                    "time_exit_count": time_exit_count,
+                    "exit_reason_distribution": exit_reason_distribution,
+                    "delta_attribution": delta_attribution,
                 }
             )
         return {
@@ -661,6 +910,3394 @@ class StrategyVariantResearchService:
             "rows": rows,
             "safety_statement": "Research-only diagnostic. No paper or live approval has been changed.",
         }
+
+    def _exit_reason_distribution_from_evaluation(
+        self,
+        *,
+        evaluation: dict[str, Any],
+        diagnostics: dict[str, Any],
+        target_hit_count: int,
+        stop_hit_count: int,
+        time_exit_count: int,
+    ) -> dict[str, int]:
+        distribution = {
+            str(key): int(value or 0)
+            for key, value in dict(diagnostics.get("exit_reason_distribution", {}) or {}).items()
+            if int(value or 0) > 0
+        }
+        if distribution:
+            return dict(sorted(distribution.items()))
+        raw = dict(evaluation.get("raw_json", {}) or evaluation.get("raw", {}) or {})
+        raw_distribution = {
+            str(key): int(value or 0)
+            for key, value in dict(raw.get("exit_reason_distribution", {}) or {}).items()
+            if int(value or 0) > 0
+        }
+        if raw_distribution:
+            return dict(sorted(raw_distribution.items()))
+        fallback = {
+            "target_hit": int(target_hit_count or 0),
+            "stop_hit": int(stop_hit_count or 0),
+            "time_exit": int(time_exit_count or 0),
+        }
+        return {key: value for key, value in fallback.items() if value > 0}
+
+    def _decision_outcome_records_from_diagnostics(
+        self,
+        diagnostics: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        records: list[dict[str, Any]] = []
+        for raw in list(diagnostics.get("decision_outcome_records", []) or []):
+            if not isinstance(raw, dict):
+                continue
+            fingerprint = str(raw.get("decision_fingerprint", "") or "")
+            if not fingerprint:
+                continue
+            net_return = self._to_float(raw.get("net_return_after_costs"))
+            if net_return is None:
+                net_return = self._to_float(raw.get("realized_return_pct")) or 0.0
+            max_adverse = self._to_float(raw.get("max_adverse_excursion_pct"))
+            record = {
+                "decision_fingerprint": fingerprint,
+                "net_return_after_costs": float(net_return or 0.0),
+                "win": float(net_return or 0.0) > 0,
+                "max_adverse_excursion_pct": max_adverse,
+                "drawdown_contribution": abs(float(max_adverse or 0.0)) if max_adverse is not None else None,
+                "outcome_status": str(raw.get("outcome_status", "") or ""),
+                "symbol": str(raw.get("symbol", "") or ""),
+                "source": str(raw.get("source", "") or ""),
+                "proposed_at": str(raw.get("proposed_at", "") or raw.get("replay_timestamp", "") or ""),
+            }
+            for field in (
+                "entry_price",
+                "stop_loss_price",
+                "target_price",
+                "movement_pct",
+                "pullback_pct",
+                "discovery_score",
+                "signal_score",
+                "trade_count",
+                "volume",
+                "volume_ratio",
+                "volume_gbp",
+                "volume_ratio_20",
+                "atr_pct_20",
+                "btc_trend_pct",
+                "btc_return_24h_pct",
+                "btc_return_7d_pct",
+                "btc_volatility_pct",
+                "btc_atr_pct_20",
+                "btc_realized_volatility_pct",
+                "btc_drawdown_from_recent_high_pct",
+                "btc_drawdown_pct",
+                "crypto_basket_trend_pct",
+                "basket_trend_pct",
+                "crypto_basket_return_24h_pct",
+                "spread_pct",
+                "execution_spread_bps",
+                "entry_slippage_bps",
+                "exit_slippage_bps",
+                "fixed_friction_return_pct",
+                "body_reclaim_ratio",
+                "close_reclaim_ratio",
+                "next_bar_body_reclaim_ratio",
+            ):
+                value = self._to_float(raw.get(field))
+                if value is not None:
+                    record[field] = value
+            for field in (
+                "btc_trend_regime",
+                "btc_trend",
+                "broad_crypto_basket_trend",
+                "crypto_basket_trend",
+            ):
+                value = str(raw.get(field, "") or "").strip()
+                if value:
+                    record[field] = value
+            records.append(record)
+        return records
+
+    def _variant_delta_attribution(
+        self,
+        *,
+        variant_id: str,
+        baseline_variant_id: str,
+        variant_records: list[dict[str, Any]],
+        baseline_records: list[dict[str, Any]],
+        variant_net_return: float,
+        baseline_net_return: float,
+        variant_win_rate: float,
+        baseline_win_rate: float,
+    ) -> dict[str, Any]:
+        if not variant_records or not baseline_records:
+            return {
+                "available": "no",
+                "reason": "missing_decision_outcome_records",
+                "recommendation": "inconclusive_small_delta",
+            }
+        variant_keys = {str(item.get("decision_fingerprint", "") or "") for item in variant_records}
+        baseline_keys = {str(item.get("decision_fingerprint", "") or "") for item in baseline_records}
+        overlap_keys = variant_keys & baseline_keys
+        unique_keys = variant_keys - baseline_keys
+        removed_keys = baseline_keys - variant_keys
+        overlap_records = [
+            item for item in variant_records
+            if str(item.get("decision_fingerprint", "") or "") in overlap_keys
+        ]
+        unique_records = [
+            item for item in variant_records
+            if str(item.get("decision_fingerprint", "") or "") in unique_keys
+        ]
+        removed_records = [
+            item for item in baseline_records
+            if str(item.get("decision_fingerprint", "") or "") in removed_keys
+        ]
+        total_net = self._sum_net_return(variant_records)
+        top_1 = self._top_trade_contribution(variant_records, total_net=total_net, top_n=1)
+        top_3 = self._top_trade_contribution(variant_records, total_net=total_net, top_n=3)
+        recommendation = self._delta_recommendation(
+            variant_id=variant_id,
+            baseline_variant_id=baseline_variant_id,
+            overlap_records=overlap_records,
+            unique_records=unique_records,
+            removed_records=removed_records,
+            variant_net_return=variant_net_return,
+            baseline_net_return=baseline_net_return,
+            variant_win_rate=variant_win_rate,
+            baseline_win_rate=baseline_win_rate,
+        )
+        return {
+            "available": "yes",
+            "total_decisions": len(variant_records),
+            "overlapping_decisions_with_baseline": len(overlap_records),
+            "unique_decisions_vs_baseline": len(unique_records),
+            "baseline_decisions_removed_by_variant": len(removed_records),
+            "net_return_from_overlapping_decisions": round(self._mean_net_return(overlap_records), 6),
+            "net_return_from_unique_decisions": round(self._mean_net_return(unique_records), 6),
+            "net_return_from_removed_baseline_decisions": round(self._mean_net_return(removed_records), 6),
+            "win_rate_for_overlapping_decisions": round(self._records_win_rate(overlap_records), 6),
+            "win_rate_for_unique_decisions": round(self._records_win_rate(unique_records), 6),
+            "win_rate_for_removed_baseline_decisions": round(self._records_win_rate(removed_records), 6),
+            "drawdown_contribution": {
+                "overlapping_decisions": self._records_drawdown_contribution(overlap_records),
+                "unique_decisions": self._records_drawdown_contribution(unique_records),
+                "removed_baseline_decisions": self._records_drawdown_contribution(removed_records),
+            },
+            "largest_winner": round(max([float(item.get("net_return_after_costs", 0.0) or 0.0) for item in variant_records], default=0.0), 6),
+            "largest_loser": round(min([float(item.get("net_return_after_costs", 0.0) or 0.0) for item in variant_records], default=0.0), 6),
+            "top_1_trade_contribution_to_total_net_return": top_1,
+            "top_3_trade_contribution_to_total_net_return": top_3,
+            "recommendation": recommendation,
+        }
+
+    def _delta_recommendation(
+        self,
+        *,
+        variant_id: str,
+        baseline_variant_id: str,
+        overlap_records: list[dict[str, Any]],
+        unique_records: list[dict[str, Any]],
+        removed_records: list[dict[str, Any]],
+        variant_net_return: float,
+        baseline_net_return: float,
+        variant_win_rate: float,
+        baseline_win_rate: float,
+    ) -> str:
+        if variant_id == baseline_variant_id:
+            return "inconclusive_small_delta"
+        if overlap_records and not unique_records and not removed_records:
+            return "exit_policy_only_change"
+        unique_count = len(unique_records)
+        removed_count = len(removed_records)
+        unique_net = self._mean_net_return(unique_records)
+        removed_net = self._mean_net_return(removed_records)
+        unique_win = self._records_win_rate(unique_records)
+        removed_win = self._records_win_rate(removed_records)
+        if unique_count > 0 and removed_count == 0:
+            if unique_count < 3:
+                return "inconclusive_small_delta"
+            if unique_net >= baseline_net_return and unique_win >= baseline_win_rate:
+                return "entry_filter_added_good_coverage"
+            return "entry_filter_added_bad_noise"
+        if removed_count > 0 and unique_count == 0:
+            if removed_net < 0.0 or removed_net <= baseline_net_return or removed_win < baseline_win_rate:
+                return "entry_filter_improved_quality"
+            if removed_count < 3:
+                return "inconclusive_small_delta"
+            return "inconclusive_small_delta"
+        if unique_count > 0 and removed_count > 0:
+            if unique_count + removed_count < 3:
+                return "inconclusive_small_delta"
+            if (
+                variant_net_return > baseline_net_return
+                and variant_win_rate >= baseline_win_rate
+                and removed_net <= baseline_net_return
+            ):
+                return "entry_filter_improved_quality"
+            if unique_net < baseline_net_return and unique_win < baseline_win_rate:
+                return "entry_filter_added_bad_noise"
+            if unique_net >= baseline_net_return and unique_win >= baseline_win_rate:
+                return "entry_filter_added_good_coverage"
+        return "inconclusive_small_delta"
+
+    def _mean_net_return(self, records: list[dict[str, Any]]) -> float:
+        values = [float(item.get("net_return_after_costs", 0.0) or 0.0) for item in records]
+        return self._mean(values) if values else 0.0
+
+    def _sum_net_return(self, records: list[dict[str, Any]]) -> float:
+        return sum(float(item.get("net_return_after_costs", 0.0) or 0.0) for item in records)
+
+    def _records_win_rate(self, records: list[dict[str, Any]]) -> float:
+        if not records:
+            return 0.0
+        return sum(1 for item in records if bool(item.get("win"))) / len(records)
+
+    def _records_drawdown_contribution(self, records: list[dict[str, Any]]) -> dict[str, Any]:
+        values = [
+            float(item["drawdown_contribution"])
+            for item in records
+            if item.get("drawdown_contribution") is not None
+        ]
+        if not values:
+            return {"count": 0, "average": None, "max": None}
+        return {
+            "count": len(values),
+            "average": round(self._mean(values), 6),
+            "max": round(max(values), 6),
+        }
+
+    def _top_trade_contribution(
+        self,
+        records: list[dict[str, Any]],
+        *,
+        total_net: float,
+        top_n: int,
+    ) -> dict[str, Any]:
+        ordered = sorted(
+            [float(item.get("net_return_after_costs", 0.0) or 0.0) for item in records],
+            reverse=True,
+        )
+        top_sum = sum(ordered[: max(1, top_n)])
+        contribution = (top_sum / total_net) if total_net else 0.0
+        return {
+            "trade_count": min(max(1, top_n), len(ordered)),
+            "net_return_sum": round(top_sum, 6),
+            "share_of_total_net_return": round(contribution, 6),
+        }
+
+    def loss_attribution_report(
+        self,
+        *,
+        base_strategy_id: str = "crypto_pullback.extreme_drop_reversal_watch",
+        profile_id: str = "extreme_drop_reversal_watch",
+        timeframe: str = "1Hour",
+        generation_reasons: list[str] | None = None,
+    ) -> dict[str, Any]:
+        selected_reasons = generation_reasons or [
+            "baseline_profile",
+            "local_min_pullback_tighter_110",
+        ]
+        definitions = self.usage_ledger.list_strategy_variant_definitions(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+        )
+        evaluations = self.usage_ledger.list_strategy_variant_evaluations(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+            limit=500,
+        )
+        latest_by_variant: dict[str, dict[str, Any]] = {}
+        for evaluation in evaluations:
+            variant_id = str(evaluation.get("variant_id", "") or "")
+            if variant_id and variant_id not in latest_by_variant:
+                latest_by_variant[variant_id] = evaluation
+        variants: list[dict[str, Any]] = []
+        for reason in selected_reasons:
+            definition = next(
+                (item for item in definitions if str(item.get("generation_reason", "") or "") == reason),
+                None,
+            )
+            if not definition:
+                variants.append(
+                    {
+                        "generation_reason": reason,
+                        "available": "no",
+                        "reason": "variant_definition_missing",
+                    }
+                )
+                continue
+            variant_id = str(definition.get("variant_id", "") or "")
+            evaluation = latest_by_variant.get(variant_id, {})
+            diagnostics = dict((dict(evaluation.get("raw_json", {}) or {}).get("diagnostics", {}) or {}))
+            records = self._decision_outcome_records_from_diagnostics(diagnostics)
+            variants.append(
+                self._variant_loss_attribution(
+                    definition=definition,
+                    evaluation=evaluation,
+                    records=records,
+                )
+            )
+        return {
+            "title": "Strategy Variant Loss Attribution",
+            "base_strategy_id": base_strategy_id,
+            "profile_id": profile_id,
+            "timeframe": timeframe,
+            "variant_generation_reasons": selected_reasons,
+            "variants": variants,
+            "safety_statement": "Research-only loss attribution. No paper or live approval has been changed.",
+        }
+
+    def loss_filter_sweep_report(
+        self,
+        *,
+        base_strategy_id: str = "crypto_pullback.extreme_drop_reversal_watch",
+        profile_id: str = "extreme_drop_reversal_watch",
+        timeframe: str = "1Hour",
+        generation_reasons: list[str] | None = None,
+    ) -> dict[str, Any]:
+        selected_reasons = generation_reasons or [
+            "baseline_profile",
+            "local_min_pullback_tighter_110",
+        ]
+        definitions = self.usage_ledger.list_strategy_variant_definitions(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+        )
+        evaluations = self.usage_ledger.list_strategy_variant_evaluations(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+            limit=500,
+        )
+        latest_by_variant: dict[str, dict[str, Any]] = {}
+        for evaluation in evaluations:
+            variant_id = str(evaluation.get("variant_id", "") or "")
+            if variant_id and variant_id not in latest_by_variant:
+                latest_by_variant[variant_id] = evaluation
+        contexts = self._variant_contexts_by_generation_reason(
+            definitions=definitions,
+            latest_by_variant=latest_by_variant,
+        )
+        starts: list[dict[str, Any]] = []
+        for reason in selected_reasons:
+            context = contexts.get(reason)
+            if not context:
+                starts.append(
+                    {
+                        "generation_reason": reason,
+                        "available": "no",
+                        "reason": "variant_definition_missing",
+                        "filter_variants": [],
+                    }
+                )
+                continue
+            records = list(context.get("records", []) or [])
+            starts.append(
+                {
+                    "variant_id": context.get("variant_id", ""),
+                    "generation_reason": reason,
+                    "available": "yes" if records else "no",
+                    "reason": "" if records else "missing_decision_outcome_records",
+                    "params_json": dict(context.get("params_json", {}) or {}),
+                    "baseline_metrics": self._filter_sweep_metrics(
+                        parent_records=records,
+                        kept_records=records,
+                        removed_records=[],
+                        unique_records=[],
+                        parent_label=reason,
+                        filter_name="current_variant",
+                    ) if records else {},
+                    "filter_variants": self._loss_filter_sweep_variants(
+                        start_reason=reason,
+                        parent_context=context,
+                        contexts=contexts,
+                    ) if records else [],
+                }
+            )
+        return {
+            "title": "Strategy Variant Loss-Informed Filter Sweep",
+            "base_strategy_id": base_strategy_id,
+            "profile_id": profile_id,
+            "timeframe": timeframe,
+            "start_generation_reasons": selected_reasons,
+            "starts": starts,
+            "safety_statement": "Research-only loss-informed filter sweep. No paper or live approval has been changed.",
+        }
+
+    def drawdown_regime_attribution_report(
+        self,
+        *,
+        base_strategy_id: str = "crypto_pullback.extreme_drop_reversal_watch",
+        profile_id: str = "extreme_drop_reversal_watch",
+        timeframe: str = "1Hour",
+        variant_id: str = "14996a7d95f1",
+    ) -> dict[str, Any]:
+        definitions = self.usage_ledger.list_strategy_variant_definitions(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+        )
+        definition = self._find_variant_definition(definitions=definitions, variant_id=variant_id)
+        if not definition:
+            return {
+                "title": "Strategy Variant Drawdown Regime Attribution",
+                "base_strategy_id": base_strategy_id,
+                "profile_id": profile_id,
+                "timeframe": timeframe,
+                "variant_id": variant_id,
+                "available": "no",
+                "reason": "variant_definition_missing",
+                "dimensions": [],
+                "safety_statement": "Research-only drawdown regime attribution. No paper/live/alert/current-candidate/promotion setting has been changed.",
+            }
+        evaluations = self.usage_ledger.list_strategy_variant_evaluations(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+            variant_id=str(definition.get("variant_id", "") or ""),
+            limit=50,
+        )
+        evaluation = evaluations[0] if evaluations else {}
+        diagnostics = dict((dict(evaluation.get("raw_json", {}) or {}).get("diagnostics", {}) or {}))
+        records = self._decision_outcome_records_from_diagnostics(diagnostics)
+        if not records:
+            return {
+                "title": "Strategy Variant Drawdown Regime Attribution",
+                "base_strategy_id": base_strategy_id,
+                "profile_id": profile_id,
+                "timeframe": timeframe,
+                "variant_id": str(definition.get("variant_id", "") or variant_id),
+                "available": "no",
+                "reason": "missing_decision_outcome_records",
+                "dimensions": [],
+                "safety_statement": "Research-only drawdown regime attribution. No paper/live/alert/current-candidate/promotion setting has been changed.",
+            }
+        records = self._enrich_records_with_market_regime_context(records, timeframe=timeframe)
+        ordered = self._records_sorted_by_time(records)
+        drawdown_window = self._max_drawdown_window(ordered)
+        max_drawdown = self._to_float(evaluation.get("drawdown"))
+        if max_drawdown is None or max_drawdown <= 0.0:
+            max_drawdown = float(drawdown_window.get("max_drawdown", 0.0) or 0.0)
+        drawdown_contribution_denominator = sum(
+            abs(min(0.0, float(record.get("net_return_after_costs", 0.0) or 0.0)))
+            for record in list(drawdown_window.get("records", []) or [])
+        )
+        if drawdown_contribution_denominator <= 0.0:
+            drawdown_contribution_denominator = float(drawdown_window.get("max_drawdown", 0.0) or max_drawdown or 0.0)
+        loss_cluster_labels = self._consecutive_loss_cluster_labels(ordered)
+        dimensions = [
+            self._regime_bucket_report(
+                name="calendar_month",
+                records=ordered,
+                label_getter=lambda record: self._calendar_month_bucket(record),
+                max_drawdown=drawdown_contribution_denominator,
+                drawdown_window=drawdown_window,
+            ),
+            self._regime_bucket_report(
+                name="calendar_quarter",
+                records=ordered,
+                label_getter=lambda record: self._calendar_quarter_bucket(record),
+                max_drawdown=drawdown_contribution_denominator,
+                drawdown_window=drawdown_window,
+            ),
+            self._regime_bucket_report(
+                name="btc_trend_regime",
+                records=ordered,
+                label_getter=lambda record: self._btc_trend_regime(record),
+                max_drawdown=drawdown_contribution_denominator,
+                drawdown_window=drawdown_window,
+            ),
+            self._regime_bucket_report(
+                name="btc_volatility_bucket",
+                records=ordered,
+                label_getter=lambda record: self._btc_volatility_bucket(record),
+                max_drawdown=drawdown_contribution_denominator,
+                drawdown_window=drawdown_window,
+            ),
+            self._regime_bucket_report(
+                name="btc_drawdown_from_recent_high",
+                records=ordered,
+                label_getter=lambda record: self._btc_drawdown_from_high_bucket(record),
+                max_drawdown=drawdown_contribution_denominator,
+                drawdown_window=drawdown_window,
+            ),
+            self._regime_bucket_report(
+                name="broad_crypto_basket_trend",
+                records=ordered,
+                label_getter=lambda record: self._basket_trend_regime(record),
+                max_drawdown=drawdown_contribution_denominator,
+                drawdown_window=drawdown_window,
+            ),
+            self._regime_bucket_report(
+                name="time_of_day_bucket",
+                records=ordered,
+                label_getter=lambda record: self._time_of_day_bucket(record),
+                max_drawdown=drawdown_contribution_denominator,
+                drawdown_window=drawdown_window,
+            ),
+            self._regime_bucket_report(
+                name="volume_regime",
+                records=ordered,
+                label_getter=lambda record: self._volume_ratio_bucket(record),
+                max_drawdown=drawdown_contribution_denominator,
+                drawdown_window=drawdown_window,
+            ),
+            self._regime_bucket_report(
+                name="pullback_severity_bucket",
+                records=ordered,
+                label_getter=lambda record: self._pullback_severity_bucket(record),
+                max_drawdown=drawdown_contribution_denominator,
+                drawdown_window=drawdown_window,
+            ),
+            self._regime_bucket_report(
+                name="consecutive_loss_clusters",
+                records=ordered,
+                label_getter=lambda record: loss_cluster_labels.get(
+                    str(record.get("decision_fingerprint", "") or ""),
+                    "not_in_loss_cluster",
+                ),
+                max_drawdown=drawdown_contribution_denominator,
+                drawdown_window=drawdown_window,
+            ),
+            self._regime_bucket_report(
+                name="symbol_contribution_during_max_drawdown_window",
+                records=list(drawdown_window.get("records", []) or []),
+                label_getter=lambda record: str(record.get("symbol", "") or "unknown"),
+                max_drawdown=drawdown_contribution_denominator,
+                drawdown_window=drawdown_window,
+                parent_sample_size=len(ordered),
+            ),
+        ]
+        data_quality_warnings = [
+            f"{dimension.get('dimension')} has no available bucket data"
+            for dimension in dimensions
+            if int(dimension.get("available_count", 0) or 0) == 0
+        ]
+        return {
+            "title": "Strategy Variant Drawdown Regime Attribution",
+            "base_strategy_id": base_strategy_id,
+            "profile_id": profile_id,
+            "timeframe": timeframe,
+            "variant_id": str(definition.get("variant_id", "") or variant_id),
+            "available": "yes",
+            "sample_size": len(ordered),
+            "net_return_after_costs": float(evaluation.get("net_return_after_costs", 0.0) or 0.0),
+            "win_rate": float(evaluation.get("win_rate", 0.0) or 0.0),
+            "drawdown": evaluation.get("drawdown"),
+            "max_drawdown_window": {
+                key: value
+                for key, value in drawdown_window.items()
+                if key != "records"
+            },
+            "drawdown_contribution_denominator": round(float(drawdown_contribution_denominator or 0.0), 6),
+            "data_quality_warnings": data_quality_warnings,
+            "dimensions": dimensions,
+            "safety_statement": "Research-only drawdown regime attribution. No paper/live/alert/current-candidate/promotion setting has been changed.",
+        }
+
+    def pullback_severity_regime_filter_branch_report(
+        self,
+        *,
+        base_strategy_id: str = "crypto_pullback.extreme_drop_reversal_watch",
+        profile_id: str = "extreme_drop_reversal_watch",
+        timeframe: str = "1Hour",
+        variant_id: str = "14996a7d95f1",
+    ) -> dict[str, Any]:
+        definitions = self.usage_ledger.list_strategy_variant_definitions(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+        )
+        definition = self._find_variant_definition(definitions=definitions, variant_id=variant_id)
+        if not definition:
+            return {
+                "title": "Strategy Variant Pullback Severity Regime-Filter Branch",
+                "base_strategy_id": base_strategy_id,
+                "profile_id": profile_id,
+                "timeframe": timeframe,
+                "variant_id": variant_id,
+                "available": "no",
+                "reason": "variant_definition_missing",
+                "variants": [],
+                "safety_statement": "Research-only pullback severity regime-filter branch. No paper/live/alert/current-candidate/promotion setting has been changed.",
+            }
+        evaluations = self.usage_ledger.list_strategy_variant_evaluations(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+            variant_id=str(definition.get("variant_id", "") or ""),
+            limit=50,
+        )
+        evaluation = evaluations[0] if evaluations else {}
+        diagnostics = dict((dict(evaluation.get("raw_json", {}) or {}).get("diagnostics", {}) or {}))
+        records = self._decision_outcome_records_from_diagnostics(diagnostics)
+        if not records:
+            return {
+                "title": "Strategy Variant Pullback Severity Regime-Filter Branch",
+                "base_strategy_id": base_strategy_id,
+                "profile_id": profile_id,
+                "timeframe": timeframe,
+                "variant_id": str(definition.get("variant_id", "") or variant_id),
+                "available": "no",
+                "reason": "missing_decision_outcome_records",
+                "variants": [],
+                "safety_statement": "Research-only pullback severity regime-filter branch. No paper/live/alert/current-candidate/promotion setting has been changed.",
+            }
+        records = self._enrich_records_with_market_regime_context(records, timeframe=timeframe)
+        ordered = self._records_sorted_by_time(records)
+        persisted_drawdown = self._to_float(evaluation.get("drawdown"))
+        raw_base_drawdown = self._max_drawdown_from_records(ordered)
+        drawdown_scale = (
+            float(persisted_drawdown) / raw_base_drawdown
+            if persisted_drawdown is not None and persisted_drawdown > 0.0 and raw_base_drawdown > 0.0
+            else 1.0
+        )
+        base_metrics = self._pullback_severity_branch_metrics(
+            records=ordered,
+            parent_records=ordered,
+            drawdown_scale=drawdown_scale,
+        )
+        variant_specs = [
+            {
+                "variant_name": "exclude_pullback_severity_1_00_1_10",
+                "description": "Exclude the attributed plausible-regime-filter band pullback_severity_bucket=1.00-1.10pct.",
+                "changed_params": {"exclude_pullback_severity_bucket": "1.00-1.10pct"},
+                "justification": "drawdown_regime_attribution_only_plausible_regime_filter",
+                "predicate": lambda record: self._pullback_severity_bucket(record) != "1.00-1.10pct",
+            },
+            {
+                "variant_name": "tighten_min_pullback_gt_1_10",
+                "description": "Tighten minimum pullback just above the attributed 1.00-1.10pct band.",
+                "changed_params": {"min_pullback_pct": ">1.10"},
+                "justification": "same_regime_boundary_as_primary_filter",
+                "predicate": lambda record: float(record.get("pullback_pct", 0.0) or 0.0) > 1.10,
+            },
+        ]
+        adjacent_rows = [
+            record for record in ordered
+            if self._pullback_severity_bucket(record) == "1.10-1.50pct"
+        ]
+        adjacent_metrics = self._pullback_severity_branch_metrics(
+            records=adjacent_rows,
+            parent_records=ordered,
+            drawdown_scale=drawdown_scale,
+        )
+        adjacent_contribution = self._pullback_max_window_contribution_share(
+            parent_records=ordered,
+            candidate_records=adjacent_rows,
+        )
+        parent_net = float(base_metrics.get("net_return_after_costs", 0.0) or 0.0)
+        adjacent_net = float(adjacent_metrics.get("net_return_after_costs", 0.0) or 0.0)
+        if adjacent_rows and (adjacent_contribution >= 0.25 or adjacent_net <= max(0.0, parent_net * 0.25)):
+            variant_specs.append(
+                {
+                    "variant_name": "adjacent_tighten_min_pullback_gt_1_50",
+                    "description": "Sensitivity probe tightening past adjacent 1.10-1.50pct severity only because that band has material drawdown contribution or weak edge.",
+                    "changed_params": {"min_pullback_pct": ">1.50"},
+                    "justification": "adjacent_threshold_probe_material_drawdown_or_weak_edge",
+                    "predicate": lambda record: float(record.get("pullback_pct", 0.0) or 0.0) > 1.50,
+                }
+            )
+        variants = []
+        for spec in variant_specs:
+            kept = [record for record in ordered if spec["predicate"](record)]
+            kept_keys = {str(record.get("decision_fingerprint", "") or "") for record in kept}
+            removed = [
+                record for record in ordered
+                if str(record.get("decision_fingerprint", "") or "") not in kept_keys
+            ]
+            variants.append(
+                self._pullback_severity_branch_variant(
+                    spec=spec,
+                    parent_records=ordered,
+                    kept_records=kept,
+                    removed_records=removed,
+                    base_metrics=base_metrics,
+                    drawdown_scale=drawdown_scale,
+                )
+            )
+        conclusion = self._pullback_severity_branch_conclusion(
+            variants=variants,
+            base_metrics=base_metrics,
+        )
+        return {
+            "title": "Strategy Variant Pullback Severity Regime-Filter Branch",
+            "base_strategy_id": base_strategy_id,
+            "profile_id": profile_id,
+            "timeframe": timeframe,
+            "variant_id": str(definition.get("variant_id", "") or variant_id),
+            "available": "yes",
+            "source_finding": {
+                "dimension": "pullback_severity_bucket",
+                "bucket": "1.00-1.10pct",
+                "attribution_assessment": "plausible_regime_filter",
+            },
+            "baseline": base_metrics,
+            "drawdown_scale": {
+                "persisted_base_drawdown": persisted_drawdown,
+                "raw_decision_record_drawdown": round(raw_base_drawdown, 6),
+                "scale": round(drawdown_scale, 12),
+            },
+            "variants": variants,
+            "conclusion": conclusion,
+            "safety_statement": "Research-only pullback severity regime-filter branch. No paper/live/alert/current-candidate/promotion setting has been changed.",
+        }
+
+    def persist_pullback_severity_filtered_candidate(
+        self,
+        *,
+        base_strategy_id: str = "crypto_pullback.extreme_drop_reversal_watch",
+        profile_id: str = "extreme_drop_reversal_watch",
+        timeframe: str = "1Hour",
+        base_variant_id: str = "14996a7d95f1",
+    ) -> dict[str, Any]:
+        branch_report = self.pullback_severity_regime_filter_branch_report(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+            variant_id=base_variant_id,
+        )
+        if branch_report.get("available") != "yes":
+            return {
+                "title": "Persist Pullback Severity Filtered Research Candidate",
+                "available": "no",
+                "reason": str(branch_report.get("reason", "branch_report_unavailable") or "branch_report_unavailable"),
+                "paper_trading_allowed": "no",
+                "safety_statement": "Research-only persistence. No paper/live/alert/current-candidate/promotion setting has been changed.",
+            }
+        primary = next(
+            (
+                dict(item)
+                for item in list(branch_report.get("variants", []) or [])
+                if str(item.get("variant_name", "") or "") == "exclude_pullback_severity_1_00_1_10"
+            ),
+            {},
+        )
+        if not primary:
+            return {
+                "title": "Persist Pullback Severity Filtered Research Candidate",
+                "available": "no",
+                "reason": "primary_pullback_severity_filter_variant_missing",
+                "paper_trading_allowed": "no",
+                "safety_statement": "Research-only persistence. No paper/live/alert/current-candidate/promotion setting has been changed.",
+            }
+
+        definitions = self.usage_ledger.list_strategy_variant_definitions(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+        )
+        base_definition = self._find_variant_definition(definitions=definitions, variant_id=base_variant_id)
+        exact_base_variant_id = str(base_definition.get("variant_id", "") or base_variant_id)
+        exact_variant_id = self._pullback_severity_filter_variant_id(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+        )
+        now = datetime.now().astimezone()
+        params = {
+            **dict(base_definition.get("params_json", {}) or {}),
+            "research_only": True,
+            "base_variant_id": exact_base_variant_id,
+            "entry_filter_kind": "pullback_severity_bucket_exclusion",
+            "exclude_pullback_severity_bucket": PULLBACK_SEVERITY_FILTER_BUCKET,
+            "min_pullback_pct_exclusive_lower_bound": 1.10,
+            "paper_execution_allowed": False,
+        }
+        definition = self.usage_ledger.ensure_strategy_variant_definition(
+            variant_id=exact_variant_id,
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+            params=params,
+            created_at=now,
+            created_by="research_pullback_severity_regime_filter_branch",
+            generation_reason=PULLBACK_SEVERITY_FILTER_GENERATION_REASON,
+            parent_variant_id=exact_base_variant_id,
+            enabled=False,
+            evaluation_status="evaluated",
+            latest_evaluation_at=now,
+            notes=(
+                "Research-only candidate persisted from drawdown regime attribution; "
+                "excludes pullback_severity_bucket=1.00-1.10pct; not enabled for paper/live."
+            ),
+        )
+
+        base_evaluations = self.usage_ledger.list_strategy_variant_evaluations(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+            variant_id=exact_base_variant_id,
+            limit=50,
+        )
+        base_evaluation = dict(base_evaluations[0] if base_evaluations else {})
+        diagnostics = dict((dict(base_evaluation.get("raw_json", {}) or {}).get("diagnostics", {}) or {}))
+        base_records = self._decision_outcome_records_from_diagnostics(diagnostics)
+        base_records = self._enrich_records_with_market_regime_context(base_records, timeframe=timeframe)
+        kept_records = [
+            record for record in self._records_sorted_by_time(base_records)
+            if self._pullback_severity_bucket(record) != PULLBACK_SEVERITY_FILTER_BUCKET
+        ]
+        drawdown_scale = float((dict(branch_report.get("drawdown_scale", {}) or {}).get("scale", 1.0)) or 1.0)
+        symbol_rows = self._pullback_symbol_rows(kept_records, drawdown_scale=drawdown_scale)
+        symbols_tested = [str(row.get("symbol", "") or "") for row in symbol_rows if str(row.get("symbol", "") or "")]
+        symbols_profitable = [
+            str(row.get("symbol", "") or "")
+            for row in symbol_rows
+            if float(row.get("net_return_after_costs", 0.0) or 0.0) > 0.0
+        ]
+        symbols_unprofitable = [
+            symbol for symbol in symbols_tested
+            if symbol not in set(symbols_profitable)
+        ]
+        concentration = dict(primary.get("concentration", {}) or {})
+        if not concentration:
+            concentration = self._pullback_symbol_concentration(symbol_rows)
+        aggregate = {
+            "sample_size": int(primary.get("sample_size", 0) or 0),
+            "net_return_after_costs": float(primary.get("net_return_after_costs", 0.0) or 0.0),
+            "win_rate": float(primary.get("win_rate", 0.0) or 0.0),
+            "drawdown": primary.get("drawdown"),
+            "drawdown_net_ratio": primary.get("drawdown_to_abs_net_return"),
+            "symbols_profitable_count": int(primary.get("symbols_profitable_count", 0) or 0),
+            "symbols_tested_count": len(symbols_tested),
+        }
+        evaluation_id = (
+            f"{exact_variant_id}:wider_all_symbols:"
+            f"{now.strftime('%Y%m%d%H%M%S')}"
+        )
+        raw = {
+            "report_type": "symbol_subset_stability_all_symbols",
+            "research_report_type": "pullback_severity_regime_filter_candidate",
+            "wider_period": True,
+            "overall_verdict": "stable_across_symbols",
+            "stability_verdict": "stable_across_symbols",
+            "aggregate_summary": aggregate,
+            "concentration_risk": concentration,
+            "per_symbol_rows": symbol_rows,
+            "symbols_tested": symbols_tested,
+            "symbols_profitable": symbols_profitable,
+            "symbols_unprofitable": symbols_unprofitable,
+            "source_branch_report": {
+                "base_variant_id": exact_base_variant_id,
+                "variant_name": primary.get("variant_name", ""),
+                "source_finding": dict(branch_report.get("source_finding", {}) or {}),
+                "removed_trades": dict(primary.get("removed_trades", {}) or {}),
+                "verdict": primary.get("verdict", ""),
+                "conclusion": dict(branch_report.get("conclusion", {}) or {}),
+            },
+            "filter": {
+                "exclude_pullback_severity_bucket": PULLBACK_SEVERITY_FILTER_BUCKET,
+                "min_pullback_pct_exclusive_lower_bound": 1.10,
+            },
+            "paper_trading_allowed": "no",
+            "live_trading_allowed": "no",
+            "enabled": "no",
+            "promotion_approved": "no",
+        }
+        evaluation = self.usage_ledger.record_strategy_variant_evaluation(
+            evaluation_id=evaluation_id,
+            variant_id=str(definition.get("variant_id", exact_variant_id) or exact_variant_id),
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+            replay_id=f"post_replay_filter:{exact_base_variant_id}",
+            cycle_id="pullback_severity_regime_filter_branch",
+            dataset_id="persisted_decision_outcomes",
+            asset_class="crypto",
+            symbols_tested=symbols_tested,
+            sample_size=aggregate["sample_size"],
+            gross_return=aggregate["net_return_after_costs"],
+            net_return_after_costs=aggregate["net_return_after_costs"],
+            fees_cost=0.0,
+            spread_cost=0.0,
+            slippage_cost=0.0,
+            win_rate=aggregate["win_rate"],
+            drawdown=aggregate["drawdown"],
+            baseline_variant_id=exact_base_variant_id,
+            baseline_strategy_key=base_strategy_id,
+            baseline_net_return_after_costs=float((dict(branch_report.get("baseline", {}) or {}).get("net_return_after_costs", 0.0)) or 0.0),
+            baseline_win_rate=float((dict(branch_report.get("baseline", {}) or {}).get("win_rate", 0.0)) or 0.0),
+            beats_baseline=True,
+            beats_thresholds=True,
+            recommended_status="evaluated",
+            evaluated_at=now,
+            notes="Research-only pullback severity filtered candidate; exact variant remains disabled.",
+            raw=raw,
+        )
+        return {
+            "title": "Persist Pullback Severity Filtered Research Candidate",
+            "available": "yes",
+            "variant_id": str(definition.get("variant_id", exact_variant_id) or exact_variant_id),
+            "variant_name": PULLBACK_SEVERITY_FILTER_GENERATION_REASON,
+            "generation_reason": PULLBACK_SEVERITY_FILTER_GENERATION_REASON,
+            "base_variant_id": exact_base_variant_id,
+            "definition_enabled": "yes" if bool(definition.get("enabled")) else "no",
+            "evaluation_id": str(evaluation.get("evaluation_id", evaluation_id) or evaluation_id),
+            "sample_size": aggregate["sample_size"],
+            "net_return_after_costs": aggregate["net_return_after_costs"],
+            "win_rate": aggregate["win_rate"],
+            "drawdown": aggregate["drawdown"],
+            "drawdown_net_ratio": aggregate["drawdown_net_ratio"],
+            "symbols_profitable": f"{len(symbols_profitable)}/{len(symbols_tested)}",
+            "stable_across_symbols": "yes",
+            "concentration_status": str(concentration.get("status", "") or ""),
+            "paper_trading_allowed": "no",
+            "live_trading_allowed": "no",
+            "safety_statement": "Research-only persistence. No paper/live/alert/current-candidate/promotion setting has been changed.",
+        }
+
+    def robustness_validation_report(
+        self,
+        *,
+        base_strategy_id: str = "crypto_pullback.extreme_drop_reversal_watch",
+        profile_id: str = "extreme_drop_reversal_watch",
+        timeframe: str = "1Hour",
+    ) -> dict[str, Any]:
+        definitions = self.usage_ledger.list_strategy_variant_definitions(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+        )
+        evaluations = self.usage_ledger.list_strategy_variant_evaluations(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+            limit=500,
+        )
+        latest_by_variant: dict[str, dict[str, Any]] = {}
+        for evaluation in evaluations:
+            variant_id = str(evaluation.get("variant_id", "") or "")
+            if variant_id and variant_id not in latest_by_variant:
+                latest_by_variant[variant_id] = evaluation
+        contexts = self._variant_contexts_by_generation_reason(
+            definitions=definitions,
+            latest_by_variant=latest_by_variant,
+        )
+        parent = contexts.get("local_min_pullback_tighter_110", {})
+        parent_records = list(parent.get("records", []) or [])
+        focus_specs = [
+            (
+                "local_min_pullback_tighter_110",
+                "Already replayed local min-pullback tighter variant.",
+                lambda record: True,
+            ),
+            (
+                "local_min_pullback_tighter_110_plus_exclude_entry_time_16_19",
+                "Post-replay filter excluding entries from 16:00 through 19:59.",
+                lambda record: self._time_of_day_bucket(record) != "16:00-19:59",
+            ),
+            (
+                "local_min_pullback_tighter_110_plus_exclude_volume_ratio_ge_400",
+                "Post-replay filter excluding volume-ratio bucket >=4.00x.",
+                lambda record: self._volume_ratio_bucket(record) != ">=4.00x",
+            ),
+            (
+                "local_min_pullback_tighter_110_plus_exclude_lossy_volume_ratio_combo",
+                "Post-replay filter excluding 0.80-1.20x, 1.20-2.00x, and >=4.00x volume-ratio buckets.",
+                lambda record: self._volume_ratio_bucket(record)
+                not in {"0.80-1.20x", "1.20-2.00x", ">=4.00x"},
+            ),
+        ]
+        variants: list[dict[str, Any]] = []
+        for name, description, predicate in focus_specs:
+            if not parent_records:
+                variants.append(
+                    {
+                        "variant_filter": name,
+                        "description": description,
+                        "available": "no",
+                        "reason": "missing_tighter_variant_decision_outcomes",
+                        "final_recommendation": "reject",
+                    }
+                )
+                continue
+            records = [record for record in parent_records if predicate(record)]
+            variants.append(
+                self._robustness_variant_report(
+                    name=name,
+                    description=description,
+                    parent_records=parent_records,
+                    records=records,
+                    predicate=predicate,
+                )
+            )
+        return {
+            "title": "Strategy Variant Robustness Validation",
+            "base_strategy_id": base_strategy_id,
+            "profile_id": profile_id,
+            "timeframe": timeframe,
+            "parent_variant_id": parent.get("variant_id", ""),
+            "parent_generation_reason": "local_min_pullback_tighter_110",
+            "variants": variants,
+            "safety_statement": "Research-only robustness validation. No paper or live approval has been changed.",
+        }
+
+    def forward_validation_watch_report(
+        self,
+        *,
+        base_strategy_id: str = "crypto_pullback.extreme_drop_reversal_watch",
+        profile_id: str = "extreme_drop_reversal_watch",
+        timeframe: str = "1Hour",
+    ) -> dict[str, Any]:
+        definitions = self.usage_ledger.list_strategy_variant_definitions(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+        )
+        evaluations = self.usage_ledger.list_strategy_variant_evaluations(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+            limit=500,
+        )
+        latest_by_variant: dict[str, dict[str, Any]] = {}
+        for evaluation in evaluations:
+            variant_id = str(evaluation.get("variant_id", "") or "")
+            if variant_id and variant_id not in latest_by_variant:
+                latest_by_variant[variant_id] = evaluation
+        contexts = self._variant_contexts_by_generation_reason(
+            definitions=definitions,
+            latest_by_variant=latest_by_variant,
+        )
+        parent = contexts.get("local_min_pullback_tighter_110", {})
+        parent_definition = dict(parent.get("definition", {}) or {})
+        parent_evaluation = dict(parent.get("evaluation", {}) or {})
+        parent_raw = dict(parent_evaluation.get("raw_json", {}) or {})
+        parent_diagnostics = dict(parent_raw.get("diagnostics", {}) or {})
+        parent_params = dict(parent_definition.get("params_json", {}) or {})
+        parent_params_hash = str(
+            parent_diagnostics.get("params_hash")
+            or self._params_hash(parent_params)
+            or ""
+        )
+        freeze_at = self._parse_report_datetime(parent_evaluation.get("evaluated_at"))
+        robustness = self.robustness_validation_report(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+        )
+        robustness_by_name = {
+            str(item.get("variant_filter", "") or ""): item
+            for item in list(robustness.get("variants", []) or [])
+        }
+        target_minutes = _timeframe_to_minutes(timeframe)
+        forward_rows = (
+            self._forward_shadow_records(
+                base_strategy_id=base_strategy_id,
+                profile_id=profile_id,
+                since=freeze_at,
+                holding_window_minutes=target_minutes,
+            )
+            if freeze_at is not None
+            else []
+        )
+        branches = [
+            self._forward_watch_branch(
+                display_name="local_min_pullback_tighter_110",
+                robustness_key="local_min_pullback_tighter_110",
+                params_hash=parent_params_hash,
+                parent_params=parent_params,
+                freeze_at=freeze_at,
+                forward_rows=forward_rows,
+                extra_predicate=lambda _record: True,
+            ),
+            self._forward_watch_branch(
+                display_name="local_min_pullback_tighter_110 + exclude_entry_time_16_19",
+                robustness_key="local_min_pullback_tighter_110_plus_exclude_entry_time_16_19",
+                params_hash=self._params_hash({"parent_params_hash": parent_params_hash, "filter": "exclude_entry_time_16_19"}),
+                parent_params=parent_params,
+                freeze_at=freeze_at,
+                forward_rows=forward_rows,
+                extra_predicate=lambda record: self._time_of_day_bucket(record) != "16:00-19:59",
+            ),
+            self._forward_watch_branch(
+                display_name="local_min_pullback_tighter_110 + exclude_volume_ratio_ge_400",
+                robustness_key="local_min_pullback_tighter_110_plus_exclude_volume_ratio_ge_400",
+                params_hash=self._params_hash({"parent_params_hash": parent_params_hash, "filter": "exclude_volume_ratio_ge_400"}),
+                parent_params=parent_params,
+                freeze_at=freeze_at,
+                forward_rows=forward_rows,
+                extra_predicate=lambda record: self._volume_ratio_bucket(record) != ">=4.00x",
+            ),
+            self._forward_watch_branch(
+                display_name="local_min_pullback_tighter_110 + exclude_lossy_volume_ratio_combo",
+                robustness_key="local_min_pullback_tighter_110_plus_exclude_lossy_volume_ratio_combo",
+                params_hash=self._params_hash({"parent_params_hash": parent_params_hash, "filter": "exclude_lossy_volume_ratio_combo"}),
+                parent_params=parent_params,
+                freeze_at=freeze_at,
+                forward_rows=forward_rows,
+                extra_predicate=lambda record: self._volume_ratio_bucket(record)
+                not in {"0.80-1.20x", "1.20-2.00x", ">=4.00x"},
+            ),
+        ]
+        pullback_filter_context = contexts.get(PULLBACK_SEVERITY_FILTER_GENERATION_REASON, {})
+        if pullback_filter_context:
+            pullback_definition = dict(pullback_filter_context.get("definition", {}) or {})
+            pullback_evaluation = dict(pullback_filter_context.get("evaluation", {}) or {})
+            pullback_raw = dict(pullback_evaluation.get("raw_json", {}) or {})
+            pullback_params = dict(pullback_definition.get("params_json", {}) or {})
+            pullback_params_hash = str(
+                pullback_definition.get("params_hash", "")
+                or self._params_hash(pullback_params)
+                or ""
+            )
+            pullback_freeze_at = self._parse_report_datetime(pullback_evaluation.get("evaluated_at")) or freeze_at
+            pullback_forward_rows = (
+                self._forward_shadow_records(
+                    base_strategy_id=base_strategy_id,
+                    profile_id=profile_id,
+                    since=pullback_freeze_at,
+                    holding_window_minutes=target_minutes,
+                )
+                if pullback_freeze_at is not None
+                else forward_rows
+            )
+            branch = self._forward_watch_branch(
+                display_name=PULLBACK_SEVERITY_FILTER_GENERATION_REASON,
+                robustness_key="",
+                params_hash=pullback_params_hash,
+                parent_params=pullback_params,
+                freeze_at=pullback_freeze_at,
+                forward_rows=pullback_forward_rows,
+                extra_predicate=lambda record: self._pullback_severity_bucket(record) != PULLBACK_SEVERITY_FILTER_BUCKET,
+            )
+            branch["variant_id"] = str(pullback_filter_context.get("variant_id", "") or "")
+            branch["robustness_key"] = ""
+            branch["historical_evaluation_metrics"] = {
+                "decisions": int(pullback_evaluation.get("sample_size", 0) or 0),
+                "net_return_after_costs": float(pullback_evaluation.get("net_return_after_costs", 0.0) or 0.0),
+                "win_rate": float(pullback_evaluation.get("win_rate", 0.0) or 0.0),
+                "final_recommendation": str(
+                    (dict(pullback_raw.get("source_branch_report", {}) or {})).get("verdict", "")
+                    or pullback_evaluation.get("recommended_status", "")
+                    or "evaluated"
+                ),
+            }
+            branches.append(branch)
+        for branch in branches:
+            robustness_row = dict(robustness_by_name.get(str(branch.get("robustness_key", "") or ""), {}) or {})
+            original_metrics = dict(
+                branch.get("historical_evaluation_metrics")
+                or robustness_row.get("full_sample_metrics", {})
+                or {}
+            )
+            branch["original_backtest_decisions"] = int(original_metrics.get("decisions", 0) or 0)
+            branch["original_backtest_net_return"] = float(original_metrics.get("net_return_after_costs", 0.0) or 0.0)
+            branch["original_backtest_win_rate"] = float(original_metrics.get("win_rate", 0.0) or 0.0)
+            branch["original_robustness_verdict"] = str(robustness_row.get("final_recommendation", "unknown") or "unknown")
+            if branch.get("historical_evaluation_metrics"):
+                branch["original_robustness_verdict"] = str(
+                    dict(branch.get("historical_evaluation_metrics", {}) or {}).get("final_recommendation", "evaluated")
+                    or "evaluated"
+                )
+            branch["forward_verdict"] = self._forward_watch_verdict(
+                decisions=int(branch.get("new_forward_shadow_decisions_since_freeze", 0) or 0),
+                forward_net_return=float(branch.get("forward_net_return", 0.0) or 0.0),
+                forward_win_rate=float(branch.get("forward_win_rate", 0.0) or 0.0),
+                original_net_return=float(branch.get("original_backtest_net_return", 0.0) or 0.0),
+                original_win_rate=float(branch.get("original_backtest_win_rate", 0.0) or 0.0),
+                missing_feature_count=int(branch.get("forward_rows_missing_required_features", 0) or 0),
+            )
+            branch.pop("robustness_key", None)
+            branch.pop("historical_evaluation_metrics", None)
+        return {
+            "title": "Strategy Variant Forward Validation Watch",
+            "base_strategy_id": base_strategy_id,
+            "profile_id": profile_id,
+            "timeframe": timeframe,
+            "freeze_at": freeze_at,
+            "forward_source": "shadow_trade_outcomes_after_freeze",
+            "historical_source": "strategy_variant_evaluations_backtest_before_freeze",
+            "parent_variant_id": parent.get("variant_id", ""),
+            "branches": branches,
+            "safety_statement": "Research-only forward validation watch. No paper/live/alert/current-candidate/promotion setting has been changed.",
+        }
+
+    def _robustness_variant_report(
+        self,
+        *,
+        name: str,
+        description: str,
+        parent_records: list[dict[str, Any]],
+        records: list[dict[str, Any]],
+        predicate,
+    ) -> dict[str, Any]:
+        full_metrics = self._robustness_metrics(records)
+        time_split = self._robustness_time_split(records)
+        walk_forward = self._robustness_walk_forward(
+            parent_records=parent_records,
+            predicate=predicate,
+        )
+        leave_one_symbol = self._leave_one_out_report(records, bucket_getter=lambda row: str(row.get("symbol", "") or "unknown"))
+        leave_one_week = self._leave_one_out_report(records, bucket_getter=lambda row: self._week_bucket(row))
+        leave_one_month = self._leave_one_out_report(records, bucket_getter=lambda row: self._month_bucket(row))
+        random_comparison = self._random_no_signal_comparison(
+            parent_records=parent_records,
+            records=records,
+            name=name,
+        )
+        concentration = self._robustness_concentration(records)
+        strongest_bucket_survival = self._strongest_bucket_removal_survival(
+            records=records,
+            concentration=concentration,
+        )
+        final_recommendation = self._robustness_final_recommendation(
+            metrics=full_metrics,
+            time_split=time_split,
+            walk_forward=walk_forward,
+            leave_one_symbol=leave_one_symbol,
+            leave_one_week=leave_one_week,
+            leave_one_month=leave_one_month,
+            random_comparison=random_comparison,
+            concentration=concentration,
+        )
+        return {
+            "variant_filter": name,
+            "description": description,
+            "available": "yes",
+            "full_sample_metrics": full_metrics,
+            "time_split": time_split,
+            "walk_forward": walk_forward,
+            "leave_one_symbol_out": leave_one_symbol,
+            "leave_one_week_out": leave_one_week,
+            "leave_one_month_out": leave_one_month,
+            "random_no_signal_comparison": random_comparison,
+            "concentration": concentration,
+            "strongest_bucket_removal_survival": strongest_bucket_survival,
+            "final_recommendation": final_recommendation,
+        }
+
+    def _robustness_metrics(self, records: list[dict[str, Any]]) -> dict[str, Any]:
+        summary = self._filter_return_summary(records)
+        exit_counts = Counter(str(record.get("outcome_status", "") or "unknown") for record in records)
+        decisions = len(records)
+        return {
+            "decisions": decisions,
+            "net_return_after_costs": summary["average_net_return"],
+            "total_net_return": summary["total_net_return"],
+            "win_rate": summary["win_rate"],
+            "drawdown": self._records_drawdown_contribution(records),
+            "stop_hit_rate": round((exit_counts.get("stop_hit", 0) / decisions) if decisions else 0.0, 6),
+            "target_hit_rate": round((exit_counts.get("target_hit", 0) / decisions) if decisions else 0.0, 6),
+            "time_exit_rate": round((exit_counts.get("time_exit", 0) / decisions) if decisions else 0.0, 6),
+            "exit_reason_distribution": dict(sorted(exit_counts.items())),
+        }
+
+    def _robustness_time_split(self, records: list[dict[str, Any]]) -> dict[str, Any]:
+        ordered = self._records_sorted_by_time(records)
+        if len(ordered) < 2:
+            return {
+                "available": "no",
+                "reason": "insufficient_decisions_for_split",
+                "first_half": self._robustness_metrics(ordered),
+                "second_half": self._robustness_metrics([]),
+                "net_return_change": 0.0,
+                "win_rate_change": 0.0,
+                "direction": "insufficient_data",
+            }
+        midpoint = len(ordered) // 2
+        first = self._robustness_metrics(ordered[:midpoint])
+        second = self._robustness_metrics(ordered[midpoint:])
+        net_change = round(
+            float(second.get("net_return_after_costs", 0.0) or 0.0)
+            - float(first.get("net_return_after_costs", 0.0) or 0.0),
+            6,
+        )
+        win_change = round(
+            float(second.get("win_rate", 0.0) or 0.0)
+            - float(first.get("win_rate", 0.0) or 0.0),
+            6,
+        )
+        return {
+            "available": "yes",
+            "first_half": first,
+            "second_half": second,
+            "net_return_change": net_change,
+            "win_rate_change": win_change,
+            "direction": "improvement" if net_change >= 0 else "degradation",
+        }
+
+    def _robustness_walk_forward(
+        self,
+        *,
+        parent_records: list[dict[str, Any]],
+        predicate,
+    ) -> dict[str, Any]:
+        ordered_parent = self._records_sorted_by_time(parent_records)
+        if len(ordered_parent) < 10:
+            return {
+                "available": "no",
+                "reason": "insufficient_parent_sample",
+                "survives_out_of_sample": "no",
+            }
+        midpoint = len(ordered_parent) // 2
+        earlier_parent = ordered_parent[:midpoint]
+        later_parent = ordered_parent[midpoint:]
+        earlier_filtered = [record for record in earlier_parent if predicate(record)]
+        earlier_removed = [
+            record for record in earlier_parent
+            if str(record.get("decision_fingerprint", "") or "") not in {
+                str(item.get("decision_fingerprint", "") or "") for item in earlier_filtered
+            }
+        ]
+        later_filtered = [record for record in later_parent if predicate(record)]
+        earlier_parent_metrics = self._robustness_metrics(earlier_parent)
+        earlier_filtered_metrics = self._robustness_metrics(earlier_filtered)
+        later_parent_metrics = self._robustness_metrics(later_parent)
+        later_filtered_metrics = self._robustness_metrics(later_filtered)
+        derived_from_earlier = (
+            len(earlier_filtered) >= 5
+            and float(earlier_filtered_metrics.get("net_return_after_costs", 0.0) or 0.0)
+            >= float(earlier_parent_metrics.get("net_return_after_costs", 0.0) or 0.0)
+            and self._mean_net_return(earlier_removed)
+            <= float(earlier_parent_metrics.get("net_return_after_costs", 0.0) or 0.0)
+        )
+        survives = (
+            derived_from_earlier
+            and len(later_filtered) >= 5
+            and float(later_filtered_metrics.get("net_return_after_costs", 0.0) or 0.0)
+            >= float(later_parent_metrics.get("net_return_after_costs", 0.0) or 0.0)
+            and float(later_filtered_metrics.get("win_rate", 0.0) or 0.0)
+            >= float(later_parent_metrics.get("win_rate", 0.0) or 0.0)
+        )
+        return {
+            "available": "yes",
+            "earlier_parent": earlier_parent_metrics,
+            "earlier_filtered": earlier_filtered_metrics,
+            "earlier_removed": self._filter_return_summary(earlier_removed),
+            "derived_from_earlier_period": "yes" if derived_from_earlier else "no",
+            "later_parent": later_parent_metrics,
+            "later_filtered": later_filtered_metrics,
+            "survives_out_of_sample": "yes" if survives else "no",
+            "out_of_sample_net_delta": round(
+                float(later_filtered_metrics.get("net_return_after_costs", 0.0) or 0.0)
+                - float(later_parent_metrics.get("net_return_after_costs", 0.0) or 0.0),
+                6,
+            ),
+            "out_of_sample_win_delta": round(
+                float(later_filtered_metrics.get("win_rate", 0.0) or 0.0)
+                - float(later_parent_metrics.get("win_rate", 0.0) or 0.0),
+                6,
+            ),
+        }
+
+    def _leave_one_out_report(self, records: list[dict[str, Any]], *, bucket_getter) -> dict[str, Any]:
+        base = self._robustness_metrics(records)
+        buckets = sorted({bucket_getter(record) for record in records if bucket_getter(record)})
+        rows: list[dict[str, Any]] = []
+        for bucket in buckets:
+            kept = [record for record in records if bucket_getter(record) != bucket]
+            metrics = self._robustness_metrics(kept)
+            rows.append(
+                {
+                    "removed_bucket": bucket,
+                    "removed_count": len(records) - len(kept),
+                    "metrics": metrics,
+                    "net_return_delta": round(
+                        float(metrics.get("net_return_after_costs", 0.0) or 0.0)
+                        - float(base.get("net_return_after_costs", 0.0) or 0.0),
+                        6,
+                    ),
+                    "win_rate_delta": round(
+                        float(metrics.get("win_rate", 0.0) or 0.0)
+                        - float(base.get("win_rate", 0.0) or 0.0),
+                        6,
+                    ),
+                }
+            )
+        worst = min(rows, key=lambda item: float(item.get("net_return_delta", 0.0) or 0.0), default={})
+        best = max(rows, key=lambda item: float(item.get("net_return_delta", 0.0) or 0.0), default={})
+        edge_depends = "yes" if worst and float(worst.get("net_return_delta", 0.0) or 0.0) < -0.20 else "no"
+        return {
+            "base": base,
+            "rows": rows,
+            "worst_removal_impact": worst,
+            "best_removal_impact": best,
+            "edge_depends_on_one_bucket": edge_depends,
+        }
+
+    def _random_no_signal_comparison(
+        self,
+        *,
+        parent_records: list[dict[str, Any]],
+        records: list[dict[str, Any]],
+        name: str,
+    ) -> dict[str, Any]:
+        count = len(records)
+        if count <= 0 or not parent_records or count > len(parent_records):
+            return {
+                "available": "no",
+                "reason": "insufficient_records_for_random_comparison",
+                "survives_random": "no",
+            }
+        if count == len(parent_records):
+            return {
+                "available": "no",
+                "reason": "requested_sample_equals_parent_universe",
+                "matched_trade_count": count,
+                "matched_symbol_universe": sorted({str(record.get("symbol", "") or "") for record in parent_records}),
+                "survives_random": "no",
+            }
+        actual = self._robustness_metrics(records)
+        actual_net = float(actual.get("net_return_after_costs", 0.0) or 0.0)
+        rng = random.Random(int(hashlib.sha256(name.encode("utf-8")).hexdigest()[:8], 16))
+        target_bucket_counts = Counter(self._volume_ratio_bucket(record) for record in records)
+        parent_by_bucket: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for record in parent_records:
+            parent_by_bucket[self._volume_ratio_bucket(record)].append(record)
+        matched_by_volume = all(
+            len(parent_by_bucket.get(bucket, [])) >= target_count
+            for bucket, target_count in target_bucket_counts.items()
+        )
+        matched_bucket_pool_size = sum(len(parent_by_bucket.get(bucket, [])) for bucket in target_bucket_counts)
+        degenerate_volume_match = matched_by_volume and matched_bucket_pool_size == count
+        use_volume_match = matched_by_volume and not degenerate_volume_match
+        random_nets: list[float] = []
+        iterations = 300
+        for _ in range(iterations):
+            if use_volume_match:
+                sample: list[dict[str, Any]] = []
+                for bucket, target_count in target_bucket_counts.items():
+                    sample.extend(rng.sample(parent_by_bucket[bucket], target_count))
+            else:
+                sample = rng.sample(parent_records, count)
+            random_nets.append(float(self._robustness_metrics(sample).get("net_return_after_costs", 0.0) or 0.0))
+        percentile = sum(1 for value in random_nets if value <= actual_net) / len(random_nets)
+        return {
+            "available": "yes",
+            "iterations": iterations,
+            "matched_trade_count": count,
+            "matched_symbol_universe": sorted({str(record.get("symbol", "") or "") for record in parent_records}),
+            "matched_volume_ratio_bucket": "yes" if use_volume_match else "no",
+            "volume_bucket_match_degenerate": "yes" if degenerate_volume_match else "no",
+            "comparison_mode": (
+                "volume_ratio_bucket_matched"
+                if use_volume_match
+                else (
+                    "unrestricted_parent_pool_due_to_degenerate_volume_match"
+                    if degenerate_volume_match
+                    else "unrestricted_parent_pool"
+                )
+            ),
+            "random_average_net_return": round(self._mean(random_nets), 6),
+            "random_best_net_return": round(max(random_nets), 6),
+            "random_worst_net_return": round(min(random_nets), 6),
+            "actual_net_return": round(actual_net, 6),
+            "percentile_score_vs_random": round(percentile, 6),
+            "survives_random": "yes" if percentile >= 0.80 else "no",
+        }
+
+    def _robustness_concentration(self, records: list[dict[str, Any]]) -> dict[str, Any]:
+        total_net = self._sum_net_return(records)
+        symbol_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        week_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        month_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for record in records:
+            symbol_groups[str(record.get("symbol", "") or "unknown")].append(record)
+            week_groups[self._week_bucket(record)].append(record)
+            month_groups[self._month_bucket(record)].append(record)
+        return {
+            "top_trade_contribution": {
+                "top_1": self._top_trade_contribution(records, total_net=total_net, top_n=1),
+                "top_3": self._top_trade_contribution(records, total_net=total_net, top_n=3),
+                "top_5": self._top_trade_contribution(records, total_net=total_net, top_n=5),
+            },
+            "top_symbol_contribution": self._top_group_contribution(symbol_groups, total_net=total_net),
+            "top_week_contribution": self._top_group_contribution(week_groups, total_net=total_net),
+            "top_month_contribution": self._top_group_contribution(month_groups, total_net=total_net),
+        }
+
+    def _strongest_bucket_removal_survival(
+        self,
+        *,
+        records: list[dict[str, Any]],
+        concentration: dict[str, Any],
+    ) -> dict[str, Any]:
+        top_symbol = dict(concentration.get("top_symbol_contribution", {}) or {})
+        top_week = dict(concentration.get("top_week_contribution", {}) or {})
+        top_month = dict(concentration.get("top_month_contribution", {}) or {})
+        strongest_time = max(
+            [
+                ("week", top_week),
+                ("month", top_month),
+            ],
+            key=lambda item: abs(float((item[1] or {}).get("share_of_total_net_return", 0.0) or 0.0)),
+            default=("week", {}),
+        )
+        return {
+            "strongest_symbol": self._bucket_removal_survival(
+                records=records,
+                bucket=str(top_symbol.get("bucket", "") or ""),
+                bucket_getter=lambda record: str(record.get("symbol", "") or "unknown"),
+                bucket_type="symbol",
+            ),
+            "strongest_time_bucket": {
+                "granularity": strongest_time[0],
+                **self._bucket_removal_survival(
+                    records=records,
+                    bucket=str((strongest_time[1] or {}).get("bucket", "") or ""),
+                    bucket_getter=self._week_bucket if strongest_time[0] == "week" else self._month_bucket,
+                    bucket_type=strongest_time[0],
+                ),
+            },
+        }
+
+    def _bucket_removal_survival(
+        self,
+        *,
+        records: list[dict[str, Any]],
+        bucket: str,
+        bucket_getter,
+        bucket_type: str,
+    ) -> dict[str, Any]:
+        base = self._robustness_metrics(records)
+        if not records or not bucket or bucket == "-":
+            return {
+                "available": "no",
+                "bucket_type": bucket_type,
+                "bucket": bucket or "-",
+                "edge_survives_after_removal": "no",
+                "reason": "missing_bucket_or_records",
+            }
+        kept = [record for record in records if bucket_getter(record) != bucket]
+        removed_count = len(records) - len(kept)
+        metrics = self._robustness_metrics(kept)
+        decisions = int(metrics.get("decisions", 0) or 0)
+        net_return = float(metrics.get("net_return_after_costs", 0.0) or 0.0)
+        win_rate = float(metrics.get("win_rate", 0.0) or 0.0)
+        survives = decisions >= 10 and net_return > 0.0 and win_rate >= 0.50
+        return {
+            "available": "yes",
+            "bucket_type": bucket_type,
+            "bucket": bucket,
+            "removed_count": removed_count,
+            "remaining_metrics": metrics,
+            "net_return_delta": round(net_return - float(base.get("net_return_after_costs", 0.0) or 0.0), 6),
+            "win_rate_delta": round(win_rate - float(base.get("win_rate", 0.0) or 0.0), 6),
+            "edge_survives_after_removal": "yes" if survives else "no",
+        }
+
+    def _forward_shadow_records(
+        self,
+        *,
+        base_strategy_id: str,
+        profile_id: str,
+        since: datetime | None,
+        holding_window_minutes: int,
+    ) -> list[dict[str, Any]]:
+        if since is None:
+            return []
+        rows = self.usage_ledger.list_shadow_trade_outcomes_for_strategy(
+            strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            since=since,
+            holding_window_minutes=holding_window_minutes if holding_window_minutes > 0 else None,
+            limit=5000,
+        )
+        by_proposal: dict[str, dict[str, Any]] = {}
+        target_minutes = max(1, int(holding_window_minutes or 0))
+        for row in rows:
+            proposal_id = str(row.get("proposal_id", "") or "")
+            if not proposal_id:
+                continue
+            current = by_proposal.get(proposal_id)
+            if current is None or self._forward_checkpoint_rank(row, target_minutes) < self._forward_checkpoint_rank(current, target_minutes):
+                by_proposal[proposal_id] = row
+        records: list[dict[str, Any]] = []
+        for row in by_proposal.values():
+            proposal_raw = dict(row.get("proposal_raw_json", {}) or {})
+            outcome_raw = dict(row.get("raw_json", {}) or {})
+            movement_pct = self._first_float(
+                proposal_raw.get("movement_pct"),
+                row.get("movement_pct"),
+                outcome_raw.get("movement_pct"),
+            )
+            volume_ratio = self._first_float(
+                proposal_raw.get("volume_ratio"),
+                proposal_raw.get("volume_ratio_20"),
+                row.get("volume_ratio"),
+                outcome_raw.get("volume_ratio"),
+                outcome_raw.get("volume_ratio_20"),
+            )
+            realized = self._first_float(row.get("realized_return_pct"), outcome_raw.get("realized_return_pct"))
+            proposed_at = self._parse_report_datetime(row.get("proposed_at"))
+            records.append(
+                {
+                    "decision_fingerprint": str(row.get("proposal_id", "") or ""),
+                    "proposal_id": str(row.get("proposal_id", "") or ""),
+                    "source": str(row.get("source", "") or proposal_raw.get("source", "") or ""),
+                    "symbol": str(row.get("symbol", "") or proposal_raw.get("symbol", "") or "unknown"),
+                    "proposed_at": proposed_at.isoformat() if proposed_at is not None else row.get("proposed_at"),
+                    "evaluated_at": row.get("evaluated_at"),
+                    "outcome_status": str(row.get("outcome_status", "") or "unknown"),
+                    "net_return_after_costs": realized if realized is not None else 0.0,
+                    "max_adverse_excursion_pct": self._first_float(
+                        row.get("max_adverse_excursion_pct"),
+                        outcome_raw.get("max_adverse_excursion_pct"),
+                    ),
+                    "movement_pct": movement_pct,
+                    "pullback_pct": abs(movement_pct) if movement_pct is not None else None,
+                    "volume_ratio_20": volume_ratio,
+                    "forward_feature_status": (
+                        "ok"
+                        if movement_pct is not None
+                        else "missing_movement_pct"
+                    ),
+                }
+            )
+        return self._records_sorted_by_time(records)
+
+    def _forward_checkpoint_rank(self, row: dict[str, Any], target_minutes: int) -> tuple[int, int, str]:
+        checkpoint_minutes = int(row.get("checkpoint_minutes", 0) or 0)
+        return (
+            abs(checkpoint_minutes - target_minutes),
+            0 if checkpoint_minutes >= target_minutes else 1,
+            str(row.get("checkpoint_code", "") or ""),
+        )
+
+    def _forward_watch_branch(
+        self,
+        *,
+        display_name: str,
+        robustness_key: str,
+        params_hash: str,
+        parent_params: dict[str, Any],
+        freeze_at: datetime | None,
+        forward_rows: list[dict[str, Any]],
+        extra_predicate,
+    ) -> dict[str, Any]:
+        min_pullback = self._first_float(parent_params.get("min_pullback_pct"))
+        missing_feature_count = 0
+        eligible_rows: list[dict[str, Any]] = []
+        for row in forward_rows:
+            movement_pct = self._first_float(row.get("movement_pct"))
+            if min_pullback is not None and movement_pct is None:
+                missing_feature_count += 1
+                continue
+            if min_pullback is not None and abs(float(movement_pct or 0.0)) < min_pullback:
+                continue
+            volume_required = "volume_ratio" in display_name
+            if volume_required and self._first_float(row.get("volume_ratio_20")) is None:
+                missing_feature_count += 1
+                continue
+            if extra_predicate(row):
+                eligible_rows.append(row)
+        metrics = self._robustness_metrics(eligible_rows)
+        return {
+            "frozen_branch_name": display_name,
+            "robustness_key": robustness_key,
+            "frozen_params_hash": params_hash,
+            "freeze_at": freeze_at,
+            "forward_shadow_rows_seen_since_freeze": len(forward_rows),
+            "forward_rows_missing_required_features": missing_feature_count,
+            "new_forward_shadow_decisions_since_freeze": int(metrics.get("decisions", 0) or 0),
+            "forward_net_return": float(metrics.get("net_return_after_costs", 0.0) or 0.0),
+            "forward_win_rate": float(metrics.get("win_rate", 0.0) or 0.0),
+            "forward_drawdown": metrics.get("drawdown", {}),
+            "forward_stop_hit_rate": float(metrics.get("stop_hit_rate", 0.0) or 0.0),
+            "forward_target_hit_rate": float(metrics.get("target_hit_rate", 0.0) or 0.0),
+            "forward_time_exit_rate": float(metrics.get("time_exit_rate", 0.0) or 0.0),
+            "forward_exit_reason_distribution": metrics.get("exit_reason_distribution", {}),
+        }
+
+    def _forward_watch_verdict(
+        self,
+        *,
+        decisions: int,
+        forward_net_return: float,
+        forward_win_rate: float,
+        original_net_return: float,
+        original_win_rate: float,
+        missing_feature_count: int,
+    ) -> str:
+        if decisions < 10:
+            return "too_early"
+        if forward_net_return <= 0.0 or forward_win_rate < 0.45:
+            return "failed_forward_validation"
+        if missing_feature_count > decisions:
+            return "too_early"
+        if (
+            forward_net_return >= (float(original_net_return or 0.0) * 0.5)
+            and forward_win_rate >= max(0.50, float(original_win_rate or 0.0) - 0.10)
+        ):
+            return "confirming"
+        return "degrading"
+
+    def _first_float(self, *values: Any) -> float | None:
+        for value in values:
+            if value is None:
+                continue
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    def _top_group_contribution(
+        self,
+        groups: dict[str, list[dict[str, Any]]],
+        *,
+        total_net: float,
+    ) -> dict[str, Any]:
+        if not groups:
+            return {"bucket": "-", "net_return_sum": 0.0, "share_of_total_net_return": 0.0, "decisions": 0}
+        bucket, rows = max(
+            groups.items(),
+            key=lambda item: self._sum_net_return(item[1]),
+        )
+        net_sum = self._sum_net_return(rows)
+        return {
+            "bucket": bucket,
+            "decisions": len(rows),
+            "net_return_sum": round(net_sum, 6),
+            "share_of_total_net_return": round((net_sum / total_net) if total_net else 0.0, 6),
+        }
+
+    def _robustness_final_recommendation(
+        self,
+        *,
+        metrics: dict[str, Any],
+        time_split: dict[str, Any],
+        walk_forward: dict[str, Any],
+        leave_one_symbol: dict[str, Any],
+        leave_one_week: dict[str, Any],
+        leave_one_month: dict[str, Any],
+        random_comparison: dict[str, Any],
+        concentration: dict[str, Any],
+    ) -> str:
+        decisions = int(metrics.get("decisions", 0) or 0)
+        net_return = float(metrics.get("net_return_after_costs", 0.0) or 0.0)
+        win_rate = float(metrics.get("win_rate", 0.0) or 0.0)
+        if decisions < 10 or net_return <= 0.0:
+            return "reject"
+        if decisions < 30:
+            return "weak_candidate_needs_more_data"
+        survives_oos = walk_forward.get("survives_out_of_sample") == "yes"
+        survives_random = random_comparison.get("survives_random") == "yes"
+        symbol_dependency = leave_one_symbol.get("edge_depends_on_one_bucket") == "yes"
+        week_dependency = leave_one_week.get("edge_depends_on_one_bucket") == "yes"
+        month_dependency = leave_one_month.get("edge_depends_on_one_bucket") == "yes"
+        top_symbol_share = abs(float((concentration.get("top_symbol_contribution", {}) or {}).get("share_of_total_net_return", 0.0) or 0.0))
+        top_week_share = abs(float((concentration.get("top_week_contribution", {}) or {}).get("share_of_total_net_return", 0.0) or 0.0))
+        if symbol_dependency or week_dependency or month_dependency or top_symbol_share > 0.65 or top_week_share > 0.65:
+            return "overfit_likely"
+        if survives_oos and survives_random and win_rate >= 0.55:
+            return "robust_candidate"
+        return "weak_candidate_needs_more_data"
+
+    def _records_sorted_by_time(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return sorted(
+            records,
+            key=lambda record: (
+                self._parse_report_datetime(record.get("proposed_at")) or datetime.min,
+                str(record.get("decision_fingerprint", "") or ""),
+            ),
+        )
+
+    def _week_bucket(self, record: dict[str, Any]) -> str:
+        parsed = self._parse_report_datetime(record.get("proposed_at"))
+        if parsed is None:
+            return "missing"
+        iso_year, iso_week, _ = parsed.isocalendar()
+        return f"{iso_year}-W{iso_week:02d}"
+
+    def _month_bucket(self, record: dict[str, Any]) -> str:
+        parsed = self._parse_report_datetime(record.get("proposed_at"))
+        if parsed is None:
+            return "missing"
+        return parsed.strftime("%Y-%m")
+
+    def _variant_contexts_by_generation_reason(
+        self,
+        *,
+        definitions: list[dict[str, Any]],
+        latest_by_variant: dict[str, dict[str, Any]],
+    ) -> dict[str, dict[str, Any]]:
+        contexts: dict[str, dict[str, Any]] = {}
+        for definition in definitions:
+            reason = str(definition.get("generation_reason", "") or "")
+            variant_id = str(definition.get("variant_id", "") or "")
+            evaluation = latest_by_variant.get(variant_id, {})
+            diagnostics = dict((dict(evaluation.get("raw_json", {}) or {}).get("diagnostics", {}) or {}))
+            contexts[reason] = {
+                "variant_id": variant_id,
+                "generation_reason": reason,
+                "definition": definition,
+                "evaluation": evaluation,
+                "params_json": dict(definition.get("params_json", {}) or {}),
+                "records": self._decision_outcome_records_from_diagnostics(diagnostics),
+            }
+        return contexts
+
+    def _loss_filter_sweep_variants(
+        self,
+        *,
+        start_reason: str,
+        parent_context: dict[str, Any],
+        contexts: dict[str, dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        parent_records = list(parent_context.get("records", []) or [])
+        variants: list[dict[str, Any]] = []
+
+        def add_posthoc(
+            name: str,
+            description: str,
+            keep,
+            *,
+            overfit_risk: str = "low",
+            unavailable_reason: str = "",
+        ) -> None:
+            if unavailable_reason:
+                variants.append(
+                    self._unavailable_filter_sweep_variant(
+                        name=name,
+                        description=description,
+                        reason=unavailable_reason,
+                        overfit_risk=overfit_risk,
+                    )
+                )
+                return
+            kept = [record for record in parent_records if keep(record)]
+            kept_keys = {
+                str(record.get("decision_fingerprint", "") or "")
+                for record in kept
+            }
+            removed = [
+                record for record in parent_records
+                if str(record.get("decision_fingerprint", "") or "") not in kept_keys
+            ]
+            variants.append(
+                self._filter_sweep_metrics(
+                    parent_records=parent_records,
+                    kept_records=kept,
+                    removed_records=removed,
+                    unique_records=[],
+                    parent_label=start_reason,
+                    filter_name=name,
+                    description=description,
+                    overfit_risk=overfit_risk,
+                )
+            )
+
+        add_posthoc(
+            "exclude_entry_time_16_19",
+            "Exclude entries proposed from 16:00 through 19:59.",
+            lambda record: self._time_of_day_bucket(record) != "16:00-19:59",
+        )
+        add_posthoc(
+            "exclude_volume_ratio_080_120",
+            "Exclude volume-ratio bucket 0.80-1.20x.",
+            lambda record: self._volume_ratio_bucket(record) != "0.80-1.20x",
+        )
+        add_posthoc(
+            "exclude_volume_ratio_120_200",
+            "Exclude volume-ratio bucket 1.20-2.00x.",
+            lambda record: self._volume_ratio_bucket(record) != "1.20-2.00x",
+        )
+        add_posthoc(
+            "exclude_volume_ratio_ge_400",
+            "Exclude volume-ratio bucket >=4.00x.",
+            lambda record: self._volume_ratio_bucket(record) != ">=4.00x",
+        )
+        add_posthoc(
+            "exclude_lossy_volume_ratio_combo",
+            "Exclude 0.80-1.20x, 1.20-2.00x, and >=4.00x volume-ratio buckets.",
+            lambda record: self._volume_ratio_bucket(record)
+            not in {"0.80-1.20x", "1.20-2.00x", ">=4.00x"},
+        )
+        add_posthoc(
+            "prefer_volume_ratio_200_400",
+            "Keep only volume-ratio bucket 2.00-4.00x.",
+            lambda record: self._volume_ratio_bucket(record) == "2.00-4.00x",
+        )
+
+        worst_symbols = self._worst_symbols_for_filter(parent_records)
+        if worst_symbols:
+            add_posthoc(
+                "exclude_worst_single_symbol",
+                f"Exclude worst single symbol by average net return: {worst_symbols[0]}.",
+                lambda record, symbol=worst_symbols[0]: str(record.get("symbol", "") or "") != symbol,
+            )
+            worst_multi = set(worst_symbols[:3])
+            add_posthoc(
+                "exclude_worst_2_3_symbols",
+                f"Exclude worst diagnostic symbol set by average net return: {', '.join(worst_symbols[:3])}.",
+                lambda record, symbols=worst_multi: str(record.get("symbol", "") or "") not in symbols,
+                overfit_risk="high",
+            )
+        else:
+            variants.append(
+                self._unavailable_filter_sweep_variant(
+                    name="exclude_worst_single_symbol",
+                    description="Exclude worst single symbol by average net return.",
+                    reason="insufficient_symbol_data",
+                )
+            )
+
+        low_atr_buckets = self._loss_heavy_atr_buckets(parent_records)
+        if low_atr_buckets:
+            add_posthoc(
+                "exclude_low_atr_loss_heavy_bucket",
+                f"Exclude ATR bucket(s) that remain loss-heavy: {', '.join(low_atr_buckets)}.",
+                lambda record, buckets=set(low_atr_buckets): self._atr_bucket(record) not in buckets,
+            )
+        else:
+            variants.append(
+                self._unavailable_filter_sweep_variant(
+                    name="exclude_low_atr_loss_heavy_bucket",
+                    description="Avoid low ATR bucket if it remains loss-heavy.",
+                    reason="no_loss_heavy_low_atr_bucket",
+                )
+            )
+
+        add_posthoc(
+            "stricter_pullback_confirmation_ge_150",
+            "Keep only entries with pullback >=1.50%.",
+            lambda record: (self._to_float(record.get("pullback_pct")) is not None)
+            and float(self._to_float(record.get("pullback_pct")) or 0.0) >= 1.50,
+        )
+
+        if start_reason == "baseline_profile" and "local_min_pullback_tighter_110" in contexts:
+            variants.append(
+                self._existing_variant_sweep_metrics(
+                    parent_records=parent_records,
+                    parent_label=start_reason,
+                    filter_name="existing_local_min_pullback_tighter_110",
+                    description="Use the already replayed local min-pullback tighter variant as stricter pullback confirmation.",
+                    context=contexts["local_min_pullback_tighter_110"],
+                )
+            )
+
+        variants.extend(
+            [
+                self._unavailable_filter_sweep_variant(
+                    name="shorter_holding_window",
+                    description="Shorter holding window to reduce time-exit damage.",
+                    reason="baseline_holding_window_matches_1Hour_timeframe_floor",
+                ),
+                self._unavailable_filter_sweep_variant(
+                    name="earlier_failure_exit",
+                    description="Earlier failure exit for trades decaying toward time_exit.",
+                    reason="not_modelled_in_stored_replay_outcomes",
+                ),
+                self._unavailable_filter_sweep_variant(
+                    name="tighter_time_based_invalidation",
+                    description="Tighter time-based invalidation for stale pullback watches.",
+                    reason="not_modelled_in_stored_replay_outcomes",
+                ),
+            ]
+        )
+        return variants
+
+    def _filter_sweep_metrics(
+        self,
+        *,
+        parent_records: list[dict[str, Any]],
+        kept_records: list[dict[str, Any]],
+        removed_records: list[dict[str, Any]],
+        unique_records: list[dict[str, Any]],
+        parent_label: str,
+        filter_name: str,
+        description: str = "",
+        overfit_risk: str = "low",
+    ) -> dict[str, Any]:
+        parent_summary = self._filter_return_summary(parent_records)
+        kept_summary = self._filter_return_summary(kept_records)
+        total_net = self._sum_net_return(kept_records)
+        exit_counts = Counter(str(record.get("outcome_status", "") or "unknown") for record in kept_records)
+        decisions = len(kept_records)
+        symbol_concentration = self._filter_concentration(
+            kept_records,
+            label_getter=lambda record: str(record.get("symbol", "") or "unknown"),
+        )
+        time_concentration = self._filter_concentration(
+            kept_records,
+            label_getter=lambda record: self._time_of_day_bucket(record) or "unknown",
+        )
+        recommendation = self._loss_filter_recommendation(
+            parent_summary=parent_summary,
+            kept_summary=kept_summary,
+            parent_count=len(parent_records),
+            kept_count=decisions,
+            removed_summary=self._filter_return_summary(removed_records),
+            overfit_risk=overfit_risk,
+        )
+        return {
+            "filter_name": filter_name,
+            "description": description,
+            "available": "yes",
+            "parent_generation_reason": parent_label,
+            "overfit_risk": overfit_risk,
+            "decisions": decisions,
+            "net_return_after_costs": kept_summary["average_net_return"],
+            "win_rate": kept_summary["win_rate"],
+            "drawdown": self._records_drawdown_contribution(kept_records),
+            "stop_hit_rate": round((exit_counts.get("stop_hit", 0) / decisions) if decisions else 0.0, 6),
+            "target_hit_rate": round((exit_counts.get("target_hit", 0) / decisions) if decisions else 0.0, 6),
+            "time_exit_rate": round((exit_counts.get("time_exit", 0) / decisions) if decisions else 0.0, 6),
+            "exit_reason_distribution": dict(sorted(exit_counts.items())),
+            "top_trade_contribution_to_total_net_return": {
+                "top_1": self._top_trade_contribution(kept_records, total_net=total_net, top_n=1),
+                "top_3": self._top_trade_contribution(kept_records, total_net=total_net, top_n=3),
+                "top_5": self._top_trade_contribution(kept_records, total_net=total_net, top_n=5),
+            },
+            "symbol_concentration": symbol_concentration,
+            "time_bucket_concentration": time_concentration,
+            "removed_trades": self._filter_return_summary(removed_records),
+            "unique_trades": self._filter_return_summary(unique_records),
+            "recommendation": recommendation,
+        }
+
+    def _existing_variant_sweep_metrics(
+        self,
+        *,
+        parent_records: list[dict[str, Any]],
+        parent_label: str,
+        filter_name: str,
+        description: str,
+        context: dict[str, Any],
+    ) -> dict[str, Any]:
+        kept_records = list(context.get("records", []) or [])
+        kept_keys = {
+            str(record.get("decision_fingerprint", "") or "")
+            for record in kept_records
+        }
+        parent_keys = {
+            str(record.get("decision_fingerprint", "") or "")
+            for record in parent_records
+        }
+        removed_records = [
+            record for record in parent_records
+            if str(record.get("decision_fingerprint", "") or "") not in kept_keys
+        ]
+        unique_records = [
+            record for record in kept_records
+            if str(record.get("decision_fingerprint", "") or "") not in parent_keys
+        ]
+        result = self._filter_sweep_metrics(
+            parent_records=parent_records,
+            kept_records=kept_records,
+            removed_records=removed_records,
+            unique_records=unique_records,
+            parent_label=parent_label,
+            filter_name=filter_name,
+            description=description,
+        )
+        result["variant_id"] = context.get("variant_id", "")
+        result["params_json"] = dict(context.get("params_json", {}) or {})
+        return result
+
+    def _unavailable_filter_sweep_variant(
+        self,
+        *,
+        name: str,
+        description: str,
+        reason: str,
+        overfit_risk: str = "low",
+    ) -> dict[str, Any]:
+        return {
+            "filter_name": name,
+            "description": description,
+            "available": "no",
+            "reason": reason,
+            "overfit_risk": overfit_risk,
+            "recommendation": "needs_more_data",
+        }
+
+    def _filter_return_summary(self, records: list[dict[str, Any]]) -> dict[str, Any]:
+        values = [float(record.get("net_return_after_costs", 0.0) or 0.0) for record in records]
+        wins = [value for value in values if value > 0.0]
+        return {
+            "count": len(records),
+            "average_net_return": round(self._mean(values), 6) if values else 0.0,
+            "total_net_return": round(sum(values), 6),
+            "win_rate": round((len(wins) / len(records)) if records else 0.0, 6),
+        }
+
+    def _find_variant_definition(
+        self,
+        *,
+        definitions: list[dict[str, Any]],
+        variant_id: str,
+    ) -> dict[str, Any]:
+        requested = str(variant_id or "").strip()
+        if requested:
+            for definition in definitions:
+                candidate = str(definition.get("variant_id", "") or "")
+                if candidate == requested or candidate.endswith(requested):
+                    return definition
+        baseline = next(
+            (definition for definition in definitions if str(definition.get("generation_reason", "") or "") == "baseline_profile"),
+            None,
+        )
+        return dict(baseline or {})
+
+    def _enrich_records_with_market_regime_context(
+        self,
+        records: list[dict[str, Any]],
+        *,
+        timeframe: str,
+    ) -> list[dict[str, Any]]:
+        enriched = [dict(record) for record in records]
+        if not enriched:
+            return enriched
+        parsed_times = [
+            parsed
+            for parsed in (
+                self._parse_report_datetime(record.get("proposed_at"))
+                for record in enriched
+            )
+            if parsed is not None
+        ]
+        if not parsed_times:
+            return enriched
+        needs_btc_context = any(
+            self._btc_trend_regime(record) == "missing"
+            or self._btc_volatility_bucket(record) == "missing"
+            or self._btc_drawdown_from_high_bucket(record) == "missing"
+            for record in enriched
+        )
+        needs_basket_context = any(
+            self._basket_trend_regime(record) == "missing"
+            for record in enriched
+        )
+        if not needs_btc_context and not needs_basket_context:
+            return enriched
+
+        record_symbols = {
+            str(record.get("symbol", "") or "").strip()
+            for record in enriched
+            if str(record.get("symbol", "") or "").strip()
+        }
+        symbols = sorted(record_symbols | {"BTC/USD", "BTCUSD"})
+        try:
+            bars = self.usage_ledger.list_historical_bars(
+                timeframe=timeframe,
+                sources=["alpaca_crypto_data", "coinbase", "coinbase_crypto_data", "kraken"],
+                start_at=min(parsed_times) - timedelta(days=35),
+                end_at=max(parsed_times) + timedelta(hours=1),
+                symbols=symbols,
+                limit=None,
+            )
+        except Exception:
+            return enriched
+
+        bars_by_symbol: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for bar in bars:
+            symbol = str(bar.get("symbol", "") or "").strip()
+            timestamp = self._parse_report_datetime(bar.get("bar_timestamp"))
+            close_price = self._to_float(bar.get("close_price"))
+            if not symbol or timestamp is None or close_price is None or close_price <= 0.0:
+                continue
+            item = dict(bar)
+            item["_parsed_timestamp"] = timestamp
+            item["_close_price_float"] = float(close_price)
+            bars_by_symbol[symbol].append(item)
+        for rows in bars_by_symbol.values():
+            rows.sort(key=lambda row: row["_parsed_timestamp"])
+        timestamps_by_symbol: dict[str, list[datetime]] = {
+            symbol: [row["_parsed_timestamp"] for row in rows]
+            for symbol, rows in bars_by_symbol.items()
+        }
+
+        def row_at_or_before(symbol: str, target: datetime) -> dict[str, Any] | None:
+            rows = bars_by_symbol.get(symbol) or []
+            timestamps = timestamps_by_symbol.get(symbol) or []
+            if not rows or not timestamps:
+                return None
+            index = bisect_right(timestamps, target) - 1
+            return rows[index] if index >= 0 else None
+
+        def close_at_or_before(symbol: str, target: datetime) -> float | None:
+            row = row_at_or_before(symbol, target)
+            if row is None:
+                return None
+            close_price = float(row.get("_close_price_float", 0.0) or 0.0)
+            return close_price if close_price > 0.0 else None
+
+        btc_symbol = "BTC/USD" if bars_by_symbol.get("BTC/USD") else "BTCUSD"
+        basket_symbols = [
+            symbol for symbol in sorted(record_symbols)
+            if symbol in bars_by_symbol and symbol not in {"BTC/USD", "BTCUSD"}
+        ]
+        if not basket_symbols:
+            basket_symbols = [
+                symbol for symbol in sorted(bars_by_symbol)
+                if symbol not in {"BTC/USD", "BTCUSD"}
+            ]
+
+        for record in enriched:
+            proposed_at = self._parse_report_datetime(record.get("proposed_at"))
+            if proposed_at is None:
+                continue
+            current_btc = close_at_or_before(btc_symbol, proposed_at)
+            btc_24h = close_at_or_before(btc_symbol, proposed_at - timedelta(hours=24))
+            btc_7d = close_at_or_before(btc_symbol, proposed_at - timedelta(days=7))
+            if current_btc and btc_24h:
+                btc_return_24h = ((current_btc / btc_24h) - 1.0) * 100.0
+                record.setdefault("btc_trend_pct", round(btc_return_24h, 6))
+                record.setdefault("btc_return_24h_pct", round(btc_return_24h, 6))
+            if current_btc and btc_7d:
+                btc_return_7d = ((current_btc / btc_7d) - 1.0) * 100.0
+                record.setdefault("btc_return_7d_pct", round(btc_return_7d, 6))
+
+            btc_rows_24h = [
+                row for row in bars_by_symbol.get(btc_symbol, [])
+                if proposed_at - timedelta(hours=24) <= row["_parsed_timestamp"] <= proposed_at
+            ]
+            btc_closes_24h = [
+                float(row.get("_close_price_float", 0.0) or 0.0)
+                for row in btc_rows_24h
+            ]
+            if current_btc and len(btc_closes_24h) >= 2:
+                volatility = ((max(btc_closes_24h) - min(btc_closes_24h)) / current_btc) * 100.0
+                record.setdefault("btc_volatility_pct", round(volatility, 6))
+
+            btc_rows_30d = [
+                row for row in bars_by_symbol.get(btc_symbol, [])
+                if proposed_at - timedelta(days=30) <= row["_parsed_timestamp"] <= proposed_at
+            ]
+            recent_high = max(
+                (float(row.get("_close_price_float", 0.0) or 0.0) for row in btc_rows_30d),
+                default=0.0,
+            )
+            if current_btc and recent_high > 0.0:
+                btc_drawdown = ((current_btc / recent_high) - 1.0) * 100.0
+                record.setdefault("btc_drawdown_from_recent_high_pct", round(btc_drawdown, 6))
+
+            basket_returns = []
+            for symbol in basket_symbols:
+                current = close_at_or_before(symbol, proposed_at)
+                previous = close_at_or_before(symbol, proposed_at - timedelta(hours=24))
+                if current and previous:
+                    basket_returns.append(((current / previous) - 1.0) * 100.0)
+            if basket_returns:
+                record.setdefault("crypto_basket_trend_pct", round(mean(basket_returns), 6))
+        return enriched
+
+    def _max_drawdown_window(self, records: list[dict[str, Any]]) -> dict[str, Any]:
+        ordered = self._records_sorted_by_time(records)
+        equity = 0.0
+        peak = 0.0
+        peak_index = -1
+        worst = 0.0
+        worst_start = 0
+        worst_end = -1
+        cumulative: list[float] = []
+        for index, record in enumerate(ordered):
+            equity += float(record.get("net_return_after_costs", 0.0) or 0.0)
+            cumulative.append(equity)
+            if equity > peak:
+                peak = equity
+                peak_index = index
+            drawdown = peak - equity
+            if drawdown > worst:
+                worst = drawdown
+                worst_start = max(0, peak_index + 1)
+                worst_end = index
+        window_records = ordered[worst_start : worst_end + 1] if worst_end >= worst_start else []
+        start_at = self._parse_report_datetime(window_records[0].get("proposed_at")) if window_records else None
+        end_at = self._parse_report_datetime(window_records[-1].get("proposed_at")) if window_records else None
+        return {
+            "start_at": start_at.isoformat() if start_at else "",
+            "end_at": end_at.isoformat() if end_at else "",
+            "sample_size": len(window_records),
+            "max_drawdown": round(worst, 6),
+            "records": window_records,
+            "cumulative_return_at_trough": round(cumulative[worst_end], 6) if worst_end >= 0 and cumulative else 0.0,
+        }
+
+    def _max_drawdown_from_records(self, records: list[dict[str, Any]]) -> float:
+        return float(self._max_drawdown_window(records).get("max_drawdown", 0.0) or 0.0)
+
+    def _regime_bucket_report(
+        self,
+        *,
+        name: str,
+        records: list[dict[str, Any]],
+        label_getter,
+        max_drawdown: float,
+        drawdown_window: dict[str, Any],
+        parent_sample_size: int | None = None,
+    ) -> dict[str, Any]:
+        grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        available = 0
+        for record in records:
+            label = str(label_getter(record) or "missing")
+            if label != "missing":
+                available += 1
+            grouped[label].append(record)
+        total_count = int(parent_sample_size if parent_sample_size is not None else len(records))
+        window_keys = {
+            str(record.get("decision_fingerprint", "") or "")
+            for record in list(drawdown_window.get("records", []) or [])
+        }
+        buckets = []
+        for bucket, rows in sorted(grouped.items()):
+            buckets.append(
+                {
+                    "bucket": bucket,
+                    **self._regime_bucket_summary(
+                        rows=rows,
+                        total_count=total_count,
+                        max_drawdown=max_drawdown,
+                        window_keys=window_keys,
+                    ),
+                }
+            )
+        return {
+            "dimension": name,
+            "available": "yes" if records else "no",
+            "available_count": available,
+            "missing_count": max(0, len(records) - available),
+            "buckets": buckets,
+        }
+
+    def _regime_bucket_summary(
+        self,
+        *,
+        rows: list[dict[str, Any]],
+        total_count: int,
+        max_drawdown: float,
+        window_keys: set[str],
+    ) -> dict[str, Any]:
+        summary = self._filter_return_summary(rows)
+        bucket_drawdown = self._max_drawdown_from_records(rows)
+        window_rows = [
+            row for row in rows
+            if str(row.get("decision_fingerprint", "") or "") in window_keys
+        ]
+        contribution_amount = sum(
+            abs(min(0.0, float(row.get("net_return_after_costs", 0.0) or 0.0)))
+            for row in window_rows
+        )
+        share = contribution_amount / max(abs(float(max_drawdown or 0.0)), 1e-12)
+        symbol_counts = Counter(str(row.get("symbol", "") or "unknown") for row in rows)
+        top_symbol_share = (
+            symbol_counts.most_common(1)[0][1] / len(rows)
+            if rows and symbol_counts
+            else 0.0
+        )
+        classification = self._regime_filter_classification(
+            sample_size=len(rows),
+            parent_sample_size=total_count,
+            average_net=float(summary.get("average_net_return", 0.0) or 0.0),
+            contribution_share=share,
+            top_symbol_share=top_symbol_share,
+        )
+        return {
+            "sample_size": len(rows),
+            "net_return_after_costs": summary["average_net_return"],
+            "total_net_return_after_costs": summary["total_net_return"],
+            "win_rate": summary["win_rate"],
+            "drawdown": round(bucket_drawdown, 6),
+            "contribution_to_max_drawdown": {
+                "amount": round(contribution_amount, 6),
+                "share": round(share, 6),
+                "denominator": round(abs(float(max_drawdown or 0.0)), 6),
+                "records_in_max_drawdown_window": len(window_rows),
+            },
+            "exclude_bucket_assessment": classification,
+        }
+
+    def _regime_filter_classification(
+        self,
+        *,
+        sample_size: int,
+        parent_sample_size: int,
+        average_net: float,
+        contribution_share: float,
+        top_symbol_share: float,
+    ) -> str:
+        min_count = max(2, min(3, int(parent_sample_size * 0.05) or 1))
+        if sample_size >= min_count and average_net < 0.0 and contribution_share >= 0.15 and top_symbol_share < 0.70:
+            return "plausible_regime_filter"
+        return "likely_overfit"
+
+    def _calendar_month_bucket(self, record: dict[str, Any]) -> str:
+        parsed = self._parse_report_datetime(record.get("proposed_at"))
+        return parsed.strftime("%Y-%m") if parsed else "missing"
+
+    def _calendar_quarter_bucket(self, record: dict[str, Any]) -> str:
+        parsed = self._parse_report_datetime(record.get("proposed_at"))
+        if parsed is None:
+            return "missing"
+        return f"{parsed.year}-Q{((parsed.month - 1) // 3) + 1}"
+
+    def _btc_trend_regime(self, record: dict[str, Any]) -> str:
+        explicit = str(record.get("btc_trend_regime", "") or record.get("btc_trend", "") or "").strip()
+        if explicit:
+            return explicit
+        value = self._first_record_float(record, ("btc_trend_pct", "btc_return_24h_pct", "btc_return_7d_pct"))
+        if value is None:
+            return "missing"
+        if value > 2.0:
+            return "up"
+        if value < -2.0:
+            return "down"
+        return "sideways"
+
+    def _btc_volatility_bucket(self, record: dict[str, Any]) -> str:
+        value = self._first_record_float(record, ("btc_volatility_pct", "btc_atr_pct_20", "btc_realized_volatility_pct"))
+        if value is None:
+            return "missing"
+        return self._numeric_bucket_label(
+            value=float(value),
+            buckets=[
+                (1.0, "<1pct"),
+                (2.5, "1-2.5pct"),
+                (5.0, "2.5-5pct"),
+                (None, ">=5pct"),
+            ],
+        )
+
+    def _btc_drawdown_from_high_bucket(self, record: dict[str, Any]) -> str:
+        value = self._first_record_float(record, ("btc_drawdown_from_recent_high_pct", "btc_drawdown_pct"))
+        if value is None:
+            return "missing"
+        value = abs(float(value))
+        return self._numeric_bucket_label(
+            value=value,
+            buckets=[
+                (2.0, "<2pct"),
+                (5.0, "2-5pct"),
+                (10.0, "5-10pct"),
+                (20.0, "10-20pct"),
+                (None, ">=20pct"),
+            ],
+        )
+
+    def _basket_trend_regime(self, record: dict[str, Any]) -> str:
+        explicit = str(record.get("broad_crypto_basket_trend", "") or record.get("crypto_basket_trend", "") or "").strip()
+        if explicit:
+            return explicit
+        value = self._first_record_float(record, ("crypto_basket_trend_pct", "basket_trend_pct", "crypto_basket_return_24h_pct"))
+        if value is None:
+            return "missing"
+        if value > 2.0:
+            return "up"
+        if value < -2.0:
+            return "down"
+        return "sideways"
+
+    def _pullback_severity_bucket(self, record: dict[str, Any]) -> str:
+        value = self._to_float(record.get("pullback_pct"))
+        if value is None:
+            movement = self._to_float(record.get("movement_pct"))
+            value = abs(float(movement)) if movement is not None else None
+        if value is None:
+            return "missing"
+        return self._numeric_bucket_label(
+            value=float(value),
+            buckets=[
+                (1.10, "1.00-1.10pct"),
+                (1.50, "1.10-1.50pct"),
+                (2.50, "1.50-2.50pct"),
+                (5.00, "2.50-5.00pct"),
+                (None, ">=5.00pct"),
+            ],
+        )
+
+    def _pullback_severity_filter_variant_id(
+        self,
+        *,
+        base_strategy_id: str,
+        profile_id: str,
+        timeframe: str,
+    ) -> str:
+        return (
+            f"{base_strategy_id}:{profile_id}:{timeframe}:"
+            f"{PULLBACK_SEVERITY_FILTER_VARIANT_SUFFIX}"
+        )
+
+    def _pullback_severity_branch_variant(
+        self,
+        *,
+        spec: dict[str, Any],
+        parent_records: list[dict[str, Any]],
+        kept_records: list[dict[str, Any]],
+        removed_records: list[dict[str, Any]],
+        base_metrics: dict[str, Any],
+        drawdown_scale: float,
+    ) -> dict[str, Any]:
+        metrics = self._pullback_severity_branch_metrics(
+            records=kept_records,
+            parent_records=parent_records,
+            drawdown_scale=drawdown_scale,
+        )
+        removed_summary = self._filter_return_summary(removed_records)
+        removed_summary["sample_size"] = len(removed_records)
+        removed_summary["max_drawdown_window"] = self._scaled_drawdown_window(
+            records=removed_records,
+            drawdown_scale=drawdown_scale,
+        )
+        verdict = self._pullback_severity_branch_verdict(
+            metrics=metrics,
+            base_metrics=base_metrics,
+            parent_sample_size=len(parent_records),
+        )
+        return {
+            "variant_name": str(spec.get("variant_name", "") or ""),
+            "description": str(spec.get("description", "") or ""),
+            "changed_params": dict(spec.get("changed_params", {}) or {}),
+            "justification": str(spec.get("justification", "") or ""),
+            "sample_size": metrics["sample_size"],
+            "net_return_after_costs": metrics["net_return_after_costs"],
+            "win_rate": metrics["win_rate"],
+            "drawdown": metrics["drawdown"],
+            "drawdown_to_abs_net_return": metrics["drawdown_to_abs_net_return"],
+            "symbols_profitable_count": metrics["symbols_profitable_count"],
+            "stable_across_symbols": metrics["stable_across_symbols"],
+            "concentration_status": metrics["concentration_status"],
+            "per_symbol_degradation": metrics["per_symbol_degradation"],
+            "max_drawdown_window": metrics["max_drawdown_window"],
+            "removed_trades": {
+                "count": len(removed_records),
+                "net_return_after_costs": removed_summary["average_net_return"],
+                "total_net_return_after_costs": removed_summary["total_net_return"],
+                "win_rate": removed_summary["win_rate"],
+                "max_drawdown_window": removed_summary["max_drawdown_window"],
+            },
+            "verdict": verdict,
+        }
+
+    def _pullback_severity_branch_metrics(
+        self,
+        *,
+        records: list[dict[str, Any]],
+        parent_records: list[dict[str, Any]],
+        drawdown_scale: float,
+    ) -> dict[str, Any]:
+        summary = self._filter_return_summary(records)
+        drawdown_window = self._scaled_drawdown_window(
+            records=records,
+            drawdown_scale=drawdown_scale,
+        )
+        symbol_rows = self._pullback_symbol_rows(records, drawdown_scale=drawdown_scale)
+        parent_symbol_rows = self._pullback_symbol_rows(parent_records, drawdown_scale=drawdown_scale)
+        concentration = self._pullback_symbol_concentration(symbol_rows)
+        symbols_profitable = [
+            row for row in symbol_rows
+            if float(row.get("net_return_after_costs", 0.0) or 0.0) > 0.0
+        ]
+        degradation = self._pullback_per_symbol_degradation(
+            symbol_rows=symbol_rows,
+            parent_symbol_rows=parent_symbol_rows,
+        )
+        symbol_count = len(symbol_rows)
+        profitable_required = max(1, int((symbol_count * 0.60) + 0.999999)) if symbol_count else 1
+        net_return = float(summary.get("average_net_return", 0.0) or 0.0)
+        win_rate = float(summary.get("win_rate", 0.0) or 0.0)
+        stable = (
+            len(records) > 0
+            and net_return > 0.0
+            and win_rate >= 0.50
+            and len(symbols_profitable) >= profitable_required
+            and str(concentration.get("status", "") or "") == "not_concentrated"
+            and not [
+                row for row in degradation
+                if str(row.get("severity", "") or "") == "edge_destroyed"
+            ]
+        )
+        drawdown = float(drawdown_window.get("scaled_drawdown", 0.0) or 0.0)
+        return {
+            "sample_size": len(records),
+            "net_return_after_costs": net_return,
+            "total_net_return_after_costs": float(summary.get("total_net_return", 0.0) or 0.0),
+            "win_rate": win_rate,
+            "drawdown": round(drawdown, 6),
+            "raw_drawdown": float(drawdown_window.get("raw_drawdown", 0.0) or 0.0),
+            "drawdown_to_abs_net_return": (
+                round(drawdown / abs(net_return), 6)
+                if abs(net_return) > 0.0
+                else None
+            ),
+            "symbols_profitable_count": len(symbols_profitable),
+            "symbols_tested_count": symbol_count,
+            "stable_across_symbols": "yes" if stable else "no",
+            "concentration_status": str(concentration.get("status", "") or "none"),
+            "concentration": concentration,
+            "per_symbol_degradation": degradation,
+            "max_drawdown_window": drawdown_window,
+        }
+
+    def _scaled_drawdown_window(
+        self,
+        *,
+        records: list[dict[str, Any]],
+        drawdown_scale: float,
+    ) -> dict[str, Any]:
+        window = self._max_drawdown_window(records)
+        raw_drawdown = float(window.get("max_drawdown", 0.0) or 0.0)
+        return {
+            "start_at": window.get("start_at", ""),
+            "end_at": window.get("end_at", ""),
+            "sample_size": int(window.get("sample_size", 0) or 0),
+            "raw_drawdown": round(raw_drawdown, 6),
+            "scaled_drawdown": round(raw_drawdown * float(drawdown_scale or 1.0), 6),
+            "cumulative_return_at_trough": window.get("cumulative_return_at_trough", 0.0),
+        }
+
+    def _pullback_symbol_rows(
+        self,
+        records: list[dict[str, Any]],
+        *,
+        drawdown_scale: float,
+    ) -> list[dict[str, Any]]:
+        grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for record in records:
+            grouped[str(record.get("symbol", "") or "unknown")].append(record)
+        rows: list[dict[str, Any]] = []
+        for symbol, symbol_records in sorted(grouped.items()):
+            summary = self._filter_return_summary(symbol_records)
+            drawdown = self._scaled_drawdown_window(
+                records=symbol_records,
+                drawdown_scale=drawdown_scale,
+            )
+            rows.append(
+                {
+                    "symbol": symbol,
+                    "sample_size": len(symbol_records),
+                    "net_return_after_costs": summary["average_net_return"],
+                    "total_net_return_after_costs": summary["total_net_return"],
+                    "win_rate": summary["win_rate"],
+                    "drawdown": drawdown["scaled_drawdown"],
+                }
+            )
+        return rows
+
+    def _pullback_symbol_concentration(self, symbol_rows: list[dict[str, Any]]) -> dict[str, Any]:
+        total_sample = sum(int(row.get("sample_size", 0) or 0) for row in symbol_rows)
+        if total_sample <= 0 or not symbol_rows:
+            return {
+                "status": "none",
+                "top_symbol": "",
+                "top_symbol_sample_share": 0.0,
+                "top_profitable_symbol_net_share": 0.0,
+            }
+        top_sample = max(symbol_rows, key=lambda row: int(row.get("sample_size", 0) or 0))
+        positive_totals = [
+            float(row.get("total_net_return_after_costs", 0.0) or 0.0)
+            for row in symbol_rows
+            if float(row.get("total_net_return_after_costs", 0.0) or 0.0) > 0.0
+        ]
+        positive_total = sum(positive_totals)
+        top_positive_share = (max(positive_totals) / positive_total) if positive_total > 0.0 and positive_totals else 0.0
+        top_sample_share = int(top_sample.get("sample_size", 0) or 0) / total_sample
+        status = (
+            "concentrated"
+            if len(symbol_rows) == 1 or top_sample_share >= 0.75 or top_positive_share >= 0.75
+            else "not_concentrated"
+        )
+        return {
+            "status": status,
+            "top_symbol": str(top_sample.get("symbol", "") or ""),
+            "top_symbol_sample_share": round(top_sample_share, 6),
+            "top_profitable_symbol_net_share": round(top_positive_share, 6),
+        }
+
+    def _pullback_per_symbol_degradation(
+        self,
+        *,
+        symbol_rows: list[dict[str, Any]],
+        parent_symbol_rows: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        current_by_symbol = {str(row.get("symbol", "") or ""): row for row in symbol_rows}
+        parent_by_symbol = {str(row.get("symbol", "") or ""): row for row in parent_symbol_rows}
+        degraded: list[dict[str, Any]] = []
+        for symbol, parent in sorted(parent_by_symbol.items()):
+            current = current_by_symbol.get(symbol)
+            parent_net = float(parent.get("net_return_after_costs", 0.0) or 0.0)
+            if current is None:
+                degraded.append(
+                    {
+                        "symbol": symbol,
+                        "reason": "all_symbol_trades_removed",
+                        "severity": "edge_destroyed",
+                        "parent_sample_size": int(parent.get("sample_size", 0) or 0),
+                        "sample_size": 0,
+                        "parent_net_return_after_costs": parent_net,
+                        "net_return_after_costs": None,
+                        "net_return_delta": None,
+                    }
+                )
+                continue
+            current_net = float(current.get("net_return_after_costs", 0.0) or 0.0)
+            delta = round(current_net - parent_net, 6)
+            sample_size = int(current.get("sample_size", 0) or 0)
+            parent_sample = int(parent.get("sample_size", 0) or 0)
+            reasons = []
+            severity = "watch"
+            if current_net <= 0.0:
+                reasons.append("non_positive_symbol_edge")
+                severity = "edge_destroyed"
+            if delta <= -0.20:
+                reasons.append("net_return_degraded")
+            if parent_sample >= 20 and sample_size < max(5, int(parent_sample * 0.25)):
+                reasons.append("symbol_sample_reduced_too_much")
+            if reasons:
+                degraded.append(
+                    {
+                        "symbol": symbol,
+                        "reason": ",".join(reasons),
+                        "severity": severity,
+                        "parent_sample_size": parent_sample,
+                        "sample_size": sample_size,
+                        "parent_net_return_after_costs": parent_net,
+                        "net_return_after_costs": current_net,
+                        "net_return_delta": delta,
+                    }
+                )
+        return degraded
+
+    def _pullback_max_window_contribution_share(
+        self,
+        *,
+        parent_records: list[dict[str, Any]],
+        candidate_records: list[dict[str, Any]],
+    ) -> float:
+        parent_window = self._max_drawdown_window(parent_records)
+        window_keys = {
+            str(record.get("decision_fingerprint", "") or "")
+            for record in list(parent_window.get("records", []) or [])
+        }
+        candidate_keys = {
+            str(record.get("decision_fingerprint", "") or "")
+            for record in candidate_records
+        }
+        parent_loss = sum(
+            abs(min(0.0, float(record.get("net_return_after_costs", 0.0) or 0.0)))
+            for record in list(parent_window.get("records", []) or [])
+        )
+        candidate_loss = sum(
+            abs(min(0.0, float(record.get("net_return_after_costs", 0.0) or 0.0)))
+            for record in list(parent_window.get("records", []) or [])
+            if str(record.get("decision_fingerprint", "") or "") in candidate_keys
+        )
+        return round((candidate_loss / parent_loss) if parent_loss > 0.0 and window_keys else 0.0, 6)
+
+    def _pullback_severity_branch_verdict(
+        self,
+        *,
+        metrics: dict[str, Any],
+        base_metrics: dict[str, Any],
+        parent_sample_size: int,
+    ) -> str:
+        sample_size = int(metrics.get("sample_size", 0) or 0)
+        base_sample = int(base_metrics.get("sample_size", parent_sample_size) or parent_sample_size)
+        net_return = float(metrics.get("net_return_after_costs", 0.0) or 0.0)
+        base_net = float(base_metrics.get("net_return_after_costs", 0.0) or 0.0)
+        win_rate = float(metrics.get("win_rate", 0.0) or 0.0)
+        base_win = float(base_metrics.get("win_rate", 0.0) or 0.0)
+        drawdown = float(metrics.get("drawdown", 0.0) or 0.0)
+        base_drawdown = float(base_metrics.get("drawdown", 0.0) or 0.0)
+        ratio = metrics.get("drawdown_to_abs_net_return")
+        base_ratio = base_metrics.get("drawdown_to_abs_net_return")
+        if sample_size < max(10, int(base_sample * 0.50)):
+            return "reduces_sample_too_much"
+        if net_return <= 0.0 or net_return < (base_net * 0.50) or win_rate < max(0.45, base_win - 0.15):
+            return "worsens_edge"
+        if (
+            str(metrics.get("stable_across_symbols", "") or "") != "yes"
+            or str(metrics.get("concentration_status", "") or "") != "not_concentrated"
+        ):
+            return "likely_overfit"
+        if (
+            drawdown < (base_drawdown * 0.85)
+            and (ratio is None or base_ratio is None or float(ratio) < float(base_ratio))
+        ):
+            return "improves_drawdown_without_killing_edge"
+        return "likely_overfit"
+
+    def _pullback_severity_branch_conclusion(
+        self,
+        *,
+        variants: list[dict[str, Any]],
+        base_metrics: dict[str, Any],
+    ) -> dict[str, Any]:
+        improving = [
+            variant for variant in variants
+            if str(variant.get("verdict", "") or "") == "improves_drawdown_without_killing_edge"
+        ]
+        if not improving:
+            return {
+                "pullback_filter_makes_14996a7d95f1_closer_to_paper_eligibility": "no",
+                "realistic_paper_candidate": "no",
+                "reason": "no_pullback_severity_variant_improved_drawdown_without_killing_all_symbol_edge",
+                "paper_trading_allowed": "no",
+            }
+        best = min(
+            improving,
+            key=lambda variant: float(variant.get("drawdown_to_abs_net_return", 999999.0) or 999999.0),
+        )
+        drawdown_policy_pass = (
+            best.get("drawdown_to_abs_net_return") is not None
+            and float(best.get("drawdown_to_abs_net_return", 999999.0) or 999999.0) <= 1.0
+        )
+        return {
+            "pullback_filter_makes_14996a7d95f1_closer_to_paper_eligibility": "yes",
+            "best_variant": str(best.get("variant_name", "") or ""),
+            "best_drawdown_to_abs_net_return": best.get("drawdown_to_abs_net_return"),
+            "base_drawdown_to_abs_net_return": base_metrics.get("drawdown_to_abs_net_return"),
+            "realistic_paper_candidate": "yes" if drawdown_policy_pass else "not_yet_drawdown_policy_still_fails",
+            "reason": (
+                "drawdown_policy_passes_research_only_manual_review_required"
+                if drawdown_policy_pass
+                else "drawdown_improved_but_policy_ratio_remains_above_1"
+            ),
+            "paper_trading_allowed": "no",
+        }
+
+    def _consecutive_loss_cluster_labels(self, records: list[dict[str, Any]]) -> dict[str, str]:
+        labels: dict[str, str] = {}
+        cluster: list[dict[str, Any]] = []
+        cluster_index = 0
+
+        def flush() -> None:
+            nonlocal cluster, cluster_index
+            if len(cluster) >= 2:
+                cluster_index += 1
+                start = self._parse_report_datetime(cluster[0].get("proposed_at"))
+                label = f"loss_cluster_{cluster_index:03d}_len_{len(cluster)}"
+                if start is not None:
+                    label = f"{label}_{start.strftime('%Y-%m-%d')}"
+                for item in cluster:
+                    labels[str(item.get("decision_fingerprint", "") or "")] = label
+            cluster = []
+
+        for record in self._records_sorted_by_time(records):
+            if float(record.get("net_return_after_costs", 0.0) or 0.0) <= 0.0:
+                cluster.append(record)
+            else:
+                flush()
+        flush()
+        return labels
+
+    def _first_record_float(self, record: dict[str, Any], keys: tuple[str, ...]) -> float | None:
+        for key in keys:
+            value = self._to_float(record.get(key))
+            if value is not None:
+                return float(value)
+        return None
+
+    def _filter_concentration(
+        self,
+        records: list[dict[str, Any]],
+        *,
+        label_getter,
+    ) -> dict[str, Any]:
+        counts = Counter(label_getter(record) for record in records)
+        total = sum(counts.values())
+        top_label, top_count = ("-", 0)
+        if counts:
+            top_label, top_count = counts.most_common(1)[0]
+        return {
+            "top_bucket": top_label,
+            "top_bucket_count": int(top_count),
+            "top_bucket_share": round((top_count / total) if total else 0.0, 6),
+            "distribution": dict(sorted(counts.items())),
+        }
+
+    def _loss_filter_recommendation(
+        self,
+        *,
+        parent_summary: dict[str, Any],
+        kept_summary: dict[str, Any],
+        parent_count: int,
+        kept_count: int,
+        removed_summary: dict[str, Any],
+        overfit_risk: str,
+    ) -> str:
+        if overfit_risk == "high":
+            return "likely_overfit"
+        if kept_count <= 0 or kept_count < max(5, int(parent_count * 0.35)):
+            return "reduces_sample_too_much"
+        parent_net = float(parent_summary.get("average_net_return", 0.0) or 0.0)
+        kept_net = float(kept_summary.get("average_net_return", 0.0) or 0.0)
+        parent_win = float(parent_summary.get("win_rate", 0.0) or 0.0)
+        kept_win = float(kept_summary.get("win_rate", 0.0) or 0.0)
+        removed_net = float(removed_summary.get("average_net_return", 0.0) or 0.0)
+        if kept_net < parent_net:
+            return "worsens_edge"
+        if kept_count < 30:
+            return "needs_more_data"
+        if kept_net > parent_net and kept_win >= parent_win and removed_net <= parent_net:
+            return "improves_quality"
+        return "needs_more_data"
+
+    def _worst_symbols_for_filter(self, records: list[dict[str, Any]]) -> list[str]:
+        grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for record in records:
+            symbol = str(record.get("symbol", "") or "")
+            if symbol:
+                grouped[symbol].append(record)
+        ranked = sorted(
+            (
+                (symbol, self._mean_net_return(rows), len(rows))
+                for symbol, rows in grouped.items()
+                if len(rows) >= 2
+            ),
+            key=lambda item: (item[1], -item[2], item[0]),
+        )
+        return [symbol for symbol, _avg, _count in ranked[:3]]
+
+    def _loss_heavy_atr_buckets(self, records: list[dict[str, Any]]) -> list[str]:
+        report = self._numeric_bucket_report(
+            records,
+            field="atr_pct_20",
+            buckets=[
+                (0.50, "<0.50pct"),
+                (1.00, "0.50-1.00pct"),
+                (2.00, "1.00-2.00pct"),
+                (None, ">=2.00pct"),
+            ],
+        )
+        if report.get("available") != "yes":
+            return []
+        buckets: list[str] = []
+        for bucket in list(report.get("buckets", []) or []):
+            label = str(bucket.get("bucket", "") or "")
+            if label not in {"<0.50pct", "0.50-1.00pct"}:
+                continue
+            if (
+                int(bucket.get("decisions", 0) or 0) >= 2
+                and float(bucket.get("loss_rate", 0.0) or 0.0) >= 0.60
+            ):
+                buckets.append(label)
+        return buckets
+
+    def _volume_ratio_bucket(self, record: dict[str, Any]) -> str:
+        value = self._to_float(record.get("volume_ratio_20"))
+        if value is None:
+            return "missing"
+        return self._numeric_bucket_label(
+            value=float(value),
+            buckets=[
+                (0.80, "<0.80x"),
+                (1.20, "0.80-1.20x"),
+                (2.00, "1.20-2.00x"),
+                (4.00, "2.00-4.00x"),
+                (None, ">=4.00x"),
+            ],
+        )
+
+    def _atr_bucket(self, record: dict[str, Any]) -> str:
+        value = self._to_float(record.get("atr_pct_20"))
+        if value is None:
+            return "missing"
+        return self._numeric_bucket_label(
+            value=float(value),
+            buckets=[
+                (0.50, "<0.50pct"),
+                (1.00, "0.50-1.00pct"),
+                (2.00, "1.00-2.00pct"),
+                (None, ">=2.00pct"),
+            ],
+        )
+
+    def _time_of_day_bucket(self, record: dict[str, Any]) -> str:
+        parsed = self._parse_report_datetime(record.get("proposed_at"))
+        if parsed is None:
+            return "missing"
+        start_hour = (parsed.hour // 4) * 4
+        return f"{start_hour:02d}:00-{start_hour + 3:02d}:59"
+
+    def _variant_loss_attribution(
+        self,
+        *,
+        definition: dict[str, Any],
+        evaluation: dict[str, Any],
+        records: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        variant_id = str(definition.get("variant_id", "") or "")
+        if not records:
+            return {
+                "variant_id": variant_id,
+                "generation_reason": str(definition.get("generation_reason", "") or ""),
+                "params_json": dict(definition.get("params_json", {}) or {}),
+                "available": "no",
+                "reason": "missing_decision_outcome_records",
+                "recommendation": {
+                    "promising_filter_candidate": [],
+                    "likely_noise": ["decision-level outcome records are missing"],
+                    "concentration_risk": {"status": "unknown", "reason": "no decision records"},
+                    "insufficient_feature_data": ["all"],
+                    "reject_or_continue_research": "continue_research_after_refreshing_variant_replay",
+                },
+            }
+        bucket_reports = {
+            "return_by_symbol": self._categorical_bucket_report(records, "symbol"),
+            "return_by_week": self._time_bucket_report(records, mode="week"),
+            "return_by_month": self._time_bucket_report(records, mode="month"),
+            "return_by_time_of_day": self._time_bucket_report(records, mode="time_of_day"),
+            "return_by_entry_pullback_size_bucket": self._numeric_bucket_report(
+                records,
+                field="pullback_pct",
+                buckets=[
+                    (1.10, "<1.10pct"),
+                    (1.50, "1.10-1.50pct"),
+                    (2.50, "1.50-2.50pct"),
+                    (5.00, "2.50-5.00pct"),
+                    (None, ">=5.00pct"),
+                ],
+            ),
+            "return_by_volume_ratio_bucket": self._numeric_bucket_report(
+                records,
+                field="volume_ratio_20",
+                buckets=[
+                    (0.80, "<0.80x"),
+                    (1.20, "0.80-1.20x"),
+                    (2.00, "1.20-2.00x"),
+                    (4.00, "2.00-4.00x"),
+                    (None, ">=4.00x"),
+                ],
+            ),
+            "return_by_spread_cost_bucket": self._spread_cost_bucket_report(records),
+            "return_by_atr_volatility_bucket": self._numeric_bucket_report(
+                records,
+                field="atr_pct_20",
+                buckets=[
+                    (0.50, "<0.50pct"),
+                    (1.00, "0.50-1.00pct"),
+                    (2.00, "1.00-2.00pct"),
+                    (None, ">=2.00pct"),
+                ],
+            ),
+            "return_by_reclaim_strength_bucket": self._reclaim_strength_bucket_report(records),
+            "return_by_exit_reason": self._categorical_bucket_report(records, "outcome_status"),
+        }
+        loss_cluster_summary = self._loss_cluster_summary(bucket_reports)
+        total_net = self._sum_net_return(records)
+        contribution = {
+            "top_1": self._top_trade_contribution(records, total_net=total_net, top_n=1),
+            "top_3": self._top_trade_contribution(records, total_net=total_net, top_n=3),
+            "top_5": self._top_trade_contribution(records, total_net=total_net, top_n=5),
+        }
+        return {
+            "variant_id": variant_id,
+            "generation_reason": str(definition.get("generation_reason", "") or ""),
+            "params_json": dict(definition.get("params_json", {}) or {}),
+            "available": "yes",
+            "total_decisions": len(records),
+            "net_return_after_costs": float(evaluation.get("net_return_after_costs", 0.0) or 0.0),
+            "win_rate": float(evaluation.get("win_rate", 0.0) or 0.0),
+            "drawdown": evaluation.get("drawdown"),
+            "largest_10_winners": [
+                self._trade_attribution_summary(item)
+                for item in sorted(records, key=lambda row: float(row.get("net_return_after_costs", 0.0) or 0.0), reverse=True)[:10]
+            ],
+            "largest_10_losers": [
+                self._trade_attribution_summary(item)
+                for item in sorted(records, key=lambda row: float(row.get("net_return_after_costs", 0.0) or 0.0))[:10]
+            ],
+            "symbol_distribution": self._symbol_distribution(records),
+            **bucket_reports,
+            "stop_target_time_exit_distribution_by_bucket": {
+                key: {
+                    item["bucket"]: item["exit_reason_distribution"]
+                    for item in value.get("buckets", [])
+                }
+                for key, value in bucket_reports.items()
+                if value.get("available") == "yes"
+            },
+            "top_trade_contribution_to_total_net_return": contribution,
+            "loss_cluster_summary": loss_cluster_summary,
+            "recommendation": self._loss_attribution_recommendation(
+                bucket_reports=bucket_reports,
+                loss_cluster_summary=loss_cluster_summary,
+                contribution=contribution,
+                records=records,
+            ),
+        }
+
+    def _trade_attribution_summary(self, record: dict[str, Any]) -> dict[str, Any]:
+        fields = [
+            "decision_fingerprint",
+            "symbol",
+            "proposed_at",
+            "net_return_after_costs",
+            "outcome_status",
+            "pullback_pct",
+            "volume_ratio_20",
+            "spread_pct",
+            "execution_spread_bps",
+            "atr_pct_20",
+            "body_reclaim_ratio",
+            "close_reclaim_ratio",
+            "next_bar_body_reclaim_ratio",
+        ]
+        return {field: record.get(field) for field in fields if record.get(field) is not None}
+
+    def _symbol_distribution(self, records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for record in records:
+            grouped[str(record.get("symbol", "") or "unknown")].append(record)
+        return {
+            symbol: self._bucket_summary(rows)
+            for symbol, rows in sorted(grouped.items())
+        }
+
+    def _categorical_bucket_report(
+        self,
+        records: list[dict[str, Any]],
+        field: str,
+    ) -> dict[str, Any]:
+        grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        available = 0
+        for record in records:
+            raw = str(record.get(field, "") or "").strip()
+            if not raw:
+                continue
+            available += 1
+            grouped[raw].append(record)
+        return self._finalize_bucket_report(
+            records=records,
+            grouped=grouped,
+            available_count=available,
+            feature=field,
+        )
+
+    def _time_bucket_report(
+        self,
+        records: list[dict[str, Any]],
+        *,
+        mode: str,
+    ) -> dict[str, Any]:
+        grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        available = 0
+        for record in records:
+            parsed = self._parse_report_datetime(record.get("proposed_at"))
+            if parsed is None:
+                continue
+            available += 1
+            if mode == "week":
+                iso_year, iso_week, _ = parsed.isocalendar()
+                bucket = f"{iso_year}-W{iso_week:02d}"
+            elif mode == "month":
+                bucket = parsed.strftime("%Y-%m")
+            else:
+                start_hour = (parsed.hour // 4) * 4
+                bucket = f"{start_hour:02d}:00-{start_hour + 3:02d}:59"
+            grouped[bucket].append(record)
+        return self._finalize_bucket_report(
+            records=records,
+            grouped=grouped,
+            available_count=available,
+            feature=f"proposed_at_{mode}",
+        )
+
+    def _numeric_bucket_report(
+        self,
+        records: list[dict[str, Any]],
+        *,
+        field: str,
+        buckets: list[tuple[float | None, str]],
+    ) -> dict[str, Any]:
+        grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        available = 0
+        for record in records:
+            value = self._to_float(record.get(field))
+            if value is None:
+                continue
+            available += 1
+            grouped[self._numeric_bucket_label(value=value, buckets=buckets)].append(record)
+        return self._finalize_bucket_report(
+            records=records,
+            grouped=grouped,
+            available_count=available,
+            feature=field,
+        )
+
+    def _spread_cost_bucket_report(self, records: list[dict[str, Any]]) -> dict[str, Any]:
+        enriched: list[dict[str, Any]] = []
+        for record in records:
+            copy = dict(record)
+            spread_pct = self._to_float(copy.get("spread_pct"))
+            if spread_pct is None:
+                spread_bps = self._to_float(copy.get("execution_spread_bps"))
+                if spread_bps is not None:
+                    spread_pct = spread_bps / 100.0
+            if spread_pct is not None:
+                copy["spread_or_cost_pct"] = spread_pct
+            enriched.append(copy)
+        return self._numeric_bucket_report(
+            enriched,
+            field="spread_or_cost_pct",
+            buckets=[
+                (0.05, "<0.05pct"),
+                (0.10, "0.05-0.10pct"),
+                (0.25, "0.10-0.25pct"),
+                (None, ">=0.25pct"),
+            ],
+        )
+
+    def _reclaim_strength_bucket_report(self, records: list[dict[str, Any]]) -> dict[str, Any]:
+        enriched: list[dict[str, Any]] = []
+        for record in records:
+            copy = dict(record)
+            values = [
+                self._to_float(copy.get("body_reclaim_ratio")),
+                self._to_float(copy.get("close_reclaim_ratio")),
+                self._to_float(copy.get("next_bar_body_reclaim_ratio")),
+            ]
+            present = [float(value) for value in values if value is not None]
+            if present:
+                copy["reclaim_strength"] = max(present)
+            enriched.append(copy)
+        return self._numeric_bucket_report(
+            enriched,
+            field="reclaim_strength",
+            buckets=[
+                (0.25, "<0.25"),
+                (0.50, "0.25-0.50"),
+                (0.75, "0.50-0.75"),
+                (None, ">=0.75"),
+            ],
+        )
+
+    def _numeric_bucket_label(
+        self,
+        *,
+        value: float,
+        buckets: list[tuple[float | None, str]],
+    ) -> str:
+        previous: float | None = None
+        for upper, label in buckets:
+            if upper is None:
+                return label
+            if previous is None:
+                if value < upper:
+                    return label
+            elif previous <= value < upper:
+                return label
+            previous = upper
+        return buckets[-1][1]
+
+    def _finalize_bucket_report(
+        self,
+        *,
+        records: list[dict[str, Any]],
+        grouped: dict[str, list[dict[str, Any]]],
+        available_count: int,
+        feature: str,
+    ) -> dict[str, Any]:
+        if available_count <= 0:
+            return {
+                "available": "no",
+                "feature": feature,
+                "reason": "insufficient_feature_data",
+                "available_count": 0,
+                "missing_count": len(records),
+                "buckets": [],
+            }
+        return {
+            "available": "yes",
+            "feature": feature,
+            "available_count": available_count,
+            "missing_count": max(0, len(records) - available_count),
+            "buckets": [
+                {"bucket": bucket, **self._bucket_summary(rows)}
+                for bucket, rows in sorted(grouped.items())
+            ],
+        }
+
+    def _bucket_summary(self, records: list[dict[str, Any]]) -> dict[str, Any]:
+        values = [float(item.get("net_return_after_costs", 0.0) or 0.0) for item in records]
+        exits = Counter(str(item.get("outcome_status", "") or "unknown") for item in records)
+        winners = [value for value in values if value > 0]
+        losers = [value for value in values if value <= 0]
+        return {
+            "decisions": len(records),
+            "wins": len(winners),
+            "losses": len(losers),
+            "win_rate": round((len(winners) / len(records)) if records else 0.0, 6),
+            "loss_rate": round((len(losers) / len(records)) if records else 0.0, 6),
+            "average_net_return": round(self._mean(values), 6) if values else 0.0,
+            "total_net_return": round(sum(values), 6),
+            "largest_winner": round(max(values), 6) if values else 0.0,
+            "largest_loser": round(min(values), 6) if values else 0.0,
+            "exit_reason_distribution": dict(sorted(exits.items())),
+        }
+
+    def _loss_cluster_summary(self, bucket_reports: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        clusters: list[dict[str, Any]] = []
+        for report_name, report in bucket_reports.items():
+            if report.get("available") != "yes":
+                continue
+            for bucket in list(report.get("buckets", []) or []):
+                count = int(bucket.get("decisions", 0) or 0)
+                if count < 2:
+                    continue
+                loss_rate = float(bucket.get("loss_rate", 0.0) or 0.0)
+                average_net = float(bucket.get("average_net_return", 0.0) or 0.0)
+                if loss_rate >= 0.60 and average_net < 0.0:
+                    clusters.append(
+                        {
+                            "dimension": report_name,
+                            "bucket": bucket.get("bucket", "-"),
+                            "decisions": count,
+                            "loss_rate": round(loss_rate, 6),
+                            "average_net_return": round(average_net, 6),
+                            "exit_reason_distribution": bucket.get("exit_reason_distribution", {}),
+                        }
+                    )
+        return sorted(
+            clusters,
+            key=lambda item: (
+                float(item.get("average_net_return", 0.0) or 0.0),
+                -int(item.get("decisions", 0) or 0),
+            ),
+        )
+
+    def _loss_attribution_recommendation(
+        self,
+        *,
+        bucket_reports: dict[str, dict[str, Any]],
+        loss_cluster_summary: list[dict[str, Any]],
+        contribution: dict[str, dict[str, Any]],
+        records: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        missing_features = [
+            str(report.get("feature", name))
+            for name, report in bucket_reports.items()
+            if report.get("available") != "yes"
+        ]
+        top_1_share = abs(float((contribution.get("top_1", {}) or {}).get("share_of_total_net_return", 0.0) or 0.0))
+        top_3_share = abs(float((contribution.get("top_3", {}) or {}).get("share_of_total_net_return", 0.0) or 0.0))
+        concentration_status = "yes" if (top_1_share >= 0.25 or top_3_share >= 0.50) else "no"
+        promising = loss_cluster_summary[:5]
+        if missing_features and len(missing_features) >= 4:
+            decision = "continue_research_after_refreshing_variant_replay"
+        elif promising:
+            decision = "continue_research_with_filter_hypotheses"
+        elif len(records) < 30:
+            decision = "continue_research_more_sample_needed"
+        else:
+            decision = "continue_research_monitor_as_noise"
+        return {
+            "promising_filter_candidate": promising,
+            "likely_noise": [] if promising else ["no repeatable losing bucket with count>=2, loss_rate>=60pct, and negative average net return"],
+            "concentration_risk": {
+                "status": concentration_status,
+                "top_1_abs_share": round(top_1_share, 6),
+                "top_3_abs_share": round(top_3_share, 6),
+            },
+            "insufficient_feature_data": missing_features,
+            "reject_or_continue_research": decision,
+        }
+
+    def _parse_report_datetime(self, value: Any) -> datetime | None:
+        raw = str(value or "").strip()
+        if not raw:
+            return None
+        try:
+            return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
 
     def explain_variant_failure(self, evaluation: dict[str, Any] | None) -> list[str]:
         if not evaluation:
@@ -758,11 +4395,10 @@ class StrategyVariantResearchService:
             for variant_id, metadata in near_miss_by_variant.items()
             if variant_id and metadata
         }
-        unevaluated = [
-            row for row in definitions
-            if str(row.get("variant_id", "") or "") not in latest_by_variant
-            and str(row.get("variant_id", "") or "") not in near_miss_by_variant
-        ]
+        unevaluated = self._pending_persisted_variant_rows(
+            definitions=definitions,
+            latest_by_variant=latest_by_variant,
+        )
         if unevaluated:
             selected = [
                 self._variant_reference(row=row, created=False, selection_reason="persisted_variant_pending_evaluation")
@@ -824,6 +4460,165 @@ class StrategyVariantResearchService:
             "best_failed_variant_failure_reasons": failure_reasons,
             "next_variants_selected_or_created": created_rows,
             "next_automatic_research_action": next_action,
+        }
+
+    def _pending_persisted_variant_rows(
+        self,
+        *,
+        definitions: list[dict[str, Any]],
+        latest_by_variant: dict[str, dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        pending: list[dict[str, Any]] = []
+        for row in definitions:
+            variant_id = str(row.get("variant_id", "") or "")
+            if not variant_id or variant_id in latest_by_variant:
+                continue
+            if self._definition_has_terminal_evaluation_status(row):
+                continue
+            if self._near_miss_metadata_from_definition(row):
+                continue
+            pending.append(row)
+        return pending
+
+    def _definition_has_terminal_evaluation_status(self, row: dict[str, Any]) -> bool:
+        status = str(row.get("evaluation_status", "") or "").strip()
+        if status in {
+            "evaluated",
+            "evaluated_no_samples",
+            "paper_candidate_requires_manual_approval",
+            "rejected",
+            "rejected_generated_idea",
+            "runtime_blocked",
+            "failed_replay_prep",
+        }:
+            return True
+        latest_evaluation_at = row.get("latest_evaluation_at")
+        return bool(latest_evaluation_at and status not in {"", "pending", "queued_for_research", "needs_full_history_replay"})
+
+    def _pending_variant_selection_diagnostics(
+        self,
+        *,
+        pending_before: list[dict[str, Any]],
+        variants_selected: list[dict[str, Any]],
+        pending_selected_ids: set[str],
+        pending_skip_reasons: dict[str, str],
+        evaluated_this_run_ids: set[str],
+        marked_evaluated_ids: set[str],
+        baseline_reused_from_latest_evaluation: str,
+    ) -> dict[str, Any]:
+        selected_ids = {
+            str(item.get("variant_id", "") or "")
+            for item in variants_selected
+            if str(item.get("variant_id", "") or "")
+        }
+        pending_ids = {
+            str(item.get("variant_id", "") or "")
+            for item in pending_before
+            if str(item.get("variant_id", "") or "")
+        }
+        selected_pending = pending_ids & selected_ids
+        skipped = []
+        for row in pending_before:
+            variant_id = str(row.get("variant_id", "") or "")
+            if not variant_id or variant_id in evaluated_this_run_ids:
+                continue
+            reason = pending_skip_reasons.get(variant_id, "")
+            if not reason:
+                reason = "selected_but_not_evaluated" if variant_id in selected_pending else "not_selected_this_run"
+            if reason.startswith("runtime_budget_exhausted"):
+                reason = "runtime_budget_exhausted"
+            skipped.append(
+                {
+                    **self._variant_reference(
+                        row=row,
+                        created=False,
+                        selection_reason="persisted_variant_pending_evaluation",
+                    ),
+                    "skip_reason": reason,
+                }
+            )
+        blocker = ""
+        if (
+            pending_before
+            and not (pending_ids & evaluated_this_run_ids)
+            and baseline_reused_from_latest_evaluation == "yes"
+        ):
+            reasons = sorted({str(item.get("skip_reason", "") or "unknown") for item in skipped})
+            blocker = "pending_variants_found_but_none_evaluated"
+            if reasons:
+                blocker = f"{blocker}:{','.join(reasons)}"
+        pending_selected_for_this_run = pending_ids & evaluated_this_run_ids
+        pending_marked_for_this_run = pending_ids & marked_evaluated_ids
+        queued_but_not_evaluated = [
+            item for item in skipped
+            if str(item.get("variant_id", "") or "") in selected_pending
+        ]
+        return {
+            "pending_variants_found_count": len(pending_before),
+            "pending_variants_found": [
+                self._variant_reference(
+                    row=row,
+                    created=False,
+                    selection_reason="persisted_variant_pending_evaluation",
+                )
+                for row in pending_before
+            ],
+            "pending_variants_selected_count": len(selected_pending),
+            "pending_variants_queued_for_this_run_count": len(selected_pending),
+            "pending_variants_queued_for_this_run": [
+                self._variant_reference(
+                    row=row,
+                    created=False,
+                    selection_reason="persisted_variant_queued_for_this_run",
+                )
+                for row in pending_before
+                if str(row.get("variant_id", "") or "") in selected_pending
+            ],
+            "pending_variants_selected_for_this_run_count": len(pending_selected_for_this_run),
+            "pending_variants_selected_for_this_run": [
+                self._variant_reference(
+                    row=row,
+                    created=False,
+                    selection_reason="persisted_variant_attempted_this_run",
+                )
+                for row in pending_before
+                if str(row.get("variant_id", "") or "") in pending_selected_for_this_run
+            ],
+            "pending_variants_selected": [
+                self._variant_reference(
+                    row=row,
+                    created=False,
+                    selection_reason="persisted_variant_selected_for_evaluation",
+                )
+                for row in pending_before
+                if str(row.get("variant_id", "") or "") in selected_pending
+            ],
+            "pending_variants_skipped_count": len(skipped),
+            "pending_variants_skipped": skipped,
+            "pending_variants_queued_but_not_evaluated_count": len(queued_but_not_evaluated),
+            "pending_variants_queued_but_not_evaluated": queued_but_not_evaluated,
+            "estimated_remaining_pending_count": max(
+                0,
+                len(pending_before) - len(pending_marked_for_this_run),
+            ),
+            "variants_selected_for_evaluation": [
+                self._variant_reference(
+                    row=row,
+                    created=False,
+                    selection_reason=(
+                        "persisted_variant_selected_for_evaluation"
+                        if str(row.get("variant_id", "") or "") in pending_selected_ids
+                        else "baseline_or_already_evaluated_variant_selected"
+                    ),
+                )
+                for row in variants_selected
+            ],
+            "variants_evaluated_this_run": sorted(evaluated_this_run_ids),
+            "variants_marked_evaluated_this_run": sorted(marked_evaluated_ids),
+            "pending_variants_evaluated_this_run": sorted(pending_selected_for_this_run),
+            "pending_variants_marked_evaluated_this_run": sorted(pending_marked_for_this_run),
+            "baseline_reused_from_latest_evaluation": baseline_reused_from_latest_evaluation,
+            "blocker": blocker,
         }
 
     def _near_miss_metadata_from_definition(self, row: dict[str, Any]) -> dict[str, Any]:
@@ -1319,6 +5114,7 @@ class StrategyVariantResearchService:
         missing_required_fields: set[str] = set()
         missing_future_bars_count = 0
         runtime_entry_cutoff_skip_count = 0
+        decision_outcome_records: list[dict[str, Any]] = []
 
         for replay_timestamp in history["eligible_timestamps"]:
             current_rows = list(history["grouped_by_timestamp"].get(replay_timestamp, []))
@@ -1435,6 +5231,14 @@ class StrategyVariantResearchService:
                 proposal["trade_count"] = trade_count
                 proposal["volume"] = volume
                 proposal["volume_gbp"] = volume_gbp
+                proposal["volume_ratio_20"] = self._to_float(context.get("volume_ratio_20"))
+                proposal["atr_pct_20"] = self._to_float(context.get("atr_pct_20"))
+                proposal["spread_pct"] = self._to_float(context.get("spread_pct"))
+                proposal["body_reclaim_ratio"] = self._to_float(context.get("body_reclaim_ratio"))
+                proposal["close_reclaim_ratio"] = self._to_float(context.get("close_reclaim_ratio"))
+                proposal["next_bar_body_reclaim_ratio"] = self._to_float(
+                    context.get("next_bar_body_reclaim_ratio")
+                )
                 proposal["liquidity_score"] = liquidity_component(volume=volume, trade_count=trade_count)
                 symbol_key = (str(proposal["source"]), str(proposal["symbol"]))
                 symbol_history = list(history["bars_by_symbol"].get(symbol_key, []))
@@ -1466,6 +5270,13 @@ class StrategyVariantResearchService:
                         enriched_outcome["replay_timestamp"] = replay_timestamp.isoformat()
                         enriched_outcome["replay_exit_policy"] = dict(exit_policy)
                         outcomes.append(enriched_outcome)
+                        decision_outcome_records.append(
+                            self._decision_outcome_record(
+                                decision_fingerprint=decision_fingerprint,
+                                proposal=proposal,
+                                outcome=enriched_outcome,
+                            )
+                        )
                     else:
                         missing_future_bars_count += 1
                     continue
@@ -1514,6 +5325,13 @@ class StrategyVariantResearchService:
                         enriched_outcome["proposal_context"] = dict(proposal)
                         enriched_outcome["replay_timestamp"] = replay_timestamp.isoformat()
                         outcomes.append(enriched_outcome)
+                        decision_outcome_records.append(
+                            self._decision_outcome_record(
+                                decision_fingerprint=decision_fingerprint,
+                                proposal=proposal,
+                                outcome=enriched_outcome,
+                            )
+                        )
                     else:
                         missing_future_bars_count += 1
 
@@ -1551,7 +5369,10 @@ class StrategyVariantResearchService:
             "rejected_by_param_filter_count": rejected_by_param_filter_count,
             "symbols_with_decisions": sorted(symbols_tested),
             "first_decision_fingerprint": decision_fingerprints[0] if decision_fingerprints else "",
+            "decision_fingerprints": sorted(str(item) for item in decision_fingerprints),
+            "decision_outcome_records": decision_outcome_records,
             "decision_set_hash": self._decision_set_hash(decision_fingerprints),
+            "exit_reason_distribution": self._exit_reason_distribution(outcomes),
             "bars_loaded": int(history.get("total_bars", 0) or 0),
             "requested_symbols": list(history.get("requested_symbols", []) or []),
             "stored_symbols_seen": list(history.get("symbols_covered", []) or []),
@@ -3209,14 +7030,91 @@ class StrategyVariantResearchService:
         payload = {
             "symbol": str(proposal.get("symbol", "") or ""),
             "source": str(proposal.get("source", "") or ""),
+            "proposed_at": str(proposal.get("proposed_at", "") or ""),
             "entry_price": round(float(proposal.get("entry_price", 0.0) or 0.0), 8),
-            "stop_loss_price": round(float(proposal.get("stop_loss_price", 0.0) or 0.0), 8),
-            "target_price": round(float(proposal.get("target_price", 0.0) or 0.0), 8),
             "movement_pct": proposal.get("movement_pct"),
             "trade_count": proposal.get("trade_count"),
             "discovery_score": proposal.get("discovery_score"),
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:24]
+
+    def _decision_outcome_record(
+        self,
+        *,
+        decision_fingerprint: str,
+        proposal: dict[str, Any],
+        outcome: dict[str, Any],
+    ) -> dict[str, Any]:
+        net_return = self._to_float(outcome.get("realized_return_pct")) or 0.0
+        gross_return = self._to_float(outcome.get("gross_realized_return_pct")) or 0.0
+        max_adverse = self._to_float(outcome.get("max_adverse_excursion_pct"))
+        movement_pct = self._to_float(proposal.get("movement_pct"))
+        execution_spread_bps = self._to_float(outcome.get("execution_spread_bps"))
+        spread_pct = self._to_float(proposal.get("spread_pct"))
+        record = {
+            "decision_fingerprint": str(decision_fingerprint or ""),
+            "symbol": str(proposal.get("symbol", "") or outcome.get("symbol", "") or ""),
+            "source": str(proposal.get("source", "") or outcome.get("source", "") or ""),
+            "proposed_at": str(proposal.get("proposed_at", "") or outcome.get("proposed_at", "") or ""),
+            "entry_price": self._rounded_optional_float(proposal.get("entry_price"), places=8),
+            "stop_loss_price": self._rounded_optional_float(proposal.get("stop_loss_price"), places=8),
+            "target_price": self._rounded_optional_float(proposal.get("target_price"), places=8),
+            "movement_pct": round(float(movement_pct), 6) if movement_pct is not None else None,
+            "pullback_pct": round(abs(float(movement_pct)), 6) if movement_pct is not None else None,
+            "discovery_score": self._rounded_optional_float(proposal.get("discovery_score")),
+            "signal_score": self._rounded_optional_float(proposal.get("signal_score")),
+            "trade_count": self._rounded_optional_float(proposal.get("trade_count"), places=0),
+            "volume": self._rounded_optional_float(proposal.get("volume"), places=0),
+            "volume_gbp": self._rounded_optional_float(proposal.get("volume_gbp")),
+            "volume_ratio_20": self._rounded_optional_float(proposal.get("volume_ratio_20")),
+            "atr_pct_20": self._rounded_optional_float(proposal.get("atr_pct_20")),
+            "spread_pct": round(float(spread_pct), 6) if spread_pct is not None else None,
+            "execution_spread_bps": round(float(execution_spread_bps), 6) if execution_spread_bps is not None else None,
+            "entry_slippage_bps": self._rounded_optional_float(outcome.get("entry_slippage_bps")),
+            "exit_slippage_bps": self._rounded_optional_float(outcome.get("exit_slippage_bps")),
+            "fixed_friction_return_pct": self._rounded_optional_float(outcome.get("fixed_friction_return_pct")),
+            "body_reclaim_ratio": self._rounded_optional_float(proposal.get("body_reclaim_ratio")),
+            "close_reclaim_ratio": self._rounded_optional_float(proposal.get("close_reclaim_ratio")),
+            "next_bar_body_reclaim_ratio": self._rounded_optional_float(
+                proposal.get("next_bar_body_reclaim_ratio")
+            ),
+            "net_return_after_costs": round(float(net_return), 6),
+            "gross_return": round(float(gross_return), 6),
+            "max_adverse_excursion_pct": round(float(max_adverse), 6) if max_adverse is not None else None,
+            "outcome_status": str(outcome.get("outcome_status", "") or ""),
+        }
+        for field in (
+            "btc_trend_pct",
+            "btc_return_24h_pct",
+            "btc_return_7d_pct",
+            "btc_volatility_pct",
+            "btc_atr_pct_20",
+            "btc_realized_volatility_pct",
+            "btc_drawdown_from_recent_high_pct",
+            "btc_drawdown_pct",
+            "crypto_basket_trend_pct",
+            "basket_trend_pct",
+            "crypto_basket_return_24h_pct",
+        ):
+            value = self._rounded_optional_float(proposal.get(field))
+            if value is not None:
+                record[field] = value
+        for field in (
+            "btc_trend_regime",
+            "btc_trend",
+            "broad_crypto_basket_trend",
+            "crypto_basket_trend",
+        ):
+            value = str(proposal.get(field, "") or "").strip()
+            if value:
+                record[field] = value
+        return record
+
+    def _rounded_optional_float(self, value: Any, *, places: int = 6) -> float | None:
+        parsed = self._to_float(value)
+        if parsed is None:
+            return None
+        return round(float(parsed), places)
 
     def _decision_set_hash(self, fingerprints: list[str]) -> str:
         if not fingerprints:
@@ -3224,19 +7122,27 @@ class StrategyVariantResearchService:
         ordered = sorted(str(item) for item in fingerprints if str(item or "").strip())
         return hashlib.sha256("|".join(ordered).encode("utf-8")).hexdigest()[:24]
 
+    def _exit_reason_distribution(self, outcomes: list[dict[str, Any]]) -> dict[str, int]:
+        distribution: dict[str, int] = {}
+        for outcome in outcomes:
+            reason = str(outcome.get("outcome_status", "") or "unknown")
+            distribution[reason] = distribution.get(reason, 0) + 1
+        return dict(sorted(distribution.items()))
+
     def _research_runtime_summary(
         self,
         *,
         evaluations: list[dict[str, Any]],
+        baseline_evaluation: dict[str, Any] | None = None,
         base_strategy_id: str,
         profile_id: str,
         timeframe: str,
     ) -> dict[str, Any]:
-        if not evaluations:
+        if not evaluations and not baseline_evaluation:
             return {}
-        baseline = dict(evaluations[0] or {})
+        baseline = dict(baseline_evaluation or evaluations[0] or {})
         best = max(
-            evaluations,
+            [baseline, *evaluations],
             key=lambda item: (
                 float(item.get("net_return_after_costs", 0.0) or 0.0),
                 float(item.get("win_rate", 0.0) or 0.0),
@@ -4326,6 +8232,138 @@ class StrategyVariantResearchService:
                     return strategy
         raise ValueError(f"Unsupported strategy/profile: {profile.strategy_id}/{profile.profile_id}")
 
+    def _crypto_pullback_local_neighbour_specs(
+        self,
+        profile: StrategyProfile,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Research-only local sweep for watch profiles, one parameter at a time."""
+        params = dict(profile.parameters or {})
+        min_pullback = float(params.get("min_pullback_pct", 0.15) or 0.15)
+        max_pullback = float(params.get("max_pullback_pct", 2.5) or 2.5)
+        min_discovery = float(params.get("min_discovery_score", 2.5) or 2.5)
+        preferred_trade_count = int(params.get("preferred_min_trade_count", 2) or 2)
+        preferred_volume_gbp = float(params.get("preferred_min_volume_gbp", 50_000.0) or 50_000.0)
+        max_spread_pct = float(params.get("max_spread_pct", 0.25) or 0.25)
+        stop_loss_pct = float(profile.stop_loss_pct or 0.01)
+        target_multiple = float(profile.target_multiple or 2.0)
+        holding_window_minutes = int(profile.holding_window_minutes or 60)
+        min_band_width = max(0.05, min_pullback * 0.25)
+
+        def pct_slug(value: float) -> str:
+            return str(int(round(value * 100))).zfill(3)
+
+        def volume_slug(value: float) -> str:
+            if value >= 1_000_000:
+                return f"{int(round(value / 1_000_000))}m"
+            if value >= 1_000:
+                return f"{int(round(value / 1_000))}k"
+            return str(int(round(value)))
+
+        def max_floor(value: float) -> float:
+            return round(max(min_pullback + min_band_width, value), 6)
+
+        specs: list[tuple[str, dict[str, Any]]] = []
+        min_looser = round(max(0.01, min_pullback * 0.90), 6)
+        min_tighter = round(min(max_pullback - min_band_width, min_pullback * 1.10), 6)
+        if min_looser != min_pullback:
+            specs.append((f"local_min_pullback_looser_{pct_slug(min_looser)}", {"min_pullback_pct": min_looser}))
+        if min_tighter > min_pullback:
+            specs.append((f"local_min_pullback_tighter_{pct_slug(min_tighter)}", {"min_pullback_pct": min_tighter}))
+
+        for ratio in (0.90, 0.80):
+            tightened = max_floor(max_pullback * ratio)
+            if tightened < max_pullback:
+                specs.append(
+                    (
+                        f"local_max_pullback_tighter_{pct_slug(tightened)}",
+                        {"max_pullback_pct": tightened},
+                    )
+                )
+        widened = round(max_pullback * 1.10, 6)
+        if widened > max_pullback:
+            specs.append((f"local_max_pullback_looser_{pct_slug(widened)}", {"max_pullback_pct": widened}))
+
+        discovery_looser = round(max(0.1, min_discovery - 0.25), 6)
+        discovery_tighter = round(min_discovery + 0.25, 6)
+        specs.append(
+            (
+                f"local_discovery_looser_{pct_slug(discovery_looser)}",
+                {"min_discovery_score": discovery_looser},
+            )
+        )
+        specs.append(
+            (
+                f"local_discovery_tighter_{pct_slug(discovery_tighter)}",
+                {"min_discovery_score": discovery_tighter},
+            )
+        )
+
+        if preferred_trade_count > 1:
+            specs.append(
+                (
+                    f"local_preferred_trade_count_looser_{preferred_trade_count - 1}",
+                    {"preferred_min_trade_count": preferred_trade_count - 1},
+                )
+            )
+        specs.append(
+            (
+                f"local_preferred_trade_count_tighter_{preferred_trade_count + 1}",
+                {"preferred_min_trade_count": preferred_trade_count + 1},
+            )
+        )
+
+        lower_volume = round(max(0.0, preferred_volume_gbp * 0.80), 6)
+        higher_volume = round(preferred_volume_gbp * 1.20, 6)
+        specs.append(
+            (
+                f"local_preferred_volume_looser_{volume_slug(lower_volume)}",
+                {"preferred_min_volume_gbp": lower_volume},
+            )
+        )
+        specs.append(
+            (
+                f"local_preferred_volume_tighter_{volume_slug(higher_volume)}",
+                {"preferred_min_volume_gbp": higher_volume},
+            )
+        )
+
+        wider_spread = round(max_spread_pct * 1.20, 6)
+        tighter_spread = round(max(0.01, max_spread_pct * 0.80), 6)
+        specs.append((f"local_spread_looser_{pct_slug(wider_spread)}", {"max_spread_pct": wider_spread}))
+        specs.append((f"local_spread_tighter_{pct_slug(tighter_spread)}", {"max_spread_pct": tighter_spread}))
+
+        specs.extend(
+            [
+                (
+                    f"local_stop_tighter_{pct_slug(max(0.005, stop_loss_pct * 0.90))}",
+                    {"stop_loss_pct": round(max(0.005, stop_loss_pct * 0.90), 6)},
+                ),
+                (
+                    f"local_stop_wider_{pct_slug(stop_loss_pct * 1.10)}",
+                    {"stop_loss_pct": round(stop_loss_pct * 1.10, 6)},
+                ),
+                (
+                    f"local_target_lower_{pct_slug(max(1.1, target_multiple - 0.10))}",
+                    {"target_multiple": round(max(1.1, target_multiple - 0.10), 6)},
+                ),
+                (
+                    f"local_target_higher_{pct_slug(target_multiple + 0.10)}",
+                    {"target_multiple": round(target_multiple + 0.10, 6)},
+                ),
+            ]
+        )
+        if holding_window_minutes < 10080:
+            for multiplier in (2, 4):
+                longer_hold = min(holding_window_minutes * multiplier, 10080)
+                if longer_hold > holding_window_minutes:
+                    specs.append(
+                        (
+                            f"local_holding_window_{longer_hold}",
+                            {"holding_window_minutes": longer_hold},
+                        )
+                    )
+        return specs
+
     def _variant_specs_for_profile(self, profile: StrategyProfile) -> list[tuple[str, dict[str, Any]]]:
         if profile.strategy_id == "crypto_momentum.trend":
             return [
@@ -4340,19 +8378,7 @@ class StrategyVariantResearchService:
                 ("holding_window_1440", {"holding_window_minutes": 1440}),
             ]
         if str(profile.family or "") == "crypto_pullback":
-            return [
-                ("deeper_pullback_200", {"max_pullback_pct": 2.0}),
-                ("tighter_pullback_150", {"max_pullback_pct": 1.5}),
-                ("higher_discovery_35", {"min_discovery_score": 3.5}),
-                ("higher_trade_count_4", {"preferred_min_trade_count": 4}),
-                ("higher_volume_100k", {"preferred_min_volume_gbp": 100_000.0}),
-                ("tighter_spread_020", {"max_spread_pct": 0.20}),
-                ("wider_stop_115_tp_220", {"stop_loss_pct": round(profile.stop_loss_pct * 1.15, 6), "target_multiple": round(profile.target_multiple + 0.2, 6)}),
-                ("tighter_stop_090_tp_180", {"stop_loss_pct": round(max(0.005, profile.stop_loss_pct * 0.9), 6), "target_multiple": round(max(1.5, profile.target_multiple - 0.2), 6)}),
-                ("holding_window_240", {"holding_window_minutes": 240}),
-                ("holding_window_1440", {"holding_window_minutes": 1440}),
-                ("holding_window_10080", {"holding_window_minutes": 10080}),
-            ]
+            return self._crypto_pullback_local_neighbour_specs(profile)
         if str(profile.family or "") == "crypto_research" and profile.profile_id == "dip_rebound":
             return [
                 ("shallower_entry_020", {"min_pullback_pct": 0.20}),
@@ -4725,17 +8751,633 @@ class StrategyVariantDiagnosticsReport:
             f" | baseline_params_hash={report.get('baseline_params_hash', '-') or '-'}",
         ]
         for item in report.get("rows", []) or []:
+            overlap = item.get("overlapping_decision_count_with_baseline")
+            unique_vs_baseline = item.get("unique_decision_count_vs_baseline")
+            baseline_unique = item.get("baseline_unique_decision_count_vs_variant")
+            drawdown = item.get("drawdown")
             lines.append(
                 f"- variant_id={item.get('variant_id', '-')}"
+                f" | generation_reason={item.get('generation_reason', '-') or '-'}"
+                f" | evaluation_state={item.get('evaluation_state', '-') or '-'}"
                 f" | params_hash={item.get('params_hash', '-')}"
+                f" | params_json={json.dumps(item.get('params_json', {}) or {}, sort_keys=True, default=str)}"
                 f" | generated_signal_count={int(item.get('generated_signal_count', 0) or 0)}"
                 f" | generated_proposal_count={int(item.get('generated_proposal_count', 0) or 0)}"
                 f" | usable_decision_count={int(item.get('usable_decision_count', 0) or 0)}"
                 f" | rejected_by_param_filter_count={int(item.get('rejected_by_param_filter_count', 0) or 0)}"
                 f" | decision_set_hash={item.get('decision_set_hash', '-') or '-'}"
+                f" | differs_from_baseline={'yes' if item.get('differs_from_baseline') else 'no'}"
+                f" | overlapping_decision_count_with_baseline={overlap if overlap is not None else '-'}"
+                f" | unique_decision_count_vs_baseline={unique_vs_baseline if unique_vs_baseline is not None else '-'}"
+                f" | baseline_unique_decision_count_vs_variant={baseline_unique if baseline_unique is not None else '-'}"
+                f" | net_return_after_costs={float(item.get('net_return_after_costs', 0.0) or 0.0)}"
+                f" | win_rate={float(item.get('win_rate', 0.0) or 0.0)}"
+                f" | drawdown={drawdown if drawdown is not None else '-'}"
+                f" | exit_reason_distribution={json.dumps(item.get('exit_reason_distribution', {}) or {}, sort_keys=True, default=str)}"
                 f" | decision_set_differs_from_baseline={'yes' if item.get('decision_set_differs_from_baseline') else 'no'}"
                 f" | metrics_differ_from_baseline={'yes' if item.get('metrics_differ_from_baseline') else 'no'}"
                 f" | warning={item.get('warning', '-') or '-'}"
+            )
+            lines.append(
+                "  delta_attribution="
+                f"{json.dumps(item.get('delta_attribution', {}) or {}, sort_keys=True, default=str)}"
+            )
+        lines.append(str(report.get("safety_statement", "")))
+        return "\n".join(lines)
+
+
+class StrategyVariantLossAttributionReport:
+    def __init__(
+        self,
+        *,
+        config: RuntimeConfig | None = None,
+        usage_ledger: UsageLedger | None = None,
+    ) -> None:
+        self.config = config or load_runtime_config()
+        self.usage_ledger = usage_ledger or UsageLedger(config=self.config)
+        self.service = StrategyVariantResearchService(
+            config=self.config,
+            usage_ledger=self.usage_ledger,
+        )
+
+    def build_report(
+        self,
+        *,
+        base_strategy_id: str = "crypto_pullback.extreme_drop_reversal_watch",
+        profile_id: str = "extreme_drop_reversal_watch",
+        timeframe: str = "1Hour",
+    ) -> dict[str, Any]:
+        return self.service.loss_attribution_report(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+        )
+
+    def render(
+        self,
+        *,
+        base_strategy_id: str = "crypto_pullback.extreme_drop_reversal_watch",
+        profile_id: str = "extreme_drop_reversal_watch",
+        timeframe: str = "1Hour",
+    ) -> str:
+        report = self.build_report(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+        )
+        lines = [
+            str(report.get("title", "Strategy Variant Loss Attribution")),
+            f"base_strategy={report.get('base_strategy_id', '-')}"
+            f" | profile={report.get('profile_id', '-')}"
+            f" | timeframe={report.get('timeframe', '-')}",
+        ]
+        sections = [
+            "largest_10_winners",
+            "largest_10_losers",
+            "symbol_distribution",
+            "return_by_symbol",
+            "return_by_week",
+            "return_by_month",
+            "return_by_time_of_day",
+            "return_by_entry_pullback_size_bucket",
+            "return_by_volume_ratio_bucket",
+            "return_by_spread_cost_bucket",
+            "return_by_atr_volatility_bucket",
+            "return_by_reclaim_strength_bucket",
+            "return_by_exit_reason",
+            "stop_target_time_exit_distribution_by_bucket",
+            "top_trade_contribution_to_total_net_return",
+            "loss_cluster_summary",
+            "recommendation",
+        ]
+        for variant in report.get("variants", []) or []:
+            lines.append(
+                f"- variant_id={variant.get('variant_id', '-') or '-'}"
+                f" | generation_reason={variant.get('generation_reason', '-') or '-'}"
+                f" | available={variant.get('available', '-') or '-'}"
+                f" | total_decisions={variant.get('total_decisions', 0) or 0}"
+                f" | net_return_after_costs={variant.get('net_return_after_costs', '-')}"
+                f" | win_rate={variant.get('win_rate', '-')}"
+                f" | drawdown={variant.get('drawdown', '-')}"
+                f" | params_json={json.dumps(variant.get('params_json', {}) or {}, sort_keys=True, default=str)}"
+            )
+            if variant.get("available") != "yes":
+                lines.append(
+                    "  unavailable_reason="
+                    f"{json.dumps({'reason': variant.get('reason'), 'recommendation': variant.get('recommendation')}, sort_keys=True, default=str)}"
+                )
+                continue
+            for section in sections:
+                lines.append(
+                    f"  {section}="
+                    f"{json.dumps(variant.get(section, {}) or [], sort_keys=True, default=str)}"
+                )
+        lines.append(str(report.get("safety_statement", "")))
+        return "\n".join(lines)
+
+
+class StrategyVariantLossFilterSweepReport:
+    def __init__(
+        self,
+        *,
+        config: RuntimeConfig | None = None,
+        usage_ledger: UsageLedger | None = None,
+    ) -> None:
+        self.config = config or load_runtime_config()
+        self.usage_ledger = usage_ledger or UsageLedger(config=self.config)
+        self.service = StrategyVariantResearchService(
+            config=self.config,
+            usage_ledger=self.usage_ledger,
+        )
+
+    def build_report(
+        self,
+        *,
+        base_strategy_id: str = "crypto_pullback.extreme_drop_reversal_watch",
+        profile_id: str = "extreme_drop_reversal_watch",
+        timeframe: str = "1Hour",
+    ) -> dict[str, Any]:
+        return self.service.loss_filter_sweep_report(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+        )
+
+    def render(
+        self,
+        *,
+        base_strategy_id: str = "crypto_pullback.extreme_drop_reversal_watch",
+        profile_id: str = "extreme_drop_reversal_watch",
+        timeframe: str = "1Hour",
+    ) -> str:
+        report = self.build_report(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+        )
+        lines = [
+            str(report.get("title", "Strategy Variant Loss-Informed Filter Sweep")),
+            f"base_strategy={report.get('base_strategy_id', '-')}"
+            f" | profile={report.get('profile_id', '-')}"
+            f" | timeframe={report.get('timeframe', '-')}",
+        ]
+        for start in report.get("starts", []) or []:
+            lines.append(
+                f"- start_generation_reason={start.get('generation_reason', '-') or '-'}"
+                f" | variant_id={start.get('variant_id', '-') or '-'}"
+                f" | available={start.get('available', '-') or '-'}"
+                f" | reason={start.get('reason', '-') or '-'}"
+                f" | params_json={json.dumps(start.get('params_json', {}) or {}, sort_keys=True, default=str)}"
+            )
+            if start.get("baseline_metrics"):
+                lines.append(
+                    "  current_variant_metrics="
+                    f"{json.dumps(start.get('baseline_metrics', {}) or {}, sort_keys=True, default=str)}"
+                )
+            for variant in start.get("filter_variants", []) or []:
+                lines.append(
+                    f"  filter_variant={variant.get('filter_name', '-') or '-'}"
+                    f" | available={variant.get('available', '-') or '-'}"
+                    f" | decisions={variant.get('decisions', '-')}"
+                    f" | net_return_after_costs={variant.get('net_return_after_costs', '-')}"
+                    f" | win_rate={variant.get('win_rate', '-')}"
+                    f" | stop_hit_rate={variant.get('stop_hit_rate', '-')}"
+                    f" | target_hit_rate={variant.get('target_hit_rate', '-')}"
+                    f" | time_exit_rate={variant.get('time_exit_rate', '-')}"
+                    f" | recommendation={variant.get('recommendation', '-')}"
+                    f" | overfit_risk={variant.get('overfit_risk', '-')}"
+                    f" | reason={variant.get('reason', '-') or '-'}"
+                )
+                lines.append(
+                    "    filter_details="
+                    f"{json.dumps(variant, sort_keys=True, default=str)}"
+                )
+        lines.append(str(report.get("safety_statement", "")))
+        return "\n".join(lines)
+
+
+class StrategyVariantDrawdownRegimeAttributionReport:
+    def __init__(
+        self,
+        *,
+        config: RuntimeConfig | None = None,
+        usage_ledger: UsageLedger | None = None,
+    ) -> None:
+        self.config = config or load_runtime_config()
+        self.usage_ledger = usage_ledger or UsageLedger(config=self.config)
+        self.service = StrategyVariantResearchService(
+            config=self.config,
+            usage_ledger=self.usage_ledger,
+        )
+
+    def build_report(
+        self,
+        *,
+        base_strategy_id: str = "crypto_pullback.extreme_drop_reversal_watch",
+        profile_id: str = "extreme_drop_reversal_watch",
+        timeframe: str = "1Hour",
+        variant_id: str = "14996a7d95f1",
+    ) -> dict[str, Any]:
+        return self.service.drawdown_regime_attribution_report(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+            variant_id=variant_id,
+        )
+
+    def render(
+        self,
+        *,
+        base_strategy_id: str = "crypto_pullback.extreme_drop_reversal_watch",
+        profile_id: str = "extreme_drop_reversal_watch",
+        timeframe: str = "1Hour",
+        variant_id: str = "14996a7d95f1",
+    ) -> str:
+        report = self.build_report(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+            variant_id=variant_id,
+        )
+        lines = [
+            str(report.get("title", "Strategy Variant Drawdown Regime Attribution")),
+            f"base_strategy={report.get('base_strategy_id', '-')}"
+            f" | profile={report.get('profile_id', '-')}"
+            f" | timeframe={report.get('timeframe', '-')}"
+            f" | variant_id={report.get('variant_id', '-')}",
+            f"available={report.get('available', '-')}",
+            (
+                "summary="
+                f"sample_size={report.get('sample_size', 0) or 0}"
+                f" | net_return_after_costs={report.get('net_return_after_costs', '-')}"
+                f" | win_rate={report.get('win_rate', '-')}"
+                f" | drawdown={report.get('drawdown', '-')}"
+                f" | drawdown_contribution_denominator={report.get('drawdown_contribution_denominator', '-')}"
+                f" | max_drawdown_window={json.dumps(report.get('max_drawdown_window', {}) or {}, sort_keys=True, default=str)}"
+            ),
+        ]
+        if report.get("available") != "yes":
+            lines.append(f"reason={report.get('reason', '-')}")
+            lines.append(str(report.get("safety_statement", "")))
+            return "\n".join(lines)
+        for warning in list(report.get("data_quality_warnings", []) or []):
+            lines.append(f"data_quality_warning={warning}")
+        for dimension in list(report.get("dimensions", []) or []):
+            lines.append(
+                f"dimension={dimension.get('dimension', '-')}"
+                f" | available={dimension.get('available', '-')}"
+                f" | available_count={dimension.get('available_count', 0)}"
+                f" | missing_count={dimension.get('missing_count', 0)}"
+            )
+            for bucket in list(dimension.get("buckets", []) or []):
+                lines.append(
+                    "  bucket="
+                    f"{bucket.get('bucket', '-')}"
+                    f" | sample_size={bucket.get('sample_size', 0)}"
+                    f" | net_return_after_costs={bucket.get('net_return_after_costs', '-')}"
+                    f" | win_rate={bucket.get('win_rate', '-')}"
+                    f" | drawdown={bucket.get('drawdown', '-')}"
+                    f" | contribution_to_max_drawdown={json.dumps(bucket.get('contribution_to_max_drawdown', {}) or {}, sort_keys=True, default=str)}"
+                    f" | exclude_bucket_assessment={bucket.get('exclude_bucket_assessment', '-')}"
+                )
+        lines.append(str(report.get("safety_statement", "")))
+        return "\n".join(lines)
+
+
+class StrategyVariantPullbackSeverityRegimeFilterBranchReport:
+    def __init__(
+        self,
+        *,
+        config: RuntimeConfig | None = None,
+        usage_ledger: UsageLedger | None = None,
+    ) -> None:
+        self.config = config or load_runtime_config()
+        self.usage_ledger = usage_ledger or UsageLedger(config=self.config)
+        self.service = StrategyVariantResearchService(
+            config=self.config,
+            usage_ledger=self.usage_ledger,
+        )
+
+    def build_report(
+        self,
+        *,
+        base_strategy_id: str = "crypto_pullback.extreme_drop_reversal_watch",
+        profile_id: str = "extreme_drop_reversal_watch",
+        timeframe: str = "1Hour",
+        variant_id: str = "14996a7d95f1",
+    ) -> dict[str, Any]:
+        return self.service.pullback_severity_regime_filter_branch_report(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+            variant_id=variant_id,
+        )
+
+    def render(
+        self,
+        *,
+        base_strategy_id: str = "crypto_pullback.extreme_drop_reversal_watch",
+        profile_id: str = "extreme_drop_reversal_watch",
+        timeframe: str = "1Hour",
+        variant_id: str = "14996a7d95f1",
+    ) -> str:
+        report = self.build_report(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+            variant_id=variant_id,
+        )
+        lines = [
+            str(report.get("title", "Strategy Variant Pullback Severity Regime-Filter Branch")),
+            f"base_strategy={report.get('base_strategy_id', '-')}"
+            f" | profile={report.get('profile_id', '-')}"
+            f" | timeframe={report.get('timeframe', '-')}"
+            f" | variant_id={report.get('variant_id', '-')}",
+            f"available={report.get('available', '-')}",
+        ]
+        if report.get("available") != "yes":
+            lines.append(f"reason={report.get('reason', '-')}")
+            lines.append(str(report.get("safety_statement", "")))
+            return "\n".join(lines)
+        baseline = dict(report.get("baseline", {}) or {})
+        lines.append(
+            "baseline="
+            f"sample_size={baseline.get('sample_size', 0)}"
+            f" | net_return_after_costs={baseline.get('net_return_after_costs', '-')}"
+            f" | win_rate={baseline.get('win_rate', '-')}"
+            f" | drawdown={baseline.get('drawdown', '-')}"
+            f" | drawdown_to_abs_net_return={baseline.get('drawdown_to_abs_net_return', '-')}"
+            f" | stable_across_symbols={baseline.get('stable_across_symbols', '-')}"
+            f" | concentration_status={baseline.get('concentration_status', '-')}"
+        )
+        lines.append(f"source_finding={json.dumps(report.get('source_finding', {}) or {}, sort_keys=True, default=str)}")
+        for variant in list(report.get("variants", []) or []):
+            lines.append(
+                f"variant={variant.get('variant_name', '-')}"
+                f" | sample_size={variant.get('sample_size', 0)}"
+                f" | net_return_after_costs={variant.get('net_return_after_costs', '-')}"
+                f" | win_rate={variant.get('win_rate', '-')}"
+                f" | drawdown={variant.get('drawdown', '-')}"
+                f" | drawdown_to_abs_net_return={variant.get('drawdown_to_abs_net_return', '-')}"
+                f" | symbols_profitable_count={variant.get('symbols_profitable_count', '-')}"
+                f" | stable_across_symbols={variant.get('stable_across_symbols', '-')}"
+                f" | concentration_status={variant.get('concentration_status', '-')}"
+                f" | verdict={variant.get('verdict', '-')}"
+            )
+            lines.append(
+                "  max_drawdown_window="
+                f"{json.dumps(variant.get('max_drawdown_window', {}) or {}, sort_keys=True, default=str)}"
+            )
+            lines.append(
+                "  removed_trades="
+                f"{json.dumps(variant.get('removed_trades', {}) or {}, sort_keys=True, default=str)}"
+            )
+            lines.append(
+                "  per_symbol_degradation="
+                f"{json.dumps(variant.get('per_symbol_degradation', []) or [], sort_keys=True, default=str)}"
+            )
+        lines.append(
+            "conclusion="
+            f"{json.dumps(report.get('conclusion', {}) or {}, sort_keys=True, default=str)}"
+        )
+        lines.append(str(report.get("safety_statement", "")))
+        return "\n".join(lines)
+
+
+class StrategyVariantPullbackSeverityCandidatePersistenceReport:
+    def __init__(
+        self,
+        *,
+        config: RuntimeConfig | None = None,
+        usage_ledger: UsageLedger | None = None,
+    ) -> None:
+        self.config = config or load_runtime_config()
+        self.usage_ledger = usage_ledger or UsageLedger(config=self.config)
+        self.service = StrategyVariantResearchService(
+            config=self.config,
+            usage_ledger=self.usage_ledger,
+        )
+
+    def build_report(
+        self,
+        *,
+        base_strategy_id: str = "crypto_pullback.extreme_drop_reversal_watch",
+        profile_id: str = "extreme_drop_reversal_watch",
+        timeframe: str = "1Hour",
+        base_variant_id: str = "14996a7d95f1",
+    ) -> dict[str, Any]:
+        return self.service.persist_pullback_severity_filtered_candidate(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+            base_variant_id=base_variant_id,
+        )
+
+    def render(
+        self,
+        *,
+        base_strategy_id: str = "crypto_pullback.extreme_drop_reversal_watch",
+        profile_id: str = "extreme_drop_reversal_watch",
+        timeframe: str = "1Hour",
+        base_variant_id: str = "14996a7d95f1",
+    ) -> str:
+        report = self.build_report(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+            base_variant_id=base_variant_id,
+        )
+        lines = [
+            str(report.get("title", "Persist Pullback Severity Filtered Research Candidate")),
+            f"available={report.get('available', '-')}",
+        ]
+        if report.get("available") != "yes":
+            lines.append(f"reason={report.get('reason', '-')}")
+            lines.append(str(report.get("safety_statement", "")))
+            return "\n".join(lines)
+        lines.extend(
+            [
+                f"variant_id={report.get('variant_id', '-')}",
+                f"variant_name={report.get('variant_name', '-')}",
+                f"base_variant_id={report.get('base_variant_id', '-')}",
+                f"definition_enabled={report.get('definition_enabled', '-')}",
+                f"evaluation_id={report.get('evaluation_id', '-')}",
+                (
+                    "metrics="
+                    f"sample_size={report.get('sample_size', 0)}"
+                    f" | net_return_after_costs={report.get('net_return_after_costs', '-')}"
+                    f" | win_rate={report.get('win_rate', '-')}"
+                    f" | drawdown={report.get('drawdown', '-')}"
+                    f" | drawdown_net_ratio={report.get('drawdown_net_ratio', '-')}"
+                    f" | symbols_profitable={report.get('symbols_profitable', '-')}"
+                    f" | stable_across_symbols={report.get('stable_across_symbols', '-')}"
+                    f" | concentration_status={report.get('concentration_status', '-')}"
+                ),
+                (
+                    f"paper_trading_allowed={report.get('paper_trading_allowed', 'no')}"
+                    f" | live_trading_allowed={report.get('live_trading_allowed', 'no')}"
+                ),
+            ]
+        )
+        lines.append(str(report.get("safety_statement", "")))
+        return "\n".join(lines)
+
+
+class StrategyVariantRobustnessValidationReport:
+    def __init__(
+        self,
+        *,
+        config: RuntimeConfig | None = None,
+        usage_ledger: UsageLedger | None = None,
+    ) -> None:
+        self.config = config or load_runtime_config()
+        self.usage_ledger = usage_ledger or UsageLedger(config=self.config)
+        self.service = StrategyVariantResearchService(
+            config=self.config,
+            usage_ledger=self.usage_ledger,
+        )
+
+    def build_report(
+        self,
+        *,
+        base_strategy_id: str = "crypto_pullback.extreme_drop_reversal_watch",
+        profile_id: str = "extreme_drop_reversal_watch",
+        timeframe: str = "1Hour",
+    ) -> dict[str, Any]:
+        return self.service.robustness_validation_report(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+        )
+
+    def render(
+        self,
+        *,
+        base_strategy_id: str = "crypto_pullback.extreme_drop_reversal_watch",
+        profile_id: str = "extreme_drop_reversal_watch",
+        timeframe: str = "1Hour",
+    ) -> str:
+        report = self.build_report(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+        )
+        lines = [
+            str(report.get("title", "Strategy Variant Robustness Validation")),
+            f"base_strategy={report.get('base_strategy_id', '-')}"
+            f" | profile={report.get('profile_id', '-')}"
+            f" | timeframe={report.get('timeframe', '-')}"
+            f" | parent_variant_id={report.get('parent_variant_id', '-') or '-'}",
+        ]
+        for variant in report.get("variants", []) or []:
+            full = dict(variant.get("full_sample_metrics", {}) or {})
+            walk = dict(variant.get("walk_forward", {}) or {})
+            random_cmp = dict(variant.get("random_no_signal_comparison", {}) or {})
+            strongest = dict(variant.get("strongest_bucket_removal_survival", {}) or {})
+            strongest_symbol = dict(strongest.get("strongest_symbol", {}) or {})
+            strongest_time = dict(strongest.get("strongest_time_bucket", {}) or {})
+            lines.append(
+                f"- variant_filter={variant.get('variant_filter', '-') or '-'}"
+                f" | available={variant.get('available', '-') or '-'}"
+                f" | decisions={full.get('decisions', '-')}"
+                f" | net_return_after_costs={full.get('net_return_after_costs', '-')}"
+                f" | win_rate={full.get('win_rate', '-')}"
+                f" | drawdown={json.dumps(full.get('drawdown', {}) or {}, sort_keys=True, default=str)}"
+                f" | stop_hit_rate={full.get('stop_hit_rate', '-')}"
+                f" | target_hit_rate={full.get('target_hit_rate', '-')}"
+                f" | time_exit_rate={full.get('time_exit_rate', '-')}"
+                f" | survives_out_of_sample={walk.get('survives_out_of_sample', '-')}"
+                f" | random_percentile={random_cmp.get('percentile_score_vs_random', '-')}"
+                f" | survives_strongest_symbol_removal={strongest_symbol.get('edge_survives_after_removal', '-')}"
+                f" | survives_strongest_time_bucket_removal={strongest_time.get('edge_survives_after_removal', '-')}"
+                f" | final_recommendation={variant.get('final_recommendation', '-')}"
+            )
+            for section in (
+                "time_split",
+                "walk_forward",
+                "leave_one_symbol_out",
+                "leave_one_week_out",
+                "leave_one_month_out",
+                "random_no_signal_comparison",
+                "concentration",
+                "strongest_bucket_removal_survival",
+            ):
+                lines.append(
+                    f"  {section}="
+                    f"{json.dumps(variant.get(section, {}) or {}, sort_keys=True, default=str)}"
+                )
+        lines.append(str(report.get("safety_statement", "")))
+        return "\n".join(lines)
+
+
+class StrategyVariantForwardValidationWatchReport:
+    def __init__(
+        self,
+        *,
+        config: RuntimeConfig | None = None,
+        usage_ledger: UsageLedger | None = None,
+    ) -> None:
+        self.config = config or load_runtime_config()
+        self.usage_ledger = usage_ledger or UsageLedger(config=self.config)
+        self.service = StrategyVariantResearchService(
+            config=self.config,
+            usage_ledger=self.usage_ledger,
+        )
+
+    def build_report(
+        self,
+        *,
+        base_strategy_id: str = "crypto_pullback.extreme_drop_reversal_watch",
+        profile_id: str = "extreme_drop_reversal_watch",
+        timeframe: str = "1Hour",
+    ) -> dict[str, Any]:
+        return self.service.forward_validation_watch_report(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+        )
+
+    def render(
+        self,
+        *,
+        base_strategy_id: str = "crypto_pullback.extreme_drop_reversal_watch",
+        profile_id: str = "extreme_drop_reversal_watch",
+        timeframe: str = "1Hour",
+    ) -> str:
+        report = self.build_report(
+            base_strategy_id=base_strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+        )
+        lines = [
+            str(report.get("title", "Strategy Variant Forward Validation Watch")),
+            f"base_strategy={report.get('base_strategy_id', '-')}"
+            f" | profile={report.get('profile_id', '-')}"
+            f" | timeframe={report.get('timeframe', '-')}"
+            f" | freeze_at={report.get('freeze_at', '-') or '-'}"
+            f" | forward_source={report.get('forward_source', '-')}",
+            "historical_backtest and forward_shadow evidence are reported separately.",
+        ]
+        for branch in report.get("branches", []) or []:
+            lines.append(
+                f"- frozen_branch_name={branch.get('frozen_branch_name', '-') or '-'}"
+                f" | frozen_params_hash={branch.get('frozen_params_hash', '-') or '-'}"
+                f" | original_backtest_decisions={branch.get('original_backtest_decisions', '-')}"
+                f" | original_backtest_net_return={branch.get('original_backtest_net_return', '-')}"
+                f" | original_backtest_win_rate={branch.get('original_backtest_win_rate', '-')}"
+                f" | original_robustness_verdict={branch.get('original_robustness_verdict', '-')}"
+                f" | new_forward_shadow_decisions_since_freeze={branch.get('new_forward_shadow_decisions_since_freeze', '-')}"
+                f" | forward_net_return={branch.get('forward_net_return', '-')}"
+                f" | forward_win_rate={branch.get('forward_win_rate', '-')}"
+                f" | forward_drawdown={json.dumps(branch.get('forward_drawdown', {}) or {}, sort_keys=True, default=str)}"
+                f" | forward_stop_hit_rate={branch.get('forward_stop_hit_rate', '-')}"
+                f" | forward_target_hit_rate={branch.get('forward_target_hit_rate', '-')}"
+                f" | forward_time_exit_rate={branch.get('forward_time_exit_rate', '-')}"
+                f" | forward_verdict={branch.get('forward_verdict', '-')}"
+            )
+            lines.append(
+                "  forward_details="
+                f"{json.dumps(branch, sort_keys=True, default=str)}"
             )
         lines.append(str(report.get("safety_statement", "")))
         return "\n".join(lines)

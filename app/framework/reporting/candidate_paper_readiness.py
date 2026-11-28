@@ -94,10 +94,18 @@ class CandidatePaperReadinessReport:
         manual_paper_approval = bool(promotion.get("paper_approved"))
         live_execution_enabled = bool(getattr(self.config, "live_execution_enabled", False))
         live_kill_switch = bool(getattr(self.config, "live_execution_kill_switch", True))
+        wider_stability = self._best_wider_symbol_stability_evidence(
+            strategy_id=strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+        )
+        wider_variant_id = str(wider_stability.get("variant_id", "") or "")
 
         blockers = list(contract.get("paper_contract_match_blockers", []) or [])
         if definition_missing:
             blockers.append("exact_variant_definition_missing")
+        if definition and bool((dict(definition.get("params_json", {}) or {})).get("research_only")):
+            blockers.append("research_only_variant_not_paper_candidate")
         if not enabled_exact:
             blockers.append("enabled_exact_variant_missing")
         if live_execution_enabled:
@@ -135,6 +143,15 @@ class CandidatePaperReadinessReport:
                 if ready
                 else "blocked_replay_runtime_contract_mismatch"
             ),
+            "wider_symbol_stability_evidence_source": str(wider_stability.get("source", "") or ""),
+            "wider_symbol_stability_variant_id": wider_variant_id,
+            "wider_symbol_stability_sample_size": int(wider_stability.get("sample_size", 0) or 0),
+            "wider_symbol_stability_net_return_after_costs": float(wider_stability.get("net_return_after_costs", 0.0) or 0.0),
+            "wider_symbol_stability_win_rate": float(wider_stability.get("win_rate", 0.0) or 0.0),
+            "wider_symbol_stability_drawdown": wider_stability.get("drawdown"),
+            "wider_symbol_stability_verdict": str(wider_stability.get("verdict", "") or ""),
+            "wider_symbol_stability_concentration_status": str(wider_stability.get("concentration_status", "") or ""),
+            "exact_variant_matches_wider_symbol_stability": yes_no(bool(wider_variant_id) and wider_variant_id == variant_id),
             "blockers": blockers,
             "paper_trading_allowed": yes_no(paper_trading_allowed),
             "paper_orders_placed": 0,
@@ -195,6 +212,16 @@ class CandidatePaperReadinessReport:
                 f" | paper_would_execute_exact_same_rules={report['paper_would_execute_exact_same_rules']}"
                 f" | paper_approval_readiness={report['paper_approval_readiness']}"
             ),
+            (
+                f"wider_symbol_stability_variant_id={report['wider_symbol_stability_variant_id']}"
+                f" | wider_symbol_stability_sample_size={report['wider_symbol_stability_sample_size']}"
+                f" | wider_symbol_stability_net_return_after_costs={report['wider_symbol_stability_net_return_after_costs']}"
+                f" | wider_symbol_stability_win_rate={report['wider_symbol_stability_win_rate']}"
+                f" | wider_symbol_stability_drawdown={report['wider_symbol_stability_drawdown']}"
+                f" | wider_symbol_stability_verdict={report['wider_symbol_stability_verdict']}"
+                f" | wider_symbol_stability_concentration_status={report['wider_symbol_stability_concentration_status']}"
+                f" | exact_variant_matches_wider_symbol_stability={report['exact_variant_matches_wider_symbol_stability']}"
+            ),
             f"blockers={','.join(str(item) for item in report['blockers']) or 'none'}",
             (
                 f"default_notional_usd={report['default_notional_usd']}"
@@ -226,6 +253,61 @@ class CandidatePaperReadinessReport:
             return {}
         record = getter(strategy_id=strategy_id, profile_id=profile_id)
         return dict(record or {})
+
+    def _best_wider_symbol_stability_evidence(
+        self,
+        *,
+        strategy_id: str,
+        profile_id: str,
+        timeframe: str,
+    ) -> dict[str, Any]:
+        getter = getattr(self.usage_ledger, "list_strategy_variant_evaluations", None)
+        if not callable(getter):
+            return {}
+        rows = getter(
+            base_strategy_id=strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+            limit=300,
+        )
+        candidates: list[dict[str, Any]] = []
+        for row in list(rows or []):
+            raw = dict(row.get("raw_json", {}) or {})
+            if str(raw.get("report_type", "") or "") != "symbol_subset_stability_all_symbols":
+                continue
+            if not bool(raw.get("wider_period")):
+                continue
+            aggregate = dict(raw.get("aggregate_summary", {}) or {})
+            concentration = dict(raw.get("concentration_risk", {}) or {})
+            candidates.append(
+                {
+                    "source": "strategy_variant_evaluations.symbol_subset_stability_all_symbols",
+                    "variant_id": str(row.get("variant_id", "") or ""),
+                    "sample_size": int(row.get("sample_size", aggregate.get("sample_size", 0)) or 0),
+                    "net_return_after_costs": float(
+                        row.get("net_return_after_costs", aggregate.get("net_return_after_costs", 0.0)) or 0.0
+                    ),
+                    "win_rate": float(row.get("win_rate", aggregate.get("win_rate", 0.0)) or 0.0),
+                    "drawdown": row.get("drawdown", aggregate.get("drawdown")),
+                    "verdict": str(raw.get("overall_verdict", "") or raw.get("stability_verdict", "") or ""),
+                    "concentration_status": str(concentration.get("status", "") or ""),
+                    "evaluated_at": row.get("evaluated_at"),
+                }
+            )
+        if not candidates:
+            return {}
+        candidates.sort(
+            key=lambda item: (
+                1 if str(item.get("verdict", "") or "") == "stable_across_symbols" else 0,
+                1 if str(item.get("concentration_status", "") or "") == "not_concentrated" else 0,
+                int(item.get("sample_size", 0) or 0),
+                float(item.get("net_return_after_costs", 0.0) or 0.0),
+                float(item.get("win_rate", 0.0) or 0.0),
+                str(item.get("evaluated_at", "") or ""),
+            ),
+            reverse=True,
+        )
+        return dict(candidates[0])
 
     def _profile_for_definition(self, *, definition: dict[str, Any]) -> Any | None:
         params = dict(definition.get("params_json", {}) or {})

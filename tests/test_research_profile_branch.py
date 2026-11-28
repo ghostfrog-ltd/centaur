@@ -102,6 +102,28 @@ class _BranchService(StrategyVariantResearchService):
         self.metrics_by_variant: dict[str, dict[str, Any]] = {}
 
     def _resolve_profile(self, *, base_strategy_id: str, profile_id: str, timeframe: str) -> StrategyProfile:
+        if str(base_strategy_id or "").startswith("crypto_pullback."):
+            return StrategyProfile(
+                strategy_id=base_strategy_id,
+                family="crypto_pullback",
+                profile_id=profile_id,
+                label=profile_id,
+                asset_classes=("crypto",),
+                holding_window_code="1h",
+                holding_window_minutes=60,
+                stop_loss_pct=0.01,
+                target_multiple=2.0,
+                max_signals_per_tick=2,
+                min_signal_score=58.0,
+                parameters={
+                    "min_pullback_pct": 1.0,
+                    "max_pullback_pct": 10.0,
+                    "min_discovery_score": 2.5,
+                    "preferred_min_trade_count": 2,
+                    "preferred_min_volume_gbp": 50_000.0,
+                    "max_spread_pct": 0.25,
+                },
+            )
         if base_strategy_id == "crypto_research.dip_rebound":
             return StrategyProfile(
                 strategy_id=base_strategy_id,
@@ -190,7 +212,8 @@ class _BranchService(StrategyVariantResearchService):
             str(variant.get("base_strategy_id", "") or "") == "crypto_research.dip_rebound"
             or str(getattr(profile, "strategy_id", "") or "") == "crypto_research.dip_rebound"
         )
-        default_symbols = ["BTC/USD", "ETH/USD", "SOL/USD"] if is_dip else ["AAPL", "MSFT"]
+        is_crypto_pullback = str(variant.get("base_strategy_id", "") or "").startswith("crypto_pullback.")
+        default_symbols = ["BTC/USD", "ETH/USD", "SOL/USD"] if (is_dip or is_crypto_pullback) else ["AAPL", "MSFT"]
         self.evaluate_calls.append(variant_id)
         metrics = dict(
             self.metrics_by_variant.get(
@@ -227,7 +250,7 @@ class _BranchService(StrategyVariantResearchService):
             "timeframe": variant.get("timeframe", "1Hour"),
             "replay_id": kwargs.get("replay_id", "replay"),
             "dataset_id": "dataset",
-            "asset_class": "crypto" if is_dip else "equity",
+            "asset_class": "crypto" if (is_dip or is_crypto_pullback) else "equity",
             "symbols_tested": symbols_tested,
             "sample_size": int(metrics.get("sample_size", 0) or 0),
             "gross_return": float(metrics.get("net_return_after_costs", 0.0) or 0.0),
@@ -441,6 +464,126 @@ def _seed_dip_eval(
                 "symbols_with_decisions": symbols,
                 "replay_coverage": {"full_available_history_used": coverage},
             }
+        },
+    )
+
+
+def _crypto_pullback_params(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "min_pullback_pct": 1.0,
+        "max_pullback_pct": 10.0,
+        "min_discovery_score": 2.5,
+        "preferred_min_trade_count": 2,
+        "preferred_min_volume_gbp": 50_000.0,
+        "max_spread_pct": 0.25,
+        "stop_loss_pct": 0.01,
+        "target_multiple": 2.0,
+        "holding_window_minutes": 60,
+    }
+    params.update(overrides or {})
+    return params
+
+
+def _seed_crypto_pullback_definition(
+    ledger: _BranchLedger,
+    *,
+    variant_id: str,
+    parent_variant_id: str = "",
+    generation_reason: str = "baseline_profile",
+    evaluation_status: str = "pending",
+    enabled: bool = False,
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return ledger.ensure_strategy_variant_definition(
+        variant_id=variant_id,
+        base_strategy_id="crypto_pullback.extreme_drop_reversal_watch",
+        profile_id="extreme_drop_reversal_watch",
+        timeframe="1Hour",
+        params=params or _crypto_pullback_params(),
+        created_at=datetime.now().astimezone(),
+        created_by="test",
+        generation_reason=generation_reason,
+        parent_variant_id=parent_variant_id,
+        enabled=enabled,
+        evaluation_status=evaluation_status,
+    )
+
+
+def _seed_crypto_pullback_eval(
+    ledger: _BranchLedger,
+    *,
+    variant_id: str,
+    sample_size: int = 2547,
+    net_return: float = 0.347575,
+    win_rate: float = 0.595603,
+    drawdown: float | None = 0.7717,
+    beats_thresholds: bool = True,
+    symbols_tested: list[str] | None = None,
+    overall_verdict: str = "stable_across_symbols",
+    concentration_status: str = "not_concentrated",
+) -> None:
+    symbols = symbols_tested or ["BTC/USD", "ETH/USD", "SOL/USD"]
+    per_symbol_rows = [
+        {
+            "symbol": symbol,
+            "sample_size": 800,
+            "net_return_after_costs": 0.10,
+            "win_rate": 0.58,
+            "drawdown": 0.20,
+            "stability_verdict": "symbol_promising_and_stable",
+        }
+        for symbol in symbols
+    ]
+    ledger.record_strategy_variant_evaluation(
+        evaluation_id=f"eval-{variant_id}",
+        variant_id=variant_id,
+        base_strategy_id="crypto_pullback.extreme_drop_reversal_watch",
+        profile_id="extreme_drop_reversal_watch",
+        timeframe="1Hour",
+        replay_id="symbol-stability-wide-ALL-SYMBOLS-test",
+        dataset_id="historical_crypto_bars:1Hour:wide_all_symbol_subset",
+        asset_class="crypto",
+        symbols_tested=symbols,
+        sample_size=sample_size,
+        gross_return=net_return,
+        net_return_after_costs=net_return,
+        fees_cost=0.0,
+        spread_cost=0.0,
+        slippage_cost=0.0,
+        win_rate=win_rate,
+        drawdown=drawdown,
+        target_hit_count=500,
+        stop_hit_count=900,
+        time_exit_count=1147,
+        candidates_evaluated=sample_size,
+        proposals_created=sample_size,
+        baseline_variant_id="baseline",
+        baseline_strategy_key="crypto_pullback.extreme_drop_reversal_watch/extreme_drop_reversal_watch/1Hour",
+        baseline_net_return_after_costs=0.0,
+        baseline_win_rate=0.0,
+        beats_baseline=True,
+        beats_thresholds=beats_thresholds,
+        recommended_status="evaluated",
+        evaluated_at=datetime.now().astimezone(),
+        raw={
+            "report_type": "symbol_subset_stability_all_symbols",
+            "wider_period": True,
+            "overall_verdict": overall_verdict,
+            "aggregate_summary": {
+                "sample_size": sample_size,
+                "net_return_after_costs": net_return,
+                "win_rate": win_rate,
+                "drawdown": drawdown,
+            },
+            "symbols_tested": symbols,
+            "symbols_profitable": symbols,
+            "symbols_unprofitable": [],
+            "per_symbol_rows": per_symbol_rows,
+            "concentration_risk": {"status": concentration_status},
+            "diagnostics": {
+                "symbols_with_decisions": symbols,
+                "replay_coverage": {"full_available_history_used": "yes"},
+            },
         },
     )
 
@@ -903,6 +1046,133 @@ class ResearchProfileBranchTests(unittest.TestCase):
         self.assertIn('"role": "best_score"', rendered)
         self.assertIn('"role": "best_drawdown_gap"', rendered)
 
+    def test_crypto_pullback_drawdown_branch_anchors_base_and_reports_all_symbol_policy(self) -> None:
+        ledger, service, runner = self._runner()
+        base_variant = (
+            "crypto_pullback.extreme_drop_reversal_watch:"
+            "extreme_drop_reversal_watch:1Hour:14996a7d95f1"
+        )
+        other_variant = (
+            "crypto_pullback.extreme_drop_reversal_watch:"
+            "extreme_drop_reversal_watch:1Hour:other"
+        )
+        _seed_crypto_pullback_definition(ledger, variant_id=base_variant)
+        _seed_crypto_pullback_definition(
+            ledger,
+            variant_id=other_variant,
+            params=_crypto_pullback_params({"stop_loss_pct": 0.009}),
+        )
+        _seed_crypto_pullback_definition(
+            ledger,
+            variant_id="crypto_pullback.extreme_drop_reversal_watch:extreme_drop_reversal_watch:1Hour:pending-unrelated",
+            params=_crypto_pullback_params({"target_multiple": 1.9}),
+            evaluation_status="pending",
+        )
+        _seed_crypto_pullback_eval(ledger, variant_id=base_variant)
+        ledger.record_strategy_variant_evaluation(
+            evaluation_id=f"eval-latest-{base_variant}",
+            variant_id=base_variant,
+            base_strategy_id="crypto_pullback.extreme_drop_reversal_watch",
+            profile_id="extreme_drop_reversal_watch",
+            timeframe="1Hour",
+            replay_id="profile-branch-latest",
+            dataset_id="historical_crypto_bars:1Hour:30d",
+            asset_class="crypto",
+            symbols_tested=["BTC/USD", "ETH/USD", "SOL/USD"],
+            sample_size=2547,
+            gross_return=0.347575,
+            net_return_after_costs=0.347575,
+            fees_cost=0.0,
+            spread_cost=0.0,
+            slippage_cost=0.0,
+            win_rate=0.595603,
+            drawdown=0.7717,
+            target_hit_count=500,
+            stop_hit_count=900,
+            time_exit_count=1147,
+            candidates_evaluated=2547,
+            proposals_created=2547,
+            baseline_variant_id="baseline",
+            baseline_strategy_key="crypto_pullback.extreme_drop_reversal_watch/extreme_drop_reversal_watch/1Hour",
+            baseline_net_return_after_costs=0.0,
+            baseline_win_rate=0.0,
+            beats_baseline=True,
+            beats_thresholds=True,
+            recommended_status="evaluated",
+            evaluated_at=datetime.now().astimezone(),
+            raw={
+                "diagnostics": {
+                    "symbols_with_decisions": ["BTC/USD", "ETH/USD", "SOL/USD"],
+                    "replay_coverage": {"full_available_history_used": "yes"},
+                }
+            },
+        )
+        _seed_crypto_pullback_eval(
+            ledger,
+            variant_id=other_variant,
+            net_return=0.60,
+            win_rate=0.61,
+            drawdown=0.90,
+        )
+
+        report = runner.run(
+            _options(
+                base_strategy_id="crypto_pullback.extreme_drop_reversal_watch",
+                profile_id="extreme_drop_reversal_watch",
+                timeframe="1Hour",
+                base_variant_id="14996a7d95f1",
+                max_generations=1,
+                children_per_generation=4,
+                patience_generations=1,
+            )
+        )
+        rendered = runner.render(report)
+        child_rows = [row for row in ledger.definitions if row.get("parent_variant_id") == base_variant]
+        allowed_params = {"stop_loss_pct", "target_multiple", "holding_window_minutes"}
+
+        self.assertEqual(report["current_best_before_run"]["variant_id"], base_variant)
+        self.assertTrue(child_rows)
+        self.assertNotIn(
+            "crypto_pullback.extreme_drop_reversal_watch:extreme_drop_reversal_watch:1Hour:pending-unrelated",
+            service.evaluate_calls,
+        )
+        self.assertTrue(
+            all(
+                set((runner._changed_params(parent_params=_crypto_pullback_params(), params=row["params_json"]))).issubset(allowed_params)
+                for row in child_rows
+            )
+        )
+        self.assertIn("drawdown_to_abs_net_return", rendered)
+        self.assertIn("symbols_profitable_count", rendered)
+        self.assertIn("stable_across_symbols", rendered)
+        self.assertIn("drawdown_policy_pass", rendered)
+        self.assertEqual(report["current_best_before_run"]["stable_across_symbols"], "yes")
+        self.assertEqual(report["current_best_before_run"]["concentration_status"], "not_concentrated")
+        self.assertEqual(report["current_best_before_run"]["symbols_profitable_count"], 3)
+        self.assertEqual(report["current_best_before_run"]["drawdown_policy_pass"], "no")
+        self.assertEqual(report["drawdown_reduction_conclusion"]["realistic_paper_candidate"], "no")
+        self.assertEqual(report["paper_trading_allowed"], "no")
+
+    def test_crypto_pullback_base_variant_missing_fails_closed(self) -> None:
+        ledger, _service, runner = self._runner()
+        _seed_crypto_pullback_definition(
+            ledger,
+            variant_id="crypto_pullback.extreme_drop_reversal_watch:extreme_drop_reversal_watch:1Hour:known",
+        )
+
+        report = runner.run(
+            _options(
+                base_strategy_id="crypto_pullback.extreme_drop_reversal_watch",
+                profile_id="extreme_drop_reversal_watch",
+                timeframe="1Hour",
+                base_variant_id="14996a7d95f1",
+            )
+        )
+
+        self.assertFalse(report["root_status"]["accepted"])
+        self.assertIn("base_variant_not_found", report["root_status"]["reason"])
+        self.assertEqual(report["paper_trading_allowed"], "no")
+
     def test_dip_rebound_branch_generates_children_from_real_dip_params(self) -> None:
         ledger, service, runner = self._runner()
         _seed_dip_definition(ledger, variant_id="dip-parent")
@@ -1090,6 +1360,8 @@ class ResearchProfileBranchTests(unittest.TestCase):
             "snapback_generated_equity_6ac8a2d355",
             "--timeframe",
             "1Hour",
+            "--base-variant-id",
+            "14996a7d95f1",
             "--max-generations",
             "3",
             "--children-per-generation",
@@ -1115,6 +1387,7 @@ class ResearchProfileBranchTests(unittest.TestCase):
         self.assertEqual(captured[0].children_per_generation, 5)
         self.assertEqual(captured[0].patience_generations, 2)
         self.assertEqual(captured[0].max_runtime_minutes, 60)
+        self.assertEqual(captured[0].base_variant_id, "14996a7d95f1")
         self.assertEqual(captured[0].param_overrides["stop_loss_pct"], 0.006)
         self.assertEqual(captured[0].param_overrides["target_multiple"], 1.2)
         self.assertIn("branch_root=mean_reversion.snapback/snapback_generated_equity_6ac8a2d355/1Hour", stdout.getvalue())

@@ -20,6 +20,19 @@ from .pipelines import StepDefinition, fx_gbp_reference
 
 CRYPTO_15MIN_MINIMUM_DAYS_REQUIRED = 30
 CRYPTO_15MIN_PREFERRED_DAYS = 90
+DEFAULT_CRYPTO_REPLAY_UNIVERSE = (
+    "AAVE/USD",
+    "AVAX/USD",
+    "BCH/USD",
+    "BTC/USD",
+    "DOGE/USD",
+    "ETH/USD",
+    "LINK/USD",
+    "LTC/USD",
+    "SOL/USD",
+    "UNI/USD",
+    "XRP/USD",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +73,14 @@ class Crypto15MinBackfillRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class CryptoHistoricalBarsBackfillRequest:
+    years: int
+    timeframes: tuple[str, ...]
+    crypto_symbols: tuple[str, ...]
+    dry_run: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class Crypto15MinImportRequest:
     path: str
     crypto_symbols: tuple[str, ...]
@@ -73,6 +94,7 @@ CRYPTO_1DAY_REPORT_TYPE = "historical_crypto_1day_backfill_or_resample"
 CRYPTO_15MIN_DATASET_ID = "historical_crypto_bars:15Min"
 CRYPTO_15MIN_REPORT_TYPE = "historical_crypto_15min_backfill_or_resample"
 CRYPTO_15MIN_IMPORT_REPORT_TYPE = "historical_crypto_15min_bulk_import"
+CRYPTO_HISTORICAL_BACKFILL_REPORT_TYPE = "historical_crypto_bars_backfill"
 
 
 def backfill_equities(context: TickContext) -> dict[str, object]:
@@ -479,6 +501,122 @@ class HistoricalBackfillRunner:
         step_profiles = [
             StepProfile(
                 name="backfill.equity_timeframes",
+                status="ok",
+                started_at=started_at,
+                ended_at=datetime.now().astimezone(),
+                duration_seconds=max(0.0, perf_counter() - started_perf),
+                details=details,
+            )
+        ]
+        ended_at = datetime.now().astimezone()
+        duration_seconds = perf_counter() - started_perf
+        tick_api_usage = self.usage_ledger.list_tick_usage(
+            tick_id=tick_id,
+            usage_date=started_at.date(),
+        )
+        daily_api_usage = self.usage_ledger.list_daily_usage(
+            usage_date=started_at.date(),
+        )
+        daily_estimated_cost_usd = self.usage_ledger.total_estimated_cost_usd(
+            daily_api_usage
+        )
+        report = TickReport(
+            tick_id=tick_id,
+            status="ok",
+            started_at=started_at,
+            ended_at=ended_at,
+            duration_seconds=duration_seconds,
+            step_profiles=step_profiles,
+            state_snapshot=dict(context.state),
+            tick_api_usage=tick_api_usage,
+            daily_api_usage=daily_api_usage,
+            tick_api_request_count=self.usage_ledger.total_requests(tick_api_usage),
+            tick_estimated_cost_usd=self.usage_ledger.total_estimated_cost_usd(
+                tick_api_usage
+            ),
+            daily_api_request_count=self.usage_ledger.total_requests(daily_api_usage),
+            daily_estimated_cost_usd=daily_estimated_cost_usd,
+            daily_warning_threshold_usd=self.config.api_daily_cost_warning_usd,
+            daily_limit_threshold_usd=self.config.api_daily_cost_limit_usd,
+            budget_status=self.usage_ledger.budget_status(
+                daily_estimated_cost_usd=daily_estimated_cost_usd
+            ),
+            operations_backend=self.usage_ledger.backend,
+            operations_backend_detail=self.usage_ledger.backend_detail,
+        )
+        try:
+            report.persisted_tick_run = self.usage_ledger.record_tick_run(report)
+        except Exception as exc:
+            report.persistence_error = f"{type(exc).__name__}: {exc}"
+        self.logger.profiling_summary(report)
+        self.logger.api_usage_summary(report)
+        self.logger.tick_end(report)
+        return report
+
+    def run_crypto_historical_bars_backfill(
+        self,
+        *,
+        years: int = 3,
+        timeframes: tuple[str, ...] = ("1Hour", "15Min"),
+        crypto_symbols: tuple[str, ...] | None = None,
+        dry_run: bool = False,
+    ) -> TickReport:
+        request = CryptoHistoricalBarsBackfillRequest(
+            years=max(1, int(years)),
+            timeframes=self._normalize_crypto_timeframes(timeframes),
+            crypto_symbols=self._resolve_crypto_symbols(crypto_symbols=crypto_symbols),
+            dry_run=bool(dry_run),
+        )
+        started_at = datetime.now().astimezone()
+        started_perf = perf_counter()
+        tick_id = f"backfill-crypto-historical-{started_at.strftime('%Y%m%d-%H%M%S')}"
+        context = TickContext(
+            tick_id=tick_id,
+            started_at=started_at,
+            config=self.config,
+            usage_ledger=self.usage_ledger,
+        )
+        context.state["run"] = {
+            "pipeline": CRYPTO_HISTORICAL_BACKFILL_REPORT_TYPE,
+            "years": request.years,
+            "timeframes": list(request.timeframes),
+            "crypto_symbols": list(request.crypto_symbols),
+            "dry_run": bool(request.dry_run),
+            "safety_guard": "historical_backfill_only_no_orders_no_auto_approvals",
+        }
+        context.state["promotion_mutation_count"] = 0
+        context.state["live_execution_enabled"] = bool(
+            getattr(self.config, "live_execution_enabled", False)
+        )
+
+        self.logger.tick_start(
+            tick_id=tick_id,
+            started_at=started_at,
+            stage_count=max(1, len(request.timeframes)),
+            pipeline_name=CRYPTO_HISTORICAL_BACKFILL_REPORT_TYPE,
+        )
+        self.logger.runtime_summary(config=self.config, started_at=started_at)
+        self.logger.line(
+            (
+                "Crypto Historical Backfill: "
+                f"years={request.years} | "
+                f"timeframes={','.join(request.timeframes)} | "
+                f"symbols={len(request.crypto_symbols)} | "
+                f"dry_run={'yes' if request.dry_run else 'no'}"
+            ),
+            timestamp=started_at,
+        )
+
+        fx_reference = fx_gbp_reference(context)
+        details = self._run_crypto_historical_bars_backfill(
+            context=context,
+            request=request,
+            fx_reference=fx_reference,
+        )
+        context.state["historical_crypto_historical_bars_backfill"] = details
+        step_profiles = [
+            StepProfile(
+                name="backfill.crypto_historical_bars",
                 status="ok",
                 started_at=started_at,
                 ended_at=datetime.now().astimezone(),
@@ -1926,6 +2064,381 @@ class HistoricalBackfillRunner:
         if normalized.endswith("day"):
             return timedelta(days=max(1, int(normalized[:-3] or "1")))
         return timedelta(minutes=15)
+
+    def _resolve_crypto_symbols(
+        self,
+        *,
+        crypto_symbols: tuple[str, ...] | None,
+    ) -> tuple[str, ...]:
+        configured = tuple(
+            str(symbol).strip()
+            for symbol in (
+                crypto_symbols
+                or getattr(self.config, "discovery_crypto_symbols", tuple())
+                or tuple()
+            )
+            if str(symbol).strip()
+        )
+        if configured:
+            return tuple(dict.fromkeys(configured))
+        return DEFAULT_CRYPTO_REPLAY_UNIVERSE
+
+    def _normalize_crypto_timeframes(self, timeframes: tuple[str, ...]) -> tuple[str, ...]:
+        normalized: list[str] = []
+        for raw in timeframes:
+            value = str(raw or "").strip()
+            if not value:
+                continue
+            if value not in {"1Hour", "15Min"}:
+                raise ValueError(f"Unsupported timeframe for Alpaca crypto historical backfill: {value}")
+            normalized.append(value)
+        if not normalized:
+            raise ValueError("At least one timeframe is required for Alpaca crypto historical backfill.")
+        return tuple(dict.fromkeys(normalized))
+
+    def _crypto_backfill_chunk_days(self, timeframe: str) -> int:
+        if timeframe == "15Min":
+            return 7
+        if timeframe == "1Hour":
+            return 90
+        return 30
+
+    def _chunk_ranges(
+        self,
+        *,
+        start_at: datetime,
+        end_at: datetime,
+        chunk_days: int,
+    ) -> list[tuple[datetime, datetime]]:
+        ranges: list[tuple[datetime, datetime]] = []
+        cursor = start_at
+        while cursor < end_at:
+            chunk_end = min(end_at, cursor + timedelta(days=max(1, int(chunk_days))))
+            ranges.append((cursor, chunk_end))
+            cursor = chunk_end
+        return ranges
+
+    def _run_crypto_historical_bars_backfill(
+        self,
+        *,
+        context: TickContext,
+        request: CryptoHistoricalBarsBackfillRequest,
+        fx_reference: dict[str, object],
+    ) -> dict[str, object]:
+        requested_end = context.started_at
+        requested_start = requested_end - timedelta(days=365 * request.years)
+        provider_symbols = list(request.crypto_symbols)
+        normalized_symbols = [self._normalize_symbol(symbol) for symbol in provider_symbols]
+        symbol_map = {
+            self._normalize_symbol(symbol): str(symbol).strip()
+            for symbol in provider_symbols
+            if str(symbol).strip()
+        }
+        market_data = get_market_data_adapter(context, "alpaca")
+        location = str(getattr(context.config, "alpaca_crypto_location", "us") or "us")
+        summary: dict[str, object] = {
+            "report_type": CRYPTO_HISTORICAL_BACKFILL_REPORT_TYPE,
+            "dataset_ids": [f"historical_crypto_bars:{timeframe}" for timeframe in request.timeframes],
+            "asset_class": "crypto",
+            "provider": "alpaca",
+            "source": "alpaca_crypto_data",
+            "provider_location": location,
+            "years": request.years,
+            "requested_start": requested_start.isoformat(),
+            "requested_end": requested_end.isoformat(),
+            "timeframes": list(request.timeframes),
+            "symbols_requested": list(normalized_symbols),
+            "dry_run": bool(request.dry_run),
+            "safety_guard": "historical_backfill_only_no_orders_no_auto_approvals",
+            "paper_trades_created": "no",
+            "live_changed": "no",
+            "alerts_changed": "no",
+            "broker_routing_changed": "no",
+            "current_candidate_changed": "no",
+            "promotion_policy_changed": "no",
+            "timeframe_results": [],
+            "coverage_report": [],
+        }
+        if not normalized_symbols:
+            summary["readiness_status"] = "no_symbols_configured"
+            return summary
+
+        chunk_missing_ranges: dict[tuple[str, str], list[dict[str, str]]] = defaultdict(list)
+        provider_errors: list[dict[str, str]] = []
+        for timeframe in request.timeframes:
+            chunk_days = self._crypto_backfill_chunk_days(timeframe)
+            ranges = self._chunk_ranges(
+                start_at=requested_start,
+                end_at=requested_end,
+                chunk_days=chunk_days,
+            )
+            timeframe_result: dict[str, object] = {
+                "timeframe": timeframe,
+                "requested_start": requested_start.isoformat(),
+                "requested_end": requested_end.isoformat(),
+                "chunk_days": chunk_days,
+                "chunks_total": len(ranges),
+                "chunks_completed": 0,
+                "chunks_failed": 0,
+                "bars_fetched": 0,
+                "bars_saved": 0,
+                "provider_errors": [],
+                "chunk_progress": [],
+            }
+            for chunk_number, (chunk_start, chunk_end) in enumerate(ranges, start=1):
+                try:
+                    fetched_raw = market_data.get_historical_crypto_bars(
+                        context,
+                        location=location,
+                        symbols=provider_symbols,
+                        timeframe=timeframe,
+                        start=chunk_start,
+                        end=chunk_end,
+                    )
+                except Exception as exc:
+                    error = {
+                        "timeframe": timeframe,
+                        "requested_start": chunk_start.isoformat(),
+                        "requested_end": chunk_end.isoformat(),
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                    provider_errors.append(error)
+                    timeframe_result["chunks_failed"] = int(timeframe_result["chunks_failed"]) + 1
+                    timeframe_result["provider_errors"].append(error)
+                    for symbol in normalized_symbols:
+                        chunk_missing_ranges[(timeframe, symbol)].append(
+                            {
+                                "start": chunk_start.isoformat(),
+                                "end": chunk_end.isoformat(),
+                                "reason": "provider_error",
+                            }
+                        )
+                    continue
+
+                normalized: dict[str, list[dict[str, object]]] = {}
+                for raw_symbol, bars in (fetched_raw or {}).items():
+                    normalized_symbol = self._normalize_symbol(raw_symbol)
+                    enriched_bars: list[dict[str, object]] = []
+                    for bar in list(bars or []):
+                        item = dict(bar)
+                        item.setdefault("source", "alpaca_crypto_data")
+                        item.setdefault("provider", "alpaca")
+                        item.setdefault("provider_location", location)
+                        item.setdefault("venue", "alpaca")
+                        item.setdefault("venue_symbol", symbol_map.get(normalized_symbol, raw_symbol))
+                        item.setdefault("requested_timeframe", timeframe)
+                        enriched_bars.append(item)
+                    if enriched_bars:
+                        normalized.setdefault(normalized_symbol, []).extend(enriched_bars)
+                fetched_count = sum(len(list(bars or [])) for bars in normalized.values())
+                bars_saved = 0
+                if not request.dry_run and normalized:
+                    bars_saved = context.usage_ledger.record_historical_bars(
+                        batch_id=f"{context.tick_id}:{timeframe}:{chunk_number}",
+                        captured_at=context.started_at,
+                        source="alpaca_crypto_data",
+                        asset_class="crypto",
+                        timeframe=timeframe,
+                        bars_by_symbol=normalized,
+                        quote_currency="USD",
+                        usd_to_gbp=float(fx_reference["usd_to_gbp"]),
+                    )
+                for symbol in normalized_symbols:
+                    if not normalized.get(symbol):
+                        chunk_missing_ranges[(timeframe, symbol)].append(
+                            {
+                                "start": chunk_start.isoformat(),
+                                "end": chunk_end.isoformat(),
+                                "reason": "no_bars_returned_for_symbol",
+                            }
+                        )
+                timeframe_result["chunks_completed"] = int(timeframe_result["chunks_completed"]) + 1
+                timeframe_result["bars_fetched"] = int(timeframe_result["bars_fetched"]) + fetched_count
+                timeframe_result["bars_saved"] = int(timeframe_result["bars_saved"]) + int(bars_saved or 0)
+                progress = {
+                    "timeframe": timeframe,
+                    "chunk_number": chunk_number,
+                    "chunks_total": len(ranges),
+                    "requested_start": chunk_start.isoformat(),
+                    "requested_end": chunk_end.isoformat(),
+                    "symbols_requested": len(provider_symbols),
+                    "symbols_with_bars": len(normalized),
+                    "bars_fetched": fetched_count,
+                    "bars_saved": int(bars_saved or 0),
+                }
+                timeframe_result["chunk_progress"].append(progress)
+                self.logger.line(
+                    (
+                        f"Crypto historical backfill progress: timeframe={timeframe} "
+                        f"| chunk={chunk_number}/{len(ranges)} "
+                        f"| requested_start={chunk_start.isoformat()} "
+                        f"| requested_end={chunk_end.isoformat()} "
+                        f"| symbols_with_bars={len(normalized)} "
+                        f"| bars_fetched={fetched_count} "
+                        f"| bars_saved={int(bars_saved or 0)}"
+                    ),
+                    timestamp=datetime.now().astimezone(),
+                )
+            summary["timeframe_results"].append(timeframe_result)
+
+        coverage_report = self._crypto_historical_coverage_report(
+            symbols=normalized_symbols,
+            timeframes=list(request.timeframes),
+            requested_start=requested_start,
+            requested_end=requested_end,
+            location=location,
+            chunk_missing_ranges=chunk_missing_ranges,
+        )
+        summary["coverage_report"] = coverage_report
+        summary["provider_error_count"] = len(provider_errors)
+        summary["provider_errors"] = provider_errors[:20]
+        summary["readiness_status"] = (
+            "full_coverage"
+            if coverage_report and all(row.get("coverage_status") == "full_3y_achieved" for row in coverage_report)
+            else "partial_or_provider_limited"
+        )
+        self._record_crypto_historical_backfill_report(context=context, result=summary)
+        for row in coverage_report:
+            self.logger.line(
+                (
+                    "Crypto historical coverage: "
+                    f"timeframe={row['timeframe']} | symbol={row['symbol']} | "
+                    f"rows={row['row_count']} | "
+                    f"first={row.get('actual_first_bar') or '-'} | "
+                    f"last={row.get('actual_last_bar') or '-'} | "
+                    f"status={row['coverage_status']} | "
+                    f"missing_ranges={row['missing_ranges_count']}"
+                ),
+                timestamp=datetime.now().astimezone(),
+            )
+        return summary
+
+    def _crypto_historical_coverage_report(
+        self,
+        *,
+        symbols: list[str],
+        timeframes: list[str],
+        requested_start: datetime,
+        requested_end: datetime,
+        location: str,
+        chunk_missing_ranges: dict[tuple[str, str], list[dict[str, str]]],
+    ) -> list[dict[str, object]]:
+        rows = self.usage_ledger.summarize_historical_bar_coverage(
+            asset_class="crypto",
+            symbols=list(symbols),
+            timeframes=list(timeframes),
+        )
+        coverage_by_key = {
+            (self._normalize_symbol(row.get("symbol", "")), str(row.get("timeframe", ""))): row
+            for row in rows
+        }
+        report: list[dict[str, object]] = []
+        for timeframe in timeframes:
+            delta = self._timeframe_delta(timeframe)
+            current_bar_tolerance = max(delta * 2, timedelta(hours=2))
+            for symbol in symbols:
+                row = coverage_by_key.get((symbol, timeframe), {})
+                first = self._to_datetime(row.get("earliest_bar_timestamp"))
+                last = self._to_datetime(row.get("latest_bar_timestamp"))
+                row_count = int(row.get("row_count", 0) or 0)
+                missing_ranges = list(chunk_missing_ranges.get((timeframe, symbol), []))
+                if first and first > requested_start + delta:
+                    missing_ranges.insert(
+                        0,
+                        {
+                            "start": requested_start.isoformat(),
+                            "end": first.isoformat(),
+                            "reason": "no_stored_bars_before_actual_first_bar",
+                        },
+                    )
+                if last and last < requested_end - current_bar_tolerance:
+                    missing_ranges.append(
+                        {
+                            "start": last.isoformat(),
+                            "end": requested_end.isoformat(),
+                            "reason": "no_stored_bars_after_actual_last_bar",
+                        }
+                    )
+                if row_count <= 0:
+                    coverage_status = "no_provider_data_returned"
+                    provider_limit_reason = "no_rows_stored_for_requested_window"
+                elif first and first > requested_start + delta:
+                    coverage_status = "partial_history"
+                    provider_limit_reason = "provider_limited_or_missing_older_history"
+                elif last and last < requested_end - current_bar_tolerance:
+                    coverage_status = "partial_history"
+                    provider_limit_reason = "provider_lag_or_missing_recent_history"
+                else:
+                    coverage_status = "full_3y_achieved"
+                    provider_limit_reason = ""
+                report.append(
+                    {
+                        "symbol": symbol,
+                        "timeframe": timeframe,
+                        "requested_start": requested_start.isoformat(),
+                        "requested_end": requested_end.isoformat(),
+                        "actual_first_bar": first.isoformat() if first else "",
+                        "actual_last_bar": last.isoformat() if last else "",
+                        "row_count": row_count,
+                        "distinct_bar_days": int(row.get("distinct_bar_days", 0) or 0),
+                        "missing_ranges_count": len(missing_ranges),
+                        "missing_ranges": missing_ranges[:20],
+                        "missing_ranges_truncated": max(0, len(missing_ranges) - 20),
+                        "internal_missing_ranges_scanned": False,
+                        "provider": "alpaca",
+                        "source": "alpaca_crypto_data",
+                        "provider_location": location,
+                        "sources": list(row.get("sources", []) or []),
+                        "venues": list(row.get("venues", []) or []),
+                        "coverage_status": coverage_status,
+                        "provider_limit_reason": provider_limit_reason,
+                    }
+                )
+        return report
+
+    def _record_crypto_historical_backfill_report(
+        self,
+        *,
+        context: TickContext,
+        result: dict[str, object],
+    ) -> None:
+        if bool(result.get("dry_run")):
+            return
+        self.usage_ledger.record_strategy_variant_evaluation(
+            evaluation_id=f"{CRYPTO_HISTORICAL_BACKFILL_REPORT_TYPE}:{context.tick_id}",
+            variant_id="historical-crypto-bars-backfill",
+            base_strategy_id="crypto_pullback.extreme_drop_reversal_watch",
+            profile_id="extreme_drop_reversal_watch",
+            timeframe=",".join(list(result.get("timeframes", []) or [])),
+            replay_id=context.tick_id,
+            dataset_id=",".join(list(result.get("dataset_ids", []) or [])),
+            asset_class="crypto",
+            symbols_tested=list(result.get("symbols_requested", []) or []),
+            sample_size=sum(
+                int(row.get("row_count", 0) or 0)
+                for row in list(result.get("coverage_report", []) or [])
+            ),
+            gross_return=0.0,
+            net_return_after_costs=0.0,
+            fees_cost=0.0,
+            spread_cost=0.0,
+            slippage_cost=0.0,
+            win_rate=0.0,
+            drawdown=None,
+            baseline_variant_id="",
+            baseline_strategy_key="crypto_pullback.extreme_drop_reversal_watch/extreme_drop_reversal_watch/1Hour",
+            baseline_net_return_after_costs=0.0,
+            baseline_win_rate=0.0,
+            beats_baseline=False,
+            beats_thresholds=False,
+            recommended_status="evaluated",
+            evaluated_at=context.started_at,
+            notes=(
+                "Research-only Alpaca crypto historical bar backfill coverage report. "
+                "No paper/live/alert/promotion state changed."
+            ),
+            raw=result,
+        )
 
     def _run_equity_backfill_batches(
         self,

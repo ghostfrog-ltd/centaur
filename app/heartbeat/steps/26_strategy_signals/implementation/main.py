@@ -75,7 +75,7 @@ def run_implementation(context: TickContext) -> PipelineResult:
         market_context={
             "market_gate": context.state["market_gate"],
             "account_equity": context.state["alpaca_account"]["summary"]["equity"],
-            "execution_lane": "paper" if context.config.centaur_environment != "live" else "live",
+            "execution_lane": _strategy_evaluation_lane(context),
             "market_data_source_used_for_strategy": context.state.get("market_scan", {})
             .get("result", {})
             .get("market_data_source_used_for_strategy", {}),
@@ -122,6 +122,7 @@ def run_implementation(context: TickContext) -> PipelineResult:
     # live now use fitness-only admission into the money-facing lanes, so the
     # score-to-trade override remains a reportable concept but has no authority
     # to bypass suppression on the fast execution path.
+    suppression_bypass_identities = _paper_suppression_bypass_identities(context)
     signal_dicts, allocation_stats = allocate_strategy_signals(
         signals=base_signal_dicts,
         fitness_summaries=fitness_summaries,
@@ -133,10 +134,12 @@ def run_implementation(context: TickContext) -> PipelineResult:
         high_score_override_min_score=score_to_trade_threshold,
         high_score_override_fitness_margin=score_to_trade_fitness_margin,
         high_score_override_allowed_strategies=set(),
+        suppression_bypass_identities=suppression_bypass_identities,
     )
     allocation_stats["suppress_threshold"] = suppress_threshold
     allocation_stats["suppress_thresholds"] = suppress_thresholds
     allocation_stats["threshold_adaptive"] = threshold_state
+    allocation_stats["suppression_bypass_identities"] = suppression_bypass_identities
     context.usage_ledger.record_strategy_candidate_signals(
         tick_id=context.tick_id,
         signals=signal_dicts,
@@ -156,6 +159,10 @@ def run_implementation(context: TickContext) -> PipelineResult:
         "signals_generated": len(signal_dicts),
         "signals_suppressed": allocation_stats["suppressed"],
         "signals_high_score_overridden": allocation_stats["high_score_overrides"],
+        "signals_exact_paper_candidate_bypassed": allocation_stats.get(
+            "exact_paper_candidate_bypasses",
+            0,
+        ),
         "signals_favored": allocation_stats["favored"],
         "rejection_summary": batch.rejection_summary,
         "allocation_min_checkpoints": context.config.strategy_allocation_min_checkpoints,
@@ -163,6 +170,7 @@ def run_implementation(context: TickContext) -> PipelineResult:
         "allocation_suppress_thresholds": suppress_thresholds,
         "threshold_adaptive": threshold_state,
         "threshold_advisor_worker": threshold_worker,
+        "strategy_evaluation_lane": _strategy_evaluation_lane(context),
         "mode": "fitness_weighted_rule_based",
     }
     raw_signal_preview = allocation_stats.get("raw_signals", [])
@@ -226,3 +234,95 @@ def _fast_tick_threshold_state(context: TickContext) -> dict[str, object]:
             else "Fast tick found no cached adaptive threshold; using configured threshold."
         ),
     }
+
+
+def _strategy_evaluation_lane(context: TickContext) -> str:
+    """Choose the strategy-identity lane without granting live authority.
+
+    Production often runs with CENTAUR_MODE=live while paper execution is the
+    only money-facing lane armed. In that state, paper-approved exact variants
+    must be present for paper observability/proposal creation. When live trading
+    is actually armed, keep strategy evaluation on the live lane so paper-only
+    generated variants do not broaden live signal intake.
+    """
+
+    live_active = (
+        str(getattr(context.config, "centaur_environment", "") or "").lower() == "live"
+        and bool(getattr(context.config, "live_execution_enabled", False))
+        and not bool(getattr(context.config, "live_execution_kill_switch", True))
+    )
+    if live_active:
+        return "live"
+    if bool(getattr(context.config, "paper_execution_enabled", False)):
+        return "paper"
+    return (
+        "paper"
+        if str(getattr(context.config, "centaur_environment", "") or "").lower() != "live"
+        else "live"
+    )
+
+
+def _paper_suppression_bypass_identities(context: TickContext) -> list[dict[str, str]]:
+    """Return exact approved paper candidates allowed past generic allocation suppression.
+
+    This is intentionally paper-only and identity-scoped. The candidate has
+    already passed the persisted runtime paper authority checks available on the
+    fast path: an enabled exact variant plus manual paper approval. Downstream
+    paper CFO, market, slot, sizing, contract, and broker gates still decide
+    whether any proposal can become an order.
+    """
+
+    if not bool(getattr(context.config, "paper_execution_enabled", False)):
+        return []
+    try:
+        lister = getattr(context.usage_ledger, "list_strategy_variant_definitions", None)
+        promotion_getter = getattr(context.usage_ledger, "get_strategy_promotion", None)
+        if not callable(lister) or not callable(promotion_getter):
+            return []
+        definitions = [
+            row
+            for row in list(lister() or [])
+            if _truthy(row.get("enabled"))
+            and str(row.get("variant_id", "") or "").strip()
+            and str(row.get("base_strategy_id", "") or "").strip()
+            and str(row.get("profile_id", "") or "").strip()
+        ]
+    except Exception:
+        return []
+    approved: list[dict[str, str]] = []
+    for row in definitions:
+        strategy_id = str(row.get("base_strategy_id", "") or "").strip()
+        profile_id = str(row.get("profile_id", "") or "").strip()
+        try:
+            promotion = promotion_getter(strategy_id=strategy_id, profile_id=profile_id)
+        except Exception:
+            continue
+        if not isinstance(promotion, dict) or not _truthy(promotion.get("paper_approved")):
+            continue
+        approved.append(
+            {
+                "strategy_id": strategy_id,
+                "profile_id": profile_id,
+                "timeframe": str(row.get("timeframe", "") or "").strip(),
+                "variant_id": str(row.get("variant_id", "") or "").strip(),
+                "_sort_key": str(
+                    row.get("latest_evaluation_at")
+                    or row.get("created_at")
+                    or ""
+                ),
+            }
+        )
+    if not approved:
+        return []
+    approved.sort(key=lambda item: (item["_sort_key"], item["variant_id"]), reverse=True)
+    selected = dict(approved[0])
+    selected.pop("_sort_key", None)
+    return [selected]
+
+
+def _truthy(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value or "").strip().lower() in {"1", "true", "yes", "y", "on", "enabled"}

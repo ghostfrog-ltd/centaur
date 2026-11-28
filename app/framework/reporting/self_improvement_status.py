@@ -60,7 +60,14 @@ class SelfImprovementStatusReport:
         section_closest = self._build_closest_to_promotion(
             cycles=cycles,
             promotions=promotions,
+            limit=5,
         )
+        all_promotion_rows = self._build_closest_to_promotion(
+            cycles=cycles,
+            promotions=promotions,
+            limit=None,
+        )
+        promotion_candidates = self._build_promotion_candidate_sections(all_promotion_rows)
         section_opportunities = self._build_opportunity_section(
             cycles=cycles,
             promotions=promotions,
@@ -86,6 +93,7 @@ class SelfImprovementStatusReport:
             "learning": section_learning,
             "evidence_quality": section_quality,
             "closest_to_promotion": section_closest,
+            "promotion_candidates": promotion_candidates,
             "trade_opportunities": section_opportunities,
             "freshness_diagnostics": freshness,
             "stuck_analysis": section_stuck,
@@ -171,7 +179,10 @@ class SelfImprovementStatusReport:
                     f"current_internal_stage={item.get('current_internal_stage', '-')}",
                     f"latest_recommendation={item.get('latest_recommendation', '-')}",
                     f"evidence_score={item.get('evidence_score', '-')}",
+                    f"promotion_readiness_score={item.get('promotion_readiness_score', '-')}",
+                    f"promotion_score_gap={item.get('promotion_score_gap', '-')}",
                     f"distance_to_paper_candidate={item.get('distance_to_paper_candidate', '-')}",
+                    f"promotion_warning={item.get('promotion_warning', '-')}",
                     f"failed_gates={item.get('failed_gates', '-')}",
                     f"closest_passing_gate={item.get('closest_passing_gate', '-')}",
                     f"best_checkpoint={item.get('best_checkpoint', '-')}",
@@ -908,10 +919,13 @@ class SelfImprovementStatusReport:
         *,
         cycles: list[dict[str, Any]],
         promotions: dict[tuple[str, str], dict[str, Any]],
+        limit: int | None = 5,
     ) -> list[dict[str, Any]]:
         latest = cycles[0] if cycles else {}
         profiles = list(latest.get("profiles", []) or [])
-        ranked = sorted(profiles, key=self._profile_rank_key, reverse=True)[:5]
+        ranked = sorted(profiles, key=self._profile_rank_key, reverse=True)
+        if limit is not None:
+            ranked = ranked[:limit]
         rows: list[dict[str, Any]] = []
         for rank, item in enumerate(ranked, start=1):
             key = (item["strategy_id"], item["profile_id"])
@@ -930,7 +944,16 @@ class SelfImprovementStatusReport:
                     "current_internal_stage": str(record.get("stage", item.get("recommendation", "research_only")) or "research_only"),
                     "latest_recommendation": item["recommendation"],
                     "evidence_score": item["score"],
+                    "promotion_readiness_score": f"{item['score']}%",
+                    "promotion_score_gap": f"{max(0, 100 - item['score'])}% away",
+                    # Legacy field retained for machine compatibility. It is a
+                    # score gap, not a literal gate distance, so operator-facing
+                    # renderers must use promotion_score_gap/readiness instead.
                     "distance_to_paper_candidate": f"{max(0, 100 - item['score'])}%",
+                    "promotion_warning": self._promotion_warning(
+                        item=item,
+                        stage=str(record.get("stage", item.get("recommendation", "research_only")) or "research_only"),
+                    ),
                     "failed_gates": ",".join(failed_gates),
                     "closest_passing_gate": closest_gate,
                     "best_checkpoint": item["checkpoint"],
@@ -947,6 +970,88 @@ class SelfImprovementStatusReport:
                 }
             )
         return rows
+
+    def _build_promotion_candidate_sections(
+        self,
+        rows: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        research_rows = [
+            item
+            for item in rows
+            if not self._is_terminal_promotion_stage(str(item.get("current_internal_stage", "")))
+        ]
+        positive_edge_rows = [
+            item
+            for item in research_rows
+            if self._parse_pct(item.get("current_net_return")) > 0.0
+            and self._is_actionable_research_stage(str(item.get("current_internal_stage", "")))
+        ]
+        actionable_research_rows = [
+            item
+            for item in research_rows
+            if self._is_actionable_research_stage(str(item.get("current_internal_stage", "")))
+        ]
+        paper_armed_rows = [
+            item
+            for item in rows
+            if str(item.get("current_internal_stage", "")) in {"paper_sim_active", "paper_approved"}
+            or str(item.get("latest_recommendation", "")) in {"paper_sim_candidate", "paper_candidate"}
+        ]
+        exhausted_warnings = [
+            {
+                "strategy_id": item.get("strategy_id", "-"),
+                "profile_id": item.get("profile_id", "-"),
+                "checkpoint": item.get("best_checkpoint", "-"),
+                "warning": item.get("promotion_warning", "-"),
+                "promotion_score_gap": item.get("promotion_score_gap", "-"),
+            }
+            for item in rows
+            if str(item.get("promotion_warning", "-")) not in {"", "-"}
+        ]
+        return {
+            "current_paper_armed_candidate": paper_armed_rows[0] if paper_armed_rows else {},
+            "best_positive_edge_research_candidate": positive_edge_rows[0] if positive_edge_rows else {},
+            "closest_candidate_by_promotion_score_gap": actionable_research_rows[0] if actionable_research_rows else {},
+            "excluded_exhausted_or_negative_edge_candidates": exhausted_warnings,
+        }
+
+    def _promotion_warning(self, *, item: dict[str, Any], stage: str) -> str:
+        warnings: list[str] = []
+        if self._is_terminal_promotion_stage(stage):
+            warnings.append(f"{stage}_candidate_not_promotion_ready")
+        if float(item.get("net_return", 0.0) or 0.0) <= 0.0:
+            warnings.append("negative_replay_edge")
+        if float(item.get("win_rate", 0.0) or 0.0) < float(self.config.research_min_net_win_rate):
+            warnings.append("win_rate_below_gate")
+        return ",".join(warnings) if warnings else "-"
+
+    def _is_terminal_promotion_stage(self, stage: str) -> bool:
+        text = str(stage or "").strip().lower()
+        return (
+            text in {"exhausted", "retired", "rejected"}
+            or "exhausted" in text
+            or "retired" in text
+            or "rejected" in text
+        )
+
+    def _is_actionable_research_stage(self, stage: str) -> bool:
+        text = str(stage or "").strip().lower()
+        return (
+            "active_research" in text
+            or "near_miss" in text
+            or text in {"research_only", "promising_research"}
+        )
+
+    def _parse_pct(self, value: Any) -> float:
+        text = str(value or "").strip()
+        if not text or text == "-":
+            return 0.0
+        if text.endswith("%"):
+            text = text[:-1]
+        try:
+            return float(text) / 100.0
+        except ValueError:
+            return 0.0
 
     def _build_opportunity_section(
         self,

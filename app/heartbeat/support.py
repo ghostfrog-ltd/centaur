@@ -2250,7 +2250,13 @@ def _position_reference_latest_bar(
         price = _as_float(position.get("avg_entry_price"))
     if price is None or price <= 0:
         return None
-    return {"t": as_of.isoformat(), "l": price, "h": price, "c": price}
+    return {
+        "t": as_of.isoformat(),
+        "l": price,
+        "h": price,
+        "c": price,
+        "source_kind": "broker_position_data",
+    }
 
 def _normalized_symbol_key(symbol: str) -> str:
     return str(symbol or "").upper().replace("/", "").replace("-", "").strip()
@@ -2615,6 +2621,132 @@ def _build_exit_quality_audit(
     )
     return audit
 
+def _latest_price_basis(
+    *,
+    latest_bar: dict[str, Any],
+    close_price: float | None,
+    current_price: float | None,
+    fallback_price: float | None,
+) -> tuple[str, float | None]:
+    source_kind = str(latest_bar.get("source_kind", "") or "").strip().lower()
+    if close_price is not None:
+        if source_kind == "broker_position_data":
+            return "broker_position_data", close_price
+        return "latest_bar_data", close_price
+    if current_price is not None:
+        return "broker_position_data", current_price
+    if fallback_price is not None:
+        return "fallback_data", fallback_price
+    return "fallback_data", None
+
+def _build_exit_trigger_evidence(
+    *,
+    latest_bar: dict[str, Any],
+    current_bar_timestamp: datetime,
+    exit_reason: str,
+    low_price: float | None,
+    high_price: float | None,
+    close_price: float | None,
+    current_price: float | None,
+    entry_reference_price: float | None,
+    planned_stop_price: float | None,
+    planned_target_price: float | None,
+    profit_capture_price: float | None,
+    reference_exit_price: float | None,
+) -> dict[str, Any]:
+    stop_condition_checked = planned_stop_price is not None and low_price is not None
+    stop_condition_met = bool(
+        stop_condition_checked and low_price is not None and low_price <= planned_stop_price
+    )
+    target_condition_checked = (
+        profit_capture_price is None and planned_target_price is not None and high_price is not None
+    )
+    target_condition_met = bool(
+        target_condition_checked
+        and high_price is not None
+        and high_price >= planned_target_price
+    )
+    profit_condition_checked = profit_capture_price is not None and high_price is not None
+    profit_condition_met = bool(
+        profit_condition_checked
+        and high_price is not None
+        and high_price >= profit_capture_price
+    )
+    data_basis, latest_price_used = _latest_price_basis(
+        latest_bar=latest_bar,
+        close_price=close_price,
+        current_price=current_price,
+        fallback_price=reference_exit_price,
+    )
+    trigger_source = "policy_time_gate"
+    trigger_price = latest_price_used
+    if exit_reason == "stop_loss_hit":
+        trigger_source = (
+            "broker_position_low"
+            if data_basis == "broker_position_data"
+            else "latest_bar_low"
+        )
+        trigger_price = low_price
+    elif exit_reason == "profit_capture_hit":
+        trigger_source = (
+            "broker_position_high"
+            if data_basis == "broker_position_data"
+            else "latest_bar_high"
+        )
+        trigger_price = high_price
+    elif exit_reason == "take_profit_hit":
+        trigger_source = (
+            "broker_position_high"
+            if data_basis == "broker_position_data"
+            else "latest_bar_high"
+        )
+        trigger_price = high_price
+    elif exit_reason == "profit_after_one_hour":
+        trigger_source = (
+            "broker_position_current_price"
+            if data_basis == "broker_position_data"
+            else "latest_bar_close"
+            if data_basis == "latest_bar_data"
+            else "fallback_reference_price"
+        )
+        trigger_price = latest_price_used
+    elif exit_reason in {
+        "equity_no_overnight_carry",
+        "max_holding_window_elapsed",
+        "holding_window_elapsed",
+    }:
+        trigger_source = "policy_time_gate"
+        trigger_price = latest_price_used
+    else:
+        trigger_source = (
+            "latest_bar_close"
+            if data_basis == "latest_bar_data"
+            else "broker_position_current_price"
+            if data_basis == "broker_position_data"
+            else "fallback_reference_price"
+        )
+        trigger_price = latest_price_used
+    return {
+        "schema_version": 1,
+        "affects_execution": False,
+        "exit_trigger_reason": exit_reason,
+        "trigger_source": trigger_source,
+        "trigger_price": trigger_price,
+        "latest_price_used": latest_price_used,
+        "source_timestamp_used": current_bar_timestamp.isoformat(),
+        "entry_price": entry_reference_price,
+        "planned_stop": planned_stop_price,
+        "planned_target": planned_target_price,
+        "stop_condition_checked": bool(stop_condition_checked),
+        "stop_condition_met": stop_condition_met,
+        "target_condition_checked": bool(target_condition_checked),
+        "target_condition_met": target_condition_met,
+        "profit_condition_checked": bool(profit_condition_checked),
+        "profit_condition_met": profit_condition_met,
+        "which_condition_won": exit_reason,
+        "decision_data_basis": data_basis,
+    }
+
 def _build_exit_order_request(
     *,
     context: TickContext,
@@ -2751,7 +2883,11 @@ def _build_exit_order_request(
     # Exact replay-contract paper entries must not be reshaped later by the
     # mutable global profit-capture knob; their stored target/hold contract is
     # the approval audit trail reviewed before broker paper enablement.
-    if str(raw.get("planned_execution_contract_policy", "") or "") == EXACT_REPLAY_CONTRACT_POLICY:
+    exact_replay_contract = (
+        str(raw.get("planned_execution_contract_policy", "") or "")
+        == EXACT_REPLAY_CONTRACT_POLICY
+    )
+    if exact_replay_contract:
         profit_capture_pct = _as_float(raw.get("planned_profit_capture_pct"))
     else:
         profit_capture_pct = _current_profit_capture_pct(
@@ -2841,6 +2977,11 @@ def _build_exit_order_request(
             profit_reference_price is not None
             and entry_reference_price is not None
             and profit_reference_price > entry_reference_price
+            and (
+                not exact_replay_contract
+                or target_price is None
+                or profit_reference_price >= target_price
+            )
         ):
             exit_reason = "profit_after_one_hour"
         elif (
@@ -2862,13 +3003,41 @@ def _build_exit_order_request(
     else:
         return None, "exit_not_due"
 
-    reference_exit_price = (
-        close_price
-        or current_price
-        or _as_float(position.get("avg_entry_price"))
-        or target_price
-        or effective_stop_loss
-    )
+    paper_execution_mode = str(
+        raw.get("execution_mode")
+        or entry_order.get("execution_mode")
+        or entry_order.get("mode")
+        or "paper"
+    ).strip().lower()
+    if (
+        exit_reason == "stop_loss_hit"
+        and paper_execution_mode == "paper"
+        and effective_stop_loss is not None
+    ):
+        # Paper exits infer stop hits from the latest bar, so anchor the exit
+        # request to the planned stop instead of the later bar close/current
+        # price. That keeps paper-loss measurement aligned with the audited
+        # contract rather than overstating losses during a falling bar.
+        reference_exit_price = effective_stop_loss
+    elif (
+        exit_reason == "take_profit_hit"
+        and paper_execution_mode == "paper"
+        and exact_replay_contract
+        and target_price is not None
+    ):
+        # Exact replay-contract paper exits infer target hits from the latest
+        # bar high, so anchor the exit request to the reviewed replay target
+        # instead of the later bar close/current price. Fills below this target
+        # remain reported as not following the planned contract.
+        reference_exit_price = target_price
+    else:
+        reference_exit_price = (
+            close_price
+            or current_price
+            or _as_float(position.get("avg_entry_price"))
+            or target_price
+            or effective_stop_loss
+        )
     if reference_exit_price is None or reference_exit_price <= 0:
         return None, "invalid_exit_reference_price"
     client_order_id = _build_client_order_id(
@@ -2901,6 +3070,20 @@ def _build_exit_order_request(
         as_of=as_of,
         exit_reason=exit_reason,
     )
+    exit_trigger_evidence = _build_exit_trigger_evidence(
+        latest_bar=latest_bar,
+        current_bar_timestamp=current_bar_timestamp,
+        exit_reason=exit_reason,
+        low_price=low_price,
+        high_price=high_price,
+        close_price=close_price,
+        current_price=current_price,
+        entry_reference_price=entry_reference_price,
+        planned_stop_price=effective_stop_loss,
+        planned_target_price=target_price,
+        profit_capture_price=profit_capture_price,
+        reference_exit_price=reference_exit_price,
+    )
     return (
         {
             "broker_id": broker_id,
@@ -2925,6 +3108,7 @@ def _build_exit_order_request(
             "planned_trailing_stop_mode": trailing_stop_mode,
             "exit_reason": exit_reason,
             "exit_quality_audit": exit_quality_audit,
+            "exit_trigger_evidence": exit_trigger_evidence,
             "latest_close_price": close_price,
             "variant_id": str(
                 raw.get("variant_id")

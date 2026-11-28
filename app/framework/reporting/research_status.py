@@ -114,6 +114,7 @@ class ResearchStatusReport:
                 for item in decisions_with_history
             ],
             "allocation_guardrails": state.get("allocation_guardrails", {}),
+            "crypto_pullback_forward_validation_watch": self._crypto_pullback_forward_validation_watch(),
             "live_execution_remains_disabled": True,
         }
 
@@ -162,6 +163,19 @@ class ResearchStatusReport:
             f"paper:{'yes' if guardrails.get('include_backtest_evidence_in_paper_fitness') else 'no'}"
             f"/live:{'yes' if guardrails.get('include_backtest_evidence_in_live_fitness') else 'no'}"
         )
+        watch = dict(report.get("crypto_pullback_forward_validation_watch", {}) or {})
+        if watch:
+            lines.append(
+                "crypto_pullback_forward_watch="
+                f"branches={watch.get('branch_count_under_forward_watch', 0)}"
+                f" | newest_freeze_timestamp={self._fmt_dt(watch.get('newest_freeze_timestamp'))}"
+                f" | new_forward_decisions_since_freeze={watch.get('new_forward_decisions_since_freeze', 0)}"
+                f" | best_forward_verdict={watch.get('best_forward_verdict', '-')}"
+                f" | any_confirming={watch.get('any_branch_confirming', '-')}"
+                f" | any_degrading={watch.get('any_branch_degrading', '-')}"
+                f" | any_failed={watch.get('any_branch_failed', '-')}"
+                f" | paper_approval_reminder={watch.get('paper_approval_reminder', '-')}"
+            )
         decisions = report.get("decisions", []) or []
         if not decisions:
             lines.append("strategies_evaluated=none")
@@ -227,6 +241,30 @@ class ResearchStatusReport:
             "live_execution_status=disabled_manual_only"
         )
         return "\n".join(lines)
+
+    def _crypto_pullback_forward_validation_watch(self) -> dict[str, Any]:
+        try:
+            from app.framework.reporting.crypto_pullback_forward_watch_status import (
+                CryptoPullbackForwardWatchStatus,
+            )
+
+            return CryptoPullbackForwardWatchStatus(
+                config=self.config,
+                usage_ledger=self.usage_ledger,
+            ).build_summary()
+        except Exception as exc:
+            return {
+                "status": "unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "branch_count_under_forward_watch": 0,
+                "newest_freeze_timestamp": "-",
+                "new_forward_decisions_since_freeze": 0,
+                "best_forward_verdict": "too_early",
+                "any_branch_confirming": "no",
+                "any_branch_degrading": "no",
+                "any_branch_failed": "no",
+                "paper_approval_reminder": "no_branch_paper_approved; monitoring_only",
+            }
 
     def _latest_research_cycle(self) -> dict[str, Any] | None:
         for row in self.usage_ledger.list_recent_tick_runs(limit=200):

@@ -22,6 +22,7 @@ ALLOWED_STABILITY_VERDICTS = {
 }
 
 SAFETY_STATEMENT = "Research-only wide symbol stability replay. No paper or live approval has been changed."
+MISSING_SYMBOL_MESSAGE = "Missing required --symbol for symbol subset stability. Example: --symbol AAVE/USD"
 
 LEGACY_TO_HARD_VERDICT = {
     "symbol_stability_confirmed": "symbol_promising_and_stable",
@@ -66,10 +67,15 @@ class SymbolSubsetStabilityReport:
         timeframe: str = "15Min",
         variant_id: str,
         symbol: str,
+        all_symbols: bool = False,
         wider_period: bool = False,
         persist: bool = True,
     ) -> dict[str, Any]:
         clean_symbol = str(symbol or "").strip().upper()
+        if clean_symbol and all_symbols:
+            raise ValueError("Use either --symbol or --all-symbols for symbol subset stability, not both.")
+        if not clean_symbol and not all_symbols:
+            raise ValueError(MISSING_SYMBOL_MESSAGE)
         definitions = self.usage_ledger.list_strategy_variant_definitions(
             base_strategy_id=base_strategy_id,
             profile_id=profile_id,
@@ -79,22 +85,31 @@ class SymbolSubsetStabilityReport:
             (item for item in definitions if str(item.get("variant_id", "") or "") == variant_id),
             None,
         )
-        if variant is None or not clean_symbol:
-            return self._empty_report(
-                base_strategy_id=base_strategy_id,
-                profile_id=profile_id,
-                timeframe=timeframe,
-                variant_id=variant_id,
-                symbol=clean_symbol,
-                why="Variant definition or symbol was not available for a read-only stability check.",
+        if variant is None:
+            raise ValueError(
+                "Variant definition not found for symbol subset stability: "
+                f"{variant_id or '-'}"
             )
         profile = self.service._resolve_profile(
             base_strategy_id=base_strategy_id,
             profile_id=profile_id,
             timeframe=timeframe,
         )
+        if all_symbols:
+            return self._build_all_symbols_report(
+                base_strategy_id=base_strategy_id,
+                profile_id=profile_id,
+                timeframe=timeframe,
+                variant_id=variant_id,
+                variant=variant,
+                profile=profile,
+                wider_period=wider_period,
+                persist=persist,
+            )
         replay_window = self._replay_window(
             symbol=clean_symbol,
+            symbols=[clean_symbol],
+            asset_class=self.service._asset_class_for_profile(profile),
             timeframe=timeframe,
             wider_period=wider_period,
         )
@@ -107,7 +122,12 @@ class SymbolSubsetStabilityReport:
             end_at=replay_window.get("end_at"),
             symbols=[clean_symbol],
         )
-        all_outcomes = list(collected.get("outcomes", []) or [])
+        symbols_set = {clean_symbol}
+        all_outcomes = [
+            item
+            for item in list(collected.get("outcomes", []) or [])
+            if str(((item.get("proposal_context", {}) or {}).get("symbol", "")) or "").upper() in symbols_set
+        ]
         symbol_outcomes = [
             item
             for item in all_outcomes
@@ -218,6 +238,7 @@ class SymbolSubsetStabilityReport:
         timeframe: str = "15Min",
         variant_id: str,
         symbol: str,
+        all_symbols: bool = False,
         wider_period: bool = False,
     ) -> str:
         report = self.build_report(
@@ -226,8 +247,11 @@ class SymbolSubsetStabilityReport:
             timeframe=timeframe,
             variant_id=variant_id,
             symbol=symbol,
+            all_symbols=all_symbols,
             wider_period=wider_period,
         )
+        if bool(report.get("all_symbols")):
+            return self._render_all_symbols(report)
         summary = dict(report.get("selected_symbol_summary", {}) or {})
         cohort = dict(report.get("cohort_comparison", {}) or {})
         comparison = dict(report.get("narrow_vs_wide_comparison", {}) or {})
@@ -314,6 +338,210 @@ class SymbolSubsetStabilityReport:
                 f" | time_exit_count={item.get('time_exit_count', 0)}"
             )
         lines.append(f"stability_verdict={report.get('stability_verdict', '-')}")
+        lines.append(f"next_required_action={report.get('next_required_action', '-')}")
+        lines.append(f"next_recommended_command={report.get('next_recommended_command', '-')}")
+        lines.append(f"most_actionable_next_fix={report.get('most_actionable_next_fix', '-')}")
+        lines.append(f"why={report.get('why', '-')}")
+        lines.append(str(report.get("safety_statement", "")))
+        return "\n".join(lines)
+
+    def _build_all_symbols_report(
+        self,
+        *,
+        base_strategy_id: str,
+        profile_id: str,
+        timeframe: str,
+        variant_id: str,
+        variant: dict[str, Any],
+        profile: Any,
+        wider_period: bool,
+        persist: bool,
+    ) -> dict[str, Any]:
+        asset_class = self.service._asset_class_for_profile(profile)
+        symbols = self._eligible_symbols_for_profile(
+            profile=profile,
+            timeframe=timeframe,
+            wider_period=wider_period,
+        )
+        replay_window = self._replay_window(
+            symbol="",
+            symbols=symbols,
+            asset_class=asset_class,
+            timeframe=timeframe,
+            wider_period=wider_period,
+        )
+        collected = self.service.collect_variant_outcomes(
+            profile=self.service._profile_from_variant(profile=profile, variant=variant),
+            variant=variant,
+            timeframe=timeframe,
+            replay_id=self._replay_id(symbol="ALL-SYMBOLS", wider_period=wider_period),
+            start_at=replay_window.get("start_at"),
+            end_at=replay_window.get("end_at"),
+            symbols=symbols,
+        )
+        symbols_set = set(symbols)
+        all_outcomes = [
+            item
+            for item in list(collected.get("outcomes", []) or [])
+            if str(((item.get("proposal_context", {}) or {}).get("symbol", "")) or "").upper() in symbols_set
+        ]
+        outcomes_by_symbol: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for item in all_outcomes:
+            symbol = str(((item.get("proposal_context", {}) or {}).get("symbol", "")) or "").upper()
+            if symbol:
+                outcomes_by_symbol[symbol].append(item)
+        rows = []
+        symbols_with_usable = []
+        symbols_without_usable = []
+        symbols_profitable = []
+        symbols_unprofitable = []
+        for symbol in symbols:
+            symbol_outcomes = list(outcomes_by_symbol.get(symbol, []) or [])
+            summary = self._summary(symbol_outcomes)
+            period_breakdown = self._period_breakdown(symbol_outcomes)
+            prior_narrow = self._latest_prior_narrow_evaluation(
+                base_strategy_id=base_strategy_id,
+                profile_id=profile_id,
+                timeframe=timeframe,
+                variant_id=variant_id,
+                symbol=symbol,
+            )
+            comparison = self._comparison(summary=summary, prior_narrow=prior_narrow)
+            verdict, _next_fix, _why = self._verdict(
+                summary=summary,
+                period_breakdown=period_breakdown,
+                comparison=comparison,
+                symbol=symbol,
+                wider_period=wider_period,
+                base_strategy_id=base_strategy_id,
+                profile_id=profile_id,
+                timeframe=timeframe,
+                variant_id=variant_id,
+            )
+            sample_size = int(summary.get("sample_size", 0) or 0)
+            net = float(summary.get("net_return_after_costs", 0.0) or 0.0)
+            if sample_size > 0:
+                symbols_with_usable.append(symbol)
+                if net > 0.0:
+                    symbols_profitable.append(symbol)
+                else:
+                    symbols_unprofitable.append(symbol)
+            else:
+                symbols_without_usable.append(symbol)
+            rows.append(
+                {
+                    "symbol": symbol,
+                    "sample_size": sample_size,
+                    "net_return_after_costs": net,
+                    "win_rate": float(summary.get("win_rate", 0.0) or 0.0),
+                    "drawdown": summary.get("drawdown"),
+                    "narrow_vs_wide_comparison": comparison,
+                    "stability_verdict": verdict,
+                }
+            )
+        aggregate_summary = self._summary(all_outcomes)
+        concentration = self._all_symbol_concentration(rows)
+        overall_verdict = self._all_symbol_verdict(
+            rows=rows,
+            symbols_with_usable=symbols_with_usable,
+            symbols_profitable=symbols_profitable,
+            concentration=concentration,
+        )
+        report = {
+            "title": "Symbol Subset Stability Report",
+            "all_symbols": True,
+            "strategy": f"{base_strategy_id}/{profile_id}/{timeframe}",
+            "base_strategy_id": base_strategy_id,
+            "profile_id": profile_id,
+            "timeframe": timeframe,
+            "variant_id": variant_id,
+            "symbol": "",
+            "replay_scope": "wider_period" if wider_period else "current_window",
+            "replay_window": replay_window,
+            "symbols_tested": symbols,
+            "symbols_with_usable_subset_data": symbols_with_usable,
+            "symbols_without_usable_subset_data": symbols_without_usable,
+            "symbols_profitable": symbols_profitable,
+            "symbols_unprofitable": symbols_unprofitable,
+            "aggregate_summary": aggregate_summary,
+            "aggregate_sample_size": int(aggregate_summary.get("sample_size", 0) or 0),
+            "aggregate_net_return_after_costs": float(aggregate_summary.get("net_return_after_costs", 0.0) or 0.0),
+            "aggregate_win_rate": float(aggregate_summary.get("win_rate", 0.0) or 0.0),
+            "aggregate_drawdown": aggregate_summary.get("drawdown"),
+            "per_symbol_rows": rows,
+            "concentration_risk": concentration,
+            "overall_verdict": overall_verdict,
+            "stability_verdict": overall_verdict,
+            "next_required_action": (
+                "research_symbol_filter_variant"
+                if overall_verdict == "stable_across_symbols"
+                else "investigate_symbol_concentration" if overall_verdict == "symbol_concentrated"
+                else "return_to_portfolio_research"
+            ),
+            "next_recommended_command": ".venv-mac/bin/python main.py --strategy-portfolio-research-planner",
+            "most_actionable_next_fix": self._all_symbol_next_fix(overall_verdict),
+            "why": self._all_symbol_why(overall_verdict, concentration=concentration),
+            "safety_statement": SAFETY_STATEMENT,
+        }
+        if persist:
+            persisted = self._persist_all_symbols_report(
+                report=report,
+                variant=variant,
+                asset_class=asset_class,
+            )
+            report["persistence"] = {
+                "persisted_separately": True,
+                "evaluation_id": persisted.get("evaluation_id", ""),
+                "replay_id": persisted.get("replay_id", ""),
+            }
+        return report
+
+    def _render_all_symbols(self, report: dict[str, Any]) -> str:
+        replay_window = dict(report.get("replay_window", {}) or {})
+        concentration = dict(report.get("concentration_risk", {}) or {})
+        lines = [
+            str(report.get("title", "Symbol Subset Stability Report")),
+            "mode=all_symbols",
+            f"strategy={report.get('strategy', '-')}",
+            f"variant_id={report.get('variant_id', '-')}",
+            (
+                f"replay_scope={report.get('replay_scope', '-')}"
+                f" | replay_start_at={replay_window.get('start_at', '-')}"
+                f" | replay_end_at={replay_window.get('end_at', '-')}"
+            ),
+            f"symbols_tested={','.join(report.get('symbols_tested', []) or []) or '-'}",
+            f"symbols_with_usable_subset_data={','.join(report.get('symbols_with_usable_subset_data', []) or []) or '-'}",
+            f"symbols_without_usable_subset_data={','.join(report.get('symbols_without_usable_subset_data', []) or []) or '-'}",
+            f"symbols_profitable={','.join(report.get('symbols_profitable', []) or []) or '-'}",
+            f"symbols_unprofitable={','.join(report.get('symbols_unprofitable', []) or []) or '-'}",
+            f"aggregate_sample_size={report.get('aggregate_sample_size', 0)}",
+            f"aggregate_net_return_after_costs={report.get('aggregate_net_return_after_costs', 0.0)}",
+            f"aggregate_win_rate={report.get('aggregate_win_rate', 0.0)}",
+            f"aggregate_drawdown={report.get('aggregate_drawdown')}",
+            (
+                "concentration_risk="
+                f"status={concentration.get('status', '-')}"
+                f" | top_symbol={concentration.get('top_symbol', '-')}"
+                f" | top_symbol_sample_share={concentration.get('top_symbol_sample_share', 0.0)}"
+                f" | top_profitable_symbol_net_share={concentration.get('top_profitable_symbol_net_share', 0.0)}"
+            ),
+            "per_symbol_rows:",
+        ]
+        for item in list(report.get("per_symbol_rows", []) or []):
+            comparison = dict(item.get("narrow_vs_wide_comparison", {}) or {})
+            lines.append(
+                f"- symbol={item.get('symbol', '-')}"
+                f" | sample_size={item.get('sample_size', 0)}"
+                f" | net_return_after_costs={item.get('net_return_after_costs', 0.0)}"
+                f" | win_rate={item.get('win_rate', 0.0)}"
+                f" | drawdown={item.get('drawdown')}"
+                f" | narrow_sample_size={comparison.get('narrow_sample_size', 0)}"
+                f" | wide_sample_size={comparison.get('wide_sample_size', 0)}"
+                f" | narrow_net_return={comparison.get('narrow_net_return', 0.0)}"
+                f" | wide_net_return={comparison.get('wide_net_return', 0.0)}"
+                f" | stability_verdict={item.get('stability_verdict', '-')}"
+            )
+        lines.append(f"overall_verdict={report.get('overall_verdict', '-')}")
         lines.append(f"next_required_action={report.get('next_required_action', '-')}")
         lines.append(f"next_recommended_command={report.get('next_recommended_command', '-')}")
         lines.append(f"most_actionable_next_fix={report.get('most_actionable_next_fix', '-')}")
@@ -587,7 +815,169 @@ class SymbolSubsetStabilityReport:
             )
         return ".venv-mac/bin/python main.py --strategy-portfolio-research-planner"
 
-    def _replay_window(self, *, symbol: str, timeframe: str, wider_period: bool) -> dict[str, Any]:
+    def _eligible_symbols_for_profile(
+        self,
+        *,
+        profile: Any,
+        timeframe: str,
+        wider_period: bool,
+    ) -> list[str]:
+        asset_class = self.service._asset_class_for_profile(profile)
+        symbols = [
+            str(symbol or "").strip().upper()
+            for symbol in self.service._default_symbols_for_asset_class(asset_class=asset_class)
+            if str(symbol or "").strip()
+        ]
+        if not symbols or not wider_period:
+            return symbols
+        rows = self.usage_ledger.summarize_historical_bar_coverage(
+            asset_class=asset_class,
+            symbols=symbols,
+            timeframes=[timeframe],
+        )
+        available = {
+            str((row.get("symbol") or row.get("asset_symbol") or "")).strip().upper()
+            for row in rows
+            if int(row.get("row_count", 0) or 0) > 0
+        }
+        if not available:
+            return symbols
+        return [symbol for symbol in symbols if symbol in available]
+
+    def _all_symbol_concentration(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        usable = [row for row in rows if int(row.get("sample_size", 0) or 0) > 0]
+        total_sample = sum(int(row.get("sample_size", 0) or 0) for row in usable)
+        if total_sample <= 0 or not usable:
+            return {
+                "status": "none",
+                "top_symbol": "",
+                "top_symbol_sample_share": 0.0,
+                "top_profitable_symbol_net_share": 0.0,
+            }
+        top = max(usable, key=lambda row: int(row.get("sample_size", 0) or 0))
+        top_sample_share = int(top.get("sample_size", 0) or 0) / total_sample
+        positive_net = [
+            (str(row.get("symbol", "") or ""), float(row.get("net_return_after_costs", 0.0) or 0.0))
+            for row in usable
+            if float(row.get("net_return_after_costs", 0.0) or 0.0) > 0.0
+        ]
+        positive_total = sum(value for _symbol, value in positive_net)
+        top_profitable_share = 0.0
+        if positive_total > 0.0 and positive_net:
+            top_profitable_share = max(value for _symbol, value in positive_net) / positive_total
+        status = "concentrated" if len(usable) == 1 or top_sample_share >= 0.75 or top_profitable_share >= 0.75 else "not_concentrated"
+        return {
+            "status": status,
+            "top_symbol": str(top.get("symbol", "") or ""),
+            "top_symbol_sample_share": round(top_sample_share, 6),
+            "top_profitable_symbol_net_share": round(top_profitable_share, 6),
+        }
+
+    def _all_symbol_verdict(
+        self,
+        *,
+        rows: list[dict[str, Any]],
+        symbols_with_usable: list[str],
+        symbols_profitable: list[str],
+        concentration: dict[str, Any],
+    ) -> str:
+        if not symbols_with_usable:
+            return "no_usable_subset_data"
+        if concentration.get("status") == "concentrated":
+            return "symbol_concentrated"
+        if len(symbols_profitable) == len(symbols_with_usable) and len(symbols_profitable) >= 2:
+            return "stable_across_symbols"
+        return "mixed_symbol_stability"
+
+    def _all_symbol_next_fix(self, verdict: str) -> str:
+        if verdict == "stable_across_symbols":
+            return "Keep this as research evidence and compare it with exact-variant promotion gates before any candidate action."
+        if verdict == "symbol_concentrated":
+            return "Investigate whether the edge is driven by one symbol before considering a symbol-filtered research variant."
+        if verdict == "mixed_symbol_stability":
+            return "Inspect the losing symbols and rerun portfolio research instead of treating the aggregate as stable."
+        return "Collect usable replay evidence for the eligible symbol universe before drawing subset conclusions."
+
+    def _all_symbol_why(self, verdict: str, *, concentration: dict[str, Any]) -> str:
+        if verdict == "stable_across_symbols":
+            return "Multiple usable symbols were positive after costs and the evidence was not dominated by one symbol."
+        if verdict == "symbol_concentrated":
+            return (
+                "Usable evidence exists, but sample or positive-return contribution is concentrated in "
+                f"{concentration.get('top_symbol', 'one symbol') or 'one symbol'}."
+            )
+        if verdict == "mixed_symbol_stability":
+            return "The symbol universe produced a mix of profitable and unprofitable subset results."
+        return "No eligible symbols produced usable subset replay outcomes for this variant."
+
+    def _persist_all_symbols_report(
+        self,
+        *,
+        report: dict[str, Any],
+        variant: dict[str, Any],
+        asset_class: str,
+    ) -> dict[str, Any]:
+        now = datetime.now().astimezone()
+        wider_period = bool(report.get("replay_scope") == "wider_period")
+        scope = "wide" if wider_period else "current"
+        raw = {
+            "report_type": "symbol_subset_stability_all_symbols",
+            "wider_period": wider_period,
+            "symbols_tested": report.get("symbols_tested", []),
+            "symbols_with_usable_subset_data": report.get("symbols_with_usable_subset_data", []),
+            "symbols_without_usable_subset_data": report.get("symbols_without_usable_subset_data", []),
+            "symbols_profitable": report.get("symbols_profitable", []),
+            "symbols_unprofitable": report.get("symbols_unprofitable", []),
+            "aggregate_summary": report.get("aggregate_summary", {}),
+            "per_symbol_rows": report.get("per_symbol_rows", []),
+            "concentration_risk": report.get("concentration_risk", {}),
+            "overall_verdict": report.get("overall_verdict", ""),
+            "most_actionable_next_fix": report.get("most_actionable_next_fix", ""),
+            "why": report.get("why", ""),
+            "replay_window": report.get("replay_window", {}),
+            "safety_statement": report.get("safety_statement", ""),
+        }
+        digest = hashlib.sha1(json.dumps(raw, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:12]
+        aggregate = dict(report.get("aggregate_summary", {}) or {})
+        return self.usage_ledger.record_strategy_variant_evaluation(
+            evaluation_id=f"{variant['variant_id']}:symbol-stability-{scope}-all:{digest}",
+            variant_id=variant["variant_id"],
+            base_strategy_id=variant["base_strategy_id"],
+            profile_id=variant["profile_id"],
+            timeframe=variant["timeframe"],
+            replay_id=self._replay_id(symbol="ALL-SYMBOLS", wider_period=wider_period),
+            dataset_id=f"historical_{asset_class}_bars:{variant['timeframe']}:{scope}_all_symbol_subset",
+            asset_class=asset_class,
+            symbols_tested=list(report.get("symbols_tested", []) or []),
+            sample_size=int(aggregate.get("sample_size", 0) or 0),
+            gross_return=float(aggregate.get("gross_return_before_costs", 0.0) or 0.0),
+            net_return_after_costs=float(aggregate.get("net_return_after_costs", 0.0) or 0.0),
+            fees_cost=0.0,
+            spread_cost=0.0,
+            slippage_cost=0.0,
+            win_rate=float(aggregate.get("win_rate", 0.0) or 0.0),
+            drawdown=aggregate.get("drawdown"),
+            baseline_variant_id="",
+            baseline_strategy_key=f"{variant['base_strategy_id']}/{variant['profile_id']}/{variant['timeframe']}",
+            baseline_net_return_after_costs=0.0,
+            baseline_win_rate=0.0,
+            beats_baseline=False,
+            beats_thresholds=False,
+            recommended_status="evaluated",
+            evaluated_at=now,
+            notes=SAFETY_STATEMENT,
+            raw=raw,
+        )
+
+    def _replay_window(
+        self,
+        *,
+        symbol: str,
+        symbols: list[str],
+        asset_class: str,
+        timeframe: str,
+        wider_period: bool,
+    ) -> dict[str, Any]:
         if not wider_period:
             end_at = datetime.now().astimezone()
             return {
@@ -598,14 +988,17 @@ class SymbolSubsetStabilityReport:
                 "end_at": end_at.replace(microsecond=0),
             }
         rows = self.usage_ledger.summarize_historical_bar_coverage(
-            asset_class="equity",
-            symbols=[symbol],
+            asset_class=asset_class,
+            symbols=symbols or ([symbol] if symbol else []),
             timeframes=[timeframe],
         )
-        row = dict(rows[0]) if rows else {}
+        starts = [self._to_datetime(row.get("earliest_bar_timestamp")) for row in rows]
+        ends = [self._to_datetime(row.get("latest_bar_timestamp")) for row in rows]
+        starts = [item for item in starts if item is not None]
+        ends = [item for item in ends if item is not None]
         return {
-            "start_at": row.get("earliest_bar_timestamp"),
-            "end_at": row.get("latest_bar_timestamp"),
+            "start_at": min(starts) if starts else None,
+            "end_at": max(ends) if ends else None,
         }
 
     def _latest_prior_narrow_evaluation(

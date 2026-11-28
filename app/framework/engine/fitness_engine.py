@@ -142,6 +142,7 @@ def allocate_strategy_signals(
     high_score_override_min_score: float = 90.0,
     high_score_override_fitness_margin: float = 0.25,
     high_score_override_allowed_strategies: set[str] | None = None,
+    suppression_bypass_identities: list[dict[str, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Apply historical fitness to current strategy signals.
 
@@ -171,6 +172,7 @@ def allocate_strategy_signals(
         "weighted": 0,
         "suppressed": 0,
         "high_score_overrides": 0,
+        "exact_paper_candidate_bypasses": 0,
         "unproven": 0,
         "raw_signals": [],
         "suppressed_signals": [],
@@ -181,6 +183,11 @@ def allocate_strategy_signals(
         for strategy_id in (high_score_override_allowed_strategies or set())
         if str(strategy_id).strip()
     }
+    bypass_identities = [
+        _normalize_bypass_identity(item)
+        for item in (suppression_bypass_identities or [])
+    ]
+    bypass_identities = [item for item in bypass_identities if item["strategy_id"]]
     if asset_class_suppress_thresholds:
         stats["suppress_thresholds"] = {
             str(key).strip().lower(): float(value)
@@ -192,6 +199,7 @@ def allocate_strategy_signals(
         strategy_id = str(signal_copy.get("strategy_id", ""))
         asset_class = str(signal_copy.get("asset_class", "")).strip().lower()
         checkpoint_code = str(signal_copy.get("holding_window_code", "")).lower()
+        identity_check = _allocation_identity_check(signal_copy, bypass_identities)
         # Fitness is checkpoint-specific: a strategy can be fit for one holding
         # window and weak for another, so match on the signal's intended window.
         summary = summary_index.get((strategy_id, asset_class, checkpoint_code))
@@ -231,12 +239,22 @@ def allocate_strategy_signals(
                 # Asset classes may have separate thresholds, but live still
                 # follows the shared paper/shadow strategy-fitness evidence.
                 if composite_score <= threshold_used:
+                    bypass_identity = _matching_bypass_identity(
+                        signal_copy,
+                        bypass_identities,
+                    )
+                    if bypass_identity:
+                        identity_check["match_status"] = "exact_paper_candidate_match"
                     score_to_trade_allowed = (
                         high_score_override_enabled
                         and strategy_id.strip().lower() in override_allowed_strategies
                         and base_score >= high_score_override_min_score
                     )
-                    if score_to_trade_allowed:
+                    if bypass_identity:
+                        allocation_status = "exact_paper_candidate"
+                        stats["exact_paper_candidate_bypasses"] += 1
+                        stats["high_score_overrides"] += 1
+                    elif score_to_trade_allowed:
                         allocation_status = "score_to_trade"
                         stats["high_score_overrides"] += 1
                     else:
@@ -251,6 +269,7 @@ def allocate_strategy_signals(
                                 "fitness_sample_weight": round(sample_weight, 6),
                                 "fitness_checkpoints_evaluated": checkpoints_evaluated,
                                 "suppress_threshold_used": round(threshold_used, 6),
+                                "allocation_identity_check": identity_check,
                                 "allocation_note": (
                                     f"Suppressed by shadow fitness: composite {composite_score:.3f} "
                                     f"vs threshold {threshold_used:.3f} over {checkpoints_evaluated} checkpoints."
@@ -281,6 +300,7 @@ def allocate_strategy_signals(
                 ),
                 "fitness_checkpoints_evaluated": checkpoints_evaluated,
                 "suppress_threshold_used": round(threshold_used, 6),
+                "allocation_identity_check": identity_check,
                 "allocation_note": _allocation_note(
                     allocation_status=allocation_status,
                     composite_score=composite_score,
@@ -321,6 +341,14 @@ def _append_signal_diagnostic(
     diagnostics.append(
         {
             "strategy_id": str(signal.get("strategy_id", "")),
+            "strategy_family": str(signal.get("strategy_family", "")),
+            "profile_id": str(signal.get("profile_id", "")),
+            "timeframe": str(signal.get("timeframe", "")),
+            "variant_id": str(signal.get("variant_id", "")),
+            "exact_variant_id": str(
+                signal.get("exact_variant_id") or signal.get("variant_id", "") or ""
+            ),
+            "source": str(signal.get("source", "")),
             "symbol": str(signal.get("symbol", "")),
             "asset_class": str(signal.get("asset_class", "")),
             "holding_window_code": str(signal.get("holding_window_code", "")),
@@ -338,6 +366,7 @@ def _append_signal_diagnostic(
                 signal.get("fitness_checkpoints_evaluated", 0) or 0
             ),
             "suppress_threshold_used": _round(signal.get("suppress_threshold_used")),
+            "allocation_identity_check": signal.get("allocation_identity_check", {}),
             "allocation_note": str(signal.get("allocation_note", "")),
         }
     )
@@ -415,10 +444,110 @@ def _allocation_note(
             f"fitness composite {composite_score:.3f} is retained for ranking/reporting only "
             f"over {checkpoints_evaluated} checkpoints."
         )
+    if allocation_status == "exact_paper_candidate":
+        return (
+            f"Exact approved paper candidate: bypassed generic allocation suppression; "
+            f"fitness composite {composite_score:.3f} remains visible against threshold "
+            f"{float(suppress_threshold or 0):.3f} over {checkpoints_evaluated} checkpoints."
+        )
     return (
         f"Observed but still unproven: composite {composite_score:.3f} "
         f"over {checkpoints_evaluated} checkpoints."
     )
+
+
+def _normalize_bypass_identity(identity: dict[str, str]) -> dict[str, str]:
+    return {
+        "strategy_id": str(identity.get("strategy_id", "") or "").strip(),
+        "profile_id": str(identity.get("profile_id", "") or "").strip(),
+        "timeframe": str(identity.get("timeframe", "") or "").strip(),
+        "variant_id": str(
+            identity.get("variant_id")
+            or identity.get("exact_variant_id")
+            or ""
+        ).strip(),
+    }
+
+
+def _matching_bypass_identity(
+    signal: dict[str, Any],
+    identities: list[dict[str, str]],
+) -> dict[str, str] | None:
+    for identity in identities:
+        if str(signal.get("strategy_id", "") or "").strip() != identity["strategy_id"]:
+            continue
+        signal_profile = str(signal.get("profile_id", "") or "").strip()
+        if identity["profile_id"] and signal_profile != identity["profile_id"]:
+            continue
+        signal_timeframe = str(signal.get("timeframe", "") or "").strip()
+        if identity["timeframe"] and signal_timeframe and signal_timeframe != identity["timeframe"]:
+            continue
+        signal_variant = str(
+            signal.get("variant_id")
+            or signal.get("exact_variant_id")
+            or ""
+        ).strip()
+        if identity["variant_id"] and signal_variant != identity["variant_id"]:
+            continue
+        return identity
+    return None
+
+
+def _allocation_identity_check(
+    signal: dict[str, Any],
+    identities: list[dict[str, str]],
+) -> dict[str, Any]:
+    signal_identity = {
+        "strategy_id": str(signal.get("strategy_id", "") or "").strip(),
+        "profile_id": str(signal.get("profile_id", "") or "").strip(),
+        "timeframe": str(signal.get("timeframe", "") or "").strip(),
+        "variant_id": str(
+            signal.get("variant_id")
+            or signal.get("exact_variant_id")
+            or ""
+        ).strip(),
+    }
+    if not identities:
+        return {
+            "match_status": "no_approved_paper_candidate_bypass_identity",
+            "signal_identity": signal_identity,
+            "approved_identity": {},
+            "mismatch_reason": "no_bypass_identity",
+        }
+    first_mismatch = ""
+    for identity in identities:
+        reason = _identity_mismatch_reason(signal_identity, identity)
+        if not reason:
+            return {
+                "match_status": "exact_paper_candidate_match",
+                "signal_identity": signal_identity,
+                "approved_identity": identity,
+                "mismatch_reason": "",
+            }
+        if not first_mismatch:
+            first_mismatch = reason
+    return {
+        "match_status": "not_exact_paper_candidate",
+        "signal_identity": signal_identity,
+        "approved_identity": identities[0],
+        "mismatch_reason": first_mismatch or "identity_mismatch",
+    }
+
+
+def _identity_mismatch_reason(
+    signal_identity: dict[str, str],
+    approved_identity: dict[str, str],
+) -> str:
+    for key in ("strategy_id", "profile_id", "variant_id"):
+        approved = str(approved_identity.get(key, "") or "").strip()
+        signal_value = str(signal_identity.get(key, "") or "").strip()
+        if approved and signal_value != approved:
+            return f"{key}_mismatch_or_missing"
+    approved_timeframe = str(approved_identity.get("timeframe", "") or "").strip()
+    signal_timeframe = str(signal_identity.get("timeframe", "") or "").strip()
+    if approved_timeframe and signal_timeframe and signal_timeframe != approved_timeframe:
+        return "timeframe_mismatch"
+    return ""
 
 
 def _resolve_suppress_threshold(

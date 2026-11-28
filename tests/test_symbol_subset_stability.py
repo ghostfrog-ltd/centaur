@@ -9,6 +9,7 @@ import unittest
 import main as main_module
 from app.framework.reporting.symbol_subset_stability import (
     ALLOWED_STABILITY_VERDICTS,
+    MISSING_SYMBOL_MESSAGE,
     SAFETY_STATEMENT,
     SymbolSubsetStabilityReport,
     normalize_symbol_subset_verdict,
@@ -40,12 +41,16 @@ class _FakeLedger:
             }
         ]
 
-    def summarize_historical_bar_coverage(self, **_kwargs):
+    def summarize_historical_bar_coverage(self, **kwargs):
+        symbols = list(kwargs.get("symbols", []) or ["WDC"])
         return [
             {
+                "symbol": symbol,
+                "row_count": 100,
                 "earliest_bar_timestamp": datetime(2025, 6, 9, 14, 30).astimezone(),
                 "latest_bar_timestamp": datetime(2026, 6, 8, 20, 45).astimezone(),
             }
+            for symbol in symbols
         ]
 
     def list_strategy_variant_evaluations(self, **_kwargs):
@@ -65,6 +70,12 @@ class _FakeService:
 
     def _profile_from_variant(self, **_kwargs):
         return object()
+
+    def _asset_class_for_profile(self, _profile):
+        return "equity"
+
+    def _default_symbols_for_asset_class(self, *, asset_class):
+        return ["WDC", "STX", "ADI"]
 
     def collect_variant_outcomes(self, **_kwargs):
         return {"outcomes": list(self.outcomes)}
@@ -180,6 +191,98 @@ class SymbolSubsetStabilityTests(unittest.TestCase):
         self.assertTrue(built["persistence"]["persisted_separately"])
         self.assertEqual(report.usage_ledger.persisted[0]["symbols_tested"], ["WDC"])
 
+    def test_all_symbols_report_summarises_per_symbol_rows(self) -> None:
+        report = _report_with(_sample_outcomes())
+        built = report.build_report(
+            base_strategy_id="mean_reversion.snapback",
+            variant_id="variant-240",
+            symbol="",
+            all_symbols=True,
+            wider_period=True,
+        )
+
+        self.assertTrue(built["all_symbols"])
+        self.assertEqual(built["symbols_tested"], ["WDC", "STX", "ADI"])
+        self.assertEqual(built["symbols_with_usable_subset_data"], ["WDC", "STX"])
+        self.assertEqual(built["symbols_without_usable_subset_data"], ["ADI"])
+        self.assertEqual(built["aggregate_sample_size"], 29)
+        self.assertIn("symbols_profitable", built)
+        self.assertIn("symbols_unprofitable", built)
+        self.assertIn(
+            built["overall_verdict"],
+            {
+                "stable_across_symbols",
+                "mixed_symbol_stability",
+                "symbol_concentrated",
+                "no_usable_subset_data",
+            },
+        )
+        rows = {row["symbol"]: row for row in built["per_symbol_rows"]}
+        self.assertEqual(rows["WDC"]["sample_size"], 21)
+        self.assertIn("narrow_vs_wide_comparison", rows["WDC"])
+        self.assertIn("stability_verdict", rows["WDC"])
+        self.assertEqual(report.usage_ledger.persisted[0]["symbols_tested"], ["WDC", "STX", "ADI"])
+        self.assertEqual(report.usage_ledger.persisted[0]["raw"]["report_type"], "symbol_subset_stability_all_symbols")
+
+    def test_all_symbols_render_includes_required_summary(self) -> None:
+        report = _report_with(_sample_outcomes())
+        rendered = report.render(
+            base_strategy_id="mean_reversion.snapback",
+            variant_id="variant-240",
+            symbol="",
+            all_symbols=True,
+            wider_period=True,
+        )
+
+        self.assertIn("mode=all_symbols", rendered)
+        self.assertIn("symbols_tested=WDC,STX,ADI", rendered)
+        self.assertIn("aggregate_sample_size=29", rendered)
+        self.assertIn("per_symbol_rows:", rendered)
+        self.assertIn("overall_verdict=", rendered)
+
+    def test_symbol_and_all_symbols_together_is_operator_error(self) -> None:
+        report = _report_with(_sample_outcomes())
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "Use either --symbol or --all-symbols for symbol subset stability, not both.",
+        ):
+            report.build_report(
+                base_strategy_id="mean_reversion.snapback",
+                variant_id="variant-240",
+                symbol="WDC",
+                all_symbols=True,
+            )
+
+        self.assertEqual(report.usage_ledger.persisted, [])
+
+    def test_missing_symbol_is_operator_error_not_zero_sample_report(self) -> None:
+        report = _report_with(_sample_outcomes())
+
+        with self.assertRaisesRegex(ValueError, MISSING_SYMBOL_MESSAGE):
+            report.build_report(
+                base_strategy_id="mean_reversion.snapback",
+                variant_id="variant-240",
+                symbol="",
+            )
+
+        self.assertEqual(report.usage_ledger.persisted, [])
+
+    def test_missing_variant_is_reported_separately_from_missing_symbol(self) -> None:
+        report = _report_with(_sample_outcomes())
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "Variant definition not found for symbol subset stability: missing-variant",
+        ):
+            report.build_report(
+                base_strategy_id="mean_reversion.snapback",
+                variant_id="missing-variant",
+                symbol="WDC",
+            )
+
+        self.assertEqual(report.usage_ledger.persisted, [])
+
     def test_no_paper_live_status_is_produced_and_thresholds_unchanged(self) -> None:
         report = _report_with(_sample_outcomes())
         built = report.build_report(
@@ -220,6 +323,94 @@ class SymbolSubsetStabilityTests(unittest.TestCase):
             main_module.SymbolSubsetStabilityReport = original_reporter
             sys.argv = original_argv
         self.assertIn("report-for-WDC", stdout.getvalue())
+
+    def test_cli_missing_symbol_renders_clear_refusal(self) -> None:
+        original_reporter = main_module.SymbolSubsetStabilityReport
+        original_argv = sys.argv
+        sys.argv = [
+            "main.py",
+            "--symbol-subset-stability-report",
+            "--base-strategy",
+            "mean_reversion.snapback",
+            "--variant-id",
+            "variant-240",
+        ]
+
+        class _Reporter:
+            def render(self, **_kwargs):
+                raise ValueError(MISSING_SYMBOL_MESSAGE)
+
+        main_module.SymbolSubsetStabilityReport = _Reporter
+        stdout = StringIO()
+        try:
+            with contextlib.redirect_stdout(stdout):
+                main_module.main()
+        finally:
+            main_module.SymbolSubsetStabilityReport = original_reporter
+            sys.argv = original_argv
+        output = stdout.getvalue()
+        self.assertIn("Symbol Subset Stability Report Refused", output)
+        self.assertIn(f"reason={MISSING_SYMBOL_MESSAGE}", output)
+        self.assertIn("paper_trading_allowed=no", output)
+
+    def test_cli_all_symbols_renders_report(self) -> None:
+        original_reporter = main_module.SymbolSubsetStabilityReport
+        original_argv = sys.argv
+        sys.argv = [
+            "main.py",
+            "--symbol-subset-stability-report",
+            "--base-strategy",
+            "mean_reversion.snapback",
+            "--variant-id",
+            "variant-240",
+            "--all-symbols",
+        ]
+
+        class _Reporter:
+            def render(self, **kwargs):
+                return f"all-symbols={kwargs['all_symbols']} symbol={kwargs['symbol']}"
+
+        main_module.SymbolSubsetStabilityReport = _Reporter
+        stdout = StringIO()
+        try:
+            with contextlib.redirect_stdout(stdout):
+                main_module.main()
+        finally:
+            main_module.SymbolSubsetStabilityReport = original_reporter
+            sys.argv = original_argv
+        self.assertIn("all-symbols=True symbol=", stdout.getvalue())
+
+    def test_cli_symbol_and_all_symbols_together_refuses(self) -> None:
+        original_reporter = main_module.SymbolSubsetStabilityReport
+        original_argv = sys.argv
+        sys.argv = [
+            "main.py",
+            "--symbol-subset-stability-report",
+            "--base-strategy",
+            "mean_reversion.snapback",
+            "--variant-id",
+            "variant-240",
+            "--symbol",
+            "WDC",
+            "--all-symbols",
+        ]
+
+        class _Reporter:
+            def render(self, **_kwargs):
+                raise AssertionError("reporter should not be constructed for malformed command")
+
+        main_module.SymbolSubsetStabilityReport = _Reporter
+        stdout = StringIO()
+        try:
+            with contextlib.redirect_stdout(stdout):
+                main_module.main()
+        finally:
+            main_module.SymbolSubsetStabilityReport = original_reporter
+            sys.argv = original_argv
+        output = stdout.getvalue()
+        self.assertIn("Symbol Subset Stability Report Refused", output)
+        self.assertIn("reason=Use either --symbol or --all-symbols for symbol subset stability, not both.", output)
+        self.assertIn("paper_trading_allowed=no", output)
 
 
 def _report_with(outcomes):

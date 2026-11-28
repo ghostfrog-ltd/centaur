@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from datetime import timedelta
 import json
+import time
 from typing import Any
 
 from app.framework.reporting.strategy_loss_diagnosis import StrategyLossDiagnosisReport
@@ -11,6 +12,8 @@ from app.framework.reporting.paper_candidate_audit import PaperCandidateAuditRep
 from app.framework.reporting.symbol_replay_evidence_plan import SymbolReplayEvidencePlanReport
 from app.framework.reporting.strategy_research_planner import StrategyResearchPlannerReport
 from app.framework.reporting.strategy_variant_research import (
+    PULLBACK_SEVERITY_FILTER_GENERATION_REASON,
+    StrategyVariantForwardValidationWatchReport,
     StrategyVariantResearchReport,
     StrategyVariantResearchService,
 )
@@ -52,6 +55,11 @@ _GENERATED_CANDIDATE_ACTIONABLE_LIFECYCLES = {
     _NEAR_MISS_RESEARCH_CANDIDATE_STATUS,
 }
 DEFAULT_STRATEGY_EXHAUSTION_COOLDOWN_HOURS = 168
+_FORWARD_WATCH_PARKED_STATUS = "forward_watch_parked"
+_FORWARD_WATCH_NEGATIVE_EARLY_REASON = "forward_watch_negative_early"
+_PULLBACK_FORWARD_WATCH_BASE_STRATEGY = "crypto_pullback.extreme_drop_reversal_watch"
+_PULLBACK_FORWARD_WATCH_PROFILE = "extreme_drop_reversal_watch"
+_PULLBACK_FORWARD_WATCH_TIMEFRAME = "1Hour"
 
 
 @dataclass(frozen=True)
@@ -134,6 +142,10 @@ class StrategyPortfolioResearchPlannerReport:
         self._cached_strategy_evaluations: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
         self._cached_latest_autopilot_no_progress: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._cached_latest_signal_generation_diagnosis: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._cached_forward_validation_watch_reports: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self.skip_expensive_coverage_scan = False
+        self.expensive_coverage_scan_skip_reason = ""
+        self.expensive_coverage_scan_diagnostics: list[dict[str, Any]] = []
 
     def build_report(
         self,
@@ -141,6 +153,8 @@ class StrategyPortfolioResearchPlannerReport:
         parked_candidate_keys_this_run: list[str] | None = None,
         allow_recent_zero_untested: bool = True,
     ) -> dict[str, Any]:
+        if not hasattr(self, "expensive_coverage_scan_diagnostics"):
+            self.expensive_coverage_scan_diagnostics = []
         run_scoped_parked_candidate_keys = self._normalise_parked_candidate_keys(
             parked_candidate_keys_this_run
         )
@@ -175,6 +189,7 @@ class StrategyPortfolioResearchPlannerReport:
         next_paper_candidate_summary = self._candidate_summary(next_paper_candidate) if next_paper_candidate else None
         blocked_or_parked_summary = self._candidate_summary(blocked_or_parked) if blocked_or_parked else None
         next_actionable_summary = self._candidate_summary(selected) if selected else None
+        lifecycle_source = self._first_lifecycle_parked_candidate(ranked) or selected
         active_paper_candidate_identity = self._summary_identity(active_paper_candidate_summary)
         active_paper_excluded = bool(active_paper_candidate) and not self._is_same_candidate(
             active_paper_candidate,
@@ -226,6 +241,12 @@ class StrategyPortfolioResearchPlannerReport:
             "current_known_best_candidate": self._candidate_summary(current_known_best),
             "blocked_or_parked_candidate": blocked_or_parked_summary,
             "next_actionable_research_candidate": next_actionable_summary,
+            "candidate_lifecycle_status": str(lifecycle_source.get("candidate_lifecycle_status", "") or ""),
+            "candidate_parked_reason": str(lifecycle_source.get("candidate_parked_reason", "") or ""),
+            "excluded_from_next_action_reason": str(
+                lifecycle_source.get("excluded_from_next_action_reason", "") or ""
+            ),
+            "next_non_parked_candidate": self._summary_identity(next_actionable_summary),
             "next_actionable_research_reason": self._portfolio_reason(selected, ranked),
             "next_actionable_research_command": self._proposed_next_command(selected, ranked),
             "active_paper_candidate_excluded_from_research": "yes" if active_paper_excluded else "no",
@@ -258,6 +279,15 @@ class StrategyPortfolioResearchPlannerReport:
             "minimum_new_data_required": str(no_actionable_plan.get("minimum_new_data_required", "") or ""),
             "data_sources_needed": list(no_actionable_plan.get("data_sources_needed", []) or []),
             "research_universe_expansion_options": list(no_actionable_plan.get("research_universe_expansion_options", []) or []),
+            "skipped_expensive_coverage_scan": (
+                "yes"
+                if any(
+                    str(item.get("status", "") or "") == "skipped"
+                    for item in self.expensive_coverage_scan_diagnostics
+                )
+                else "no"
+            ),
+            "expensive_coverage_scan_diagnostics": list(self.expensive_coverage_scan_diagnostics),
             "next_safe_operator_action": str(no_actionable_plan.get("next_safe_operator_action", "") or ""),
             "next_safe_operator_command": str(no_actionable_plan.get("next_safe_operator_command", "") or ""),
             "precompute_mapping_attempted": str(runtime_action_diagnostics.get("precompute_mapping_attempted", "") or ""),
@@ -319,6 +349,34 @@ class StrategyPortfolioResearchPlannerReport:
                 "next_actionable_research_candidate="
                 f"{self._summary_identity(report.get('next_actionable_research_candidate'))}"
             ),
+            (
+                "next_actionable_planner_evidence_source="
+                f"{str((report.get('next_actionable_research_candidate') or {}).get('planner_evidence_source', '') or '')}"
+            ),
+            (
+                "next_actionable_blocker_evidence_source="
+                f"{str((report.get('next_actionable_research_candidate') or {}).get('blocker_evidence_source', '') or '')}"
+            ),
+            (
+                "next_actionable_last_evaluation_timestamp="
+                f"{str((report.get('next_actionable_research_candidate') or {}).get('last_evaluation_timestamp', '') or '')}"
+            ),
+            (
+                "next_actionable_best_ever_metrics="
+                f"{self._compact_metrics((report.get('next_actionable_research_candidate') or {}).get('best_ever_metrics'))}"
+            ),
+            (
+                "next_actionable_latest_metrics="
+                f"{self._compact_metrics((report.get('next_actionable_research_candidate') or {}).get('latest_metrics'))}"
+            ),
+            (
+                "next_actionable_near_miss_evidence_status="
+                f"{str((report.get('next_actionable_research_candidate') or {}).get('near_miss_evidence_status', '') or '')}"
+            ),
+            f"candidate_lifecycle_status={report.get('candidate_lifecycle_status', '') or ''}",
+            f"candidate_parked_reason={report.get('candidate_parked_reason', '') or ''}",
+            f"excluded_from_next_action_reason={report.get('excluded_from_next_action_reason', '') or ''}",
+            f"next_non_parked_candidate={report.get('next_non_parked_candidate', '') or ''}",
             f"next_actionable_research_reason={report.get('next_actionable_research_reason', '') or ''}",
             f"next_actionable_research_command={report.get('next_actionable_research_command', '') or ''}",
             f"portfolio_research_status={report.get('portfolio_research_status', '') or ''}",
@@ -861,11 +919,30 @@ class StrategyPortfolioResearchPlannerReport:
             variant_report=variant_report,
             generated_candidate_lifecycle_status=generated_candidate_lifecycle_status,
         )
+        generated_metadata = self._generated_candidate_metadata(identity)
+        evidence_reconciliation = self._candidate_evidence_reconciliation(
+            metadata=generated_metadata,
+            strategy_evaluations=strategy_evaluations,
+            latest_evaluation=baseline_metrics,
+            latest_sample_size=latest_sample_size,
+            latest_net=latest_net,
+            latest_win_rate=latest_win_rate,
+            latest_drawdown=baseline_metrics.get("drawdown"),
+            latest_evaluation_timestamp=latest_variant_evaluation_timestamp,
+            latest_relevant_evidence_timestamp=latest_relevant_evidence_timestamp,
+        )
+        latest_metrics_for_lifecycle = dict(evidence_reconciliation.get("latest_metrics", {}) or {})
+        lifecycle_state = self._candidate_lifecycle_state(
+            identity=identity,
+            latest_metrics=latest_metrics_for_lifecycle,
+            best_ever_metrics=dict(evidence_reconciliation.get("best_ever_metrics", {}) or {}),
+            strategy_evaluations=strategy_evaluations,
+        )
         row = {
             "base_strategy_id": identity.base_strategy_id,
             "profile_id": identity.profile_id,
             "timeframe": identity.timeframe,
-            "generated_candidate_metadata": self._generated_candidate_metadata(identity),
+            "generated_candidate_metadata": generated_metadata,
             "generated_candidate_runtime_summary": {
                 "baseline_sample_size": int(variant_report.get("baseline_sample_size", 0) or 0),
                 "best_variant_sample_size": int(variant_report.get("best_variant_sample_size", 0) or 0),
@@ -923,9 +1000,19 @@ class StrategyPortfolioResearchPlannerReport:
             "latest_signal_generation_diagnosis_timestamp": latest_signal_generation_diagnosis_timestamp,
             "latest_data_backfill_timestamp": latest_data_backfill_timestamp,
             "latest_relevant_evidence_timestamp": latest_relevant_evidence_timestamp,
+            **evidence_reconciliation,
             "generated_candidate_pending": generated_candidate_lifecycle_status
             in _GENERATED_CANDIDATE_ACTIONABLE_LIFECYCLES,
             "generated_candidate_lifecycle_status": generated_candidate_lifecycle_status,
+            "candidate_lifecycle_status": str(lifecycle_state.get("candidate_lifecycle_status", "") or ""),
+            "candidate_parked_reason": str(lifecycle_state.get("candidate_parked_reason", "") or ""),
+            "excluded_from_next_action_reason": str(
+                lifecycle_state.get("excluded_from_next_action_reason", "") or ""
+            ),
+            "revisit_condition": str(lifecycle_state.get("revisit_condition", "") or ""),
+            "candidate_lifecycle_diagnostics": dict(
+                lifecycle_state.get("candidate_lifecycle_diagnostics", {}) or {}
+            ),
             "generated_candidate_zero_sample_outcome": generated_zero_sample,
             "recent_zero_evidence_attempted": self._recent_zero_evidence_attempted(
                 latest_sample_size=latest_sample_size,
@@ -982,6 +1069,10 @@ class StrategyPortfolioResearchPlannerReport:
         row["next_family_action"] = str(exhaustion_state.get("next_action", "") or "")
         if bool(exhaustion_state.get("active")):
             row["research_status"] = "exhausted"
+        if str(row.get("candidate_lifecycle_status", "") or "") == _FORWARD_WATCH_PARKED_STATUS:
+            row["research_status"] = "deprioritise_until_new_data"
+            row["priority_rank"] = max(int(row.get("priority_rank", 99) or 99), 8)
+            row["priority_score"] = min(float(row.get("priority_score", 0.0) or 0.0), -80.0)
         post_precompute_status = self._post_precompute_research_status(row)
         if post_precompute_status:
             row["research_status"] = post_precompute_status
@@ -990,12 +1081,17 @@ class StrategyPortfolioResearchPlannerReport:
             row["priority_rank"] = 999
             row["priority_score"] = min(float(row.get("priority_score", 0.0) or 0.0), -999.0)
         elif generated_candidate_lifecycle_status == _NEAR_MISS_RESEARCH_CANDIDATE_STATUS:
-            row["research_status"] = _NEAR_MISS_RESEARCH_CANDIDATE_STATUS
-            row["priority_rank"] = min(int(row.get("priority_rank", 99) or 99), 1)
-            row["priority_score"] = max(
-                float(row.get("priority_score", 0.0) or 0.0),
-                self._near_miss_research_priority_score(row),
-            )
+            if str(row.get("near_miss_evidence_status", "") or "") == "stale_near_miss":
+                row["research_status"] = "stale_near_miss"
+                row["priority_rank"] = max(int(row.get("priority_rank", 99) or 99), 50)
+                row["priority_score"] = min(float(row.get("priority_score", 0.0) or 0.0), -50.0)
+            else:
+                row["research_status"] = _NEAR_MISS_RESEARCH_CANDIDATE_STATUS
+                row["priority_rank"] = min(int(row.get("priority_rank", 99) or 99), 1)
+                row["priority_score"] = max(
+                    float(row.get("priority_score", 0.0) or 0.0),
+                    self._near_miss_research_priority_score(row),
+                )
         elif generated_candidate_lifecycle_status in {"needs_full_history_replay", "coverage_unproven"}:
             row["research_status"] = "active_research"
             row["priority_rank"] = min(int(row.get("priority_rank", 99) or 99), 1)
@@ -1025,6 +1121,376 @@ class StrategyPortfolioResearchPlannerReport:
         )
         sample_tiebreak = min(sample_size, 10000) / 1_000_000.0
         return 95.0 + win_rate + net_return + sample_tiebreak
+
+    def _candidate_evidence_reconciliation(
+        self,
+        *,
+        metadata: dict[str, Any],
+        strategy_evaluations: list[dict[str, Any]],
+        latest_evaluation: dict[str, Any],
+        latest_sample_size: int,
+        latest_net: float,
+        latest_win_rate: float,
+        latest_drawdown: Any,
+        latest_evaluation_timestamp: str,
+        latest_relevant_evidence_timestamp: str,
+    ) -> dict[str, Any]:
+        best_ever = self._best_ever_metrics_snapshot(
+            metadata=metadata,
+            strategy_evaluations=strategy_evaluations,
+        )
+        latest_metrics = {
+            "source": "portfolio.latest_variant_report_baseline_metrics",
+            "sample_size": int(latest_sample_size or 0),
+            "net_return_after_costs": float(latest_net or 0.0),
+            "win_rate": float(latest_win_rate or 0.0),
+            "drawdown": latest_drawdown,
+            "evaluated_at": str(latest_evaluation_timestamp or latest_relevant_evidence_timestamp or ""),
+            **self._evaluation_provenance_fields(
+                latest_evaluation,
+                default_report_type="strategy_variant_evaluation",
+            ),
+        }
+        near_miss_status = self._near_miss_evidence_status(
+            metadata=metadata,
+            best_ever=best_ever,
+            latest_metrics=latest_metrics,
+        )
+        planner_source = str(best_ever.get("source", "") or "portfolio.latest_variant_report_baseline_metrics")
+        if near_miss_status:
+            planner_source = "best_ever_full_history_variant_evaluation"
+        blocker_source = "portfolio.latest_variant_report_baseline_metrics"
+        return {
+            "planner_evidence_source": planner_source,
+            "blocker_evidence_source": blocker_source,
+            "last_evaluation_timestamp": str(latest_metrics.get("evaluated_at", "") or ""),
+            "best_ever_metrics": best_ever,
+            "latest_metrics": latest_metrics,
+            "near_miss_evidence_status": near_miss_status,
+            "near_miss_currentity": near_miss_status,
+            "near_miss_deprioritised_reason": (
+                "latest_current_evidence_has_negative_replay_edge"
+                if near_miss_status == "stale_near_miss"
+                else ""
+            ),
+        }
+
+    def _best_ever_metrics_snapshot(
+        self,
+        *,
+        metadata: dict[str, Any],
+        strategy_evaluations: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        candidates: list[dict[str, Any]] = []
+        for row in strategy_evaluations:
+            if self._evaluation_is_autopilot_summary(row):
+                continue
+            sample_size = int(row.get("sample_size", 0) or 0)
+            if sample_size <= 0:
+                continue
+            candidates.append(
+                {
+                    "source": "strategy_variant_evaluations.best_net_return_after_costs",
+                    "sample_size": sample_size,
+                    "net_return_after_costs": float(row.get("net_return_after_costs", 0.0) or 0.0),
+                    "win_rate": float(row.get("win_rate", 0.0) or 0.0),
+                    "drawdown": row.get("drawdown"),
+                    "evaluated_at": self._timestamp_to_iso(self._to_datetime(row.get("evaluated_at"))),
+                    "variant_id": str(row.get("variant_id", "") or ""),
+                    "evaluation_id": str(row.get("evaluation_id", "") or ""),
+                    **self._evaluation_provenance_fields(
+                        row,
+                        default_report_type="strategy_variant_evaluation",
+                    ),
+                }
+            )
+        if candidates:
+            return max(
+                candidates,
+                key=lambda item: (
+                    float(item.get("net_return_after_costs", 0.0) or 0.0),
+                    float(item.get("win_rate", 0.0) or 0.0),
+                    int(item.get("sample_size", 0) or 0),
+                    self._to_datetime(item.get("evaluated_at")) or self._epoch(),
+                ),
+            )
+        diagnostics = dict((metadata or {}).get("near_miss_diagnostics", {}) or {})
+        if diagnostics:
+            return {
+                "source": str(diagnostics.get("source", "") or "generated_candidate_metadata.near_miss_diagnostics"),
+                "sample_size": int(diagnostics.get("sample_size", metadata.get("sample_size", 0)) or 0),
+                "net_return_after_costs": float(
+                    diagnostics.get("net_return_after_costs", metadata.get("net_return_after_costs", 0.0)) or 0.0
+                ),
+                "win_rate": float(diagnostics.get("win_rate", metadata.get("win_rate", 0.0)) or 0.0),
+                "drawdown": diagnostics.get("drawdown"),
+                "evaluated_at": str(
+                    metadata.get("generated_candidate_evidence_at")
+                    or metadata.get("latest_evaluation_at")
+                    or ""
+                ),
+                "variant_id": str(diagnostics.get("variant_id", "") or ""),
+                "evaluation_id": str(diagnostics.get("evidence_id", "") or ""),
+                "report_type": str(diagnostics.get("report_type", "") or "generated_candidate_metadata.near_miss_diagnostics"),
+                "dataset_id": str(diagnostics.get("dataset_id", "") or metadata.get("dataset_id", "") or ""),
+                "replay_window_start": str(diagnostics.get("replay_window_start", "") or ""),
+                "replay_window_end": str(diagnostics.get("replay_window_end", "") or ""),
+            }
+        return {}
+
+    def _evaluation_provenance_fields(
+        self,
+        evaluation: dict[str, Any],
+        *,
+        default_report_type: str,
+    ) -> dict[str, Any]:
+        raw = dict((evaluation or {}).get("raw_json", {}) or (evaluation or {}).get("raw", {}) or {})
+        diagnostics = dict(raw.get("diagnostics", {}) or {})
+        data_adequacy = dict(diagnostics.get("data_adequacy", {}) or {})
+        replay_coverage = dict(diagnostics.get("replay_coverage", {}) or {})
+        return {
+            "evaluation_id": str((evaluation or {}).get("evaluation_id", "") or ""),
+            "report_type": str(raw.get("report_type", "") or default_report_type),
+            "dataset_id": str(
+                (evaluation or {}).get("dataset_id", "")
+                or diagnostics.get("dataset_id", "")
+                or data_adequacy.get("dataset_id", "")
+                or ""
+            ),
+            "replay_id": str((evaluation or {}).get("replay_id", "") or ""),
+            "replay_window_start": str(
+                diagnostics.get("replay_window_start", "")
+                or data_adequacy.get("replay_window_start", "")
+                or replay_coverage.get("replay_window_start", "")
+                or ""
+            ),
+            "replay_window_end": str(
+                diagnostics.get("replay_window_end", "")
+                or data_adequacy.get("replay_window_end", "")
+                or replay_coverage.get("replay_window_end", "")
+                or ""
+            ),
+            "recommended_status": str((evaluation or {}).get("recommended_status", "") or ""),
+        }
+
+    def _near_miss_evidence_status(
+        self,
+        *,
+        metadata: dict[str, Any],
+        best_ever: dict[str, Any],
+        latest_metrics: dict[str, Any],
+    ) -> str:
+        is_near_miss = any(
+            str((metadata or {}).get(key, "") or "") == _NEAR_MISS_RESEARCH_CANDIDATE_STATUS
+            for key in ("status", "lifecycle_status", "research_status", "evaluation_status")
+        ) or bool((metadata or {}).get("near_miss_diagnostics"))
+        if not is_near_miss:
+            return ""
+        latest_sample = int(latest_metrics.get("sample_size", 0) or 0)
+        latest_net = float(latest_metrics.get("net_return_after_costs", 0.0) or 0.0)
+        latest_at = self._to_datetime(latest_metrics.get("evaluated_at"))
+        best_at = self._to_datetime(best_ever.get("evaluated_at")) if best_ever else None
+        newer_current_evidence = latest_at > best_at if latest_at is not None and best_at is not None else True
+        if latest_sample > 0 and latest_net <= 0.0 and newer_current_evidence:
+            return "stale_near_miss"
+        latest_wider_than_best = latest_sample >= max(
+            int(best_ever.get("sample_size", 0) or 0) * 2,
+            _NEAR_MISS_MIN_SAMPLE_SIZE,
+        )
+        if (
+            newer_current_evidence
+            and latest_wider_than_best
+            and self._latest_metrics_below_default_research_gates(latest_metrics)
+        ):
+            return "stale_near_miss"
+        return "genuine_near_miss"
+
+    def _candidate_lifecycle_state(
+        self,
+        *,
+        identity: _StrategyIdentity,
+        latest_metrics: dict[str, Any],
+        best_ever_metrics: dict[str, Any],
+        strategy_evaluations: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        if not self._is_pullback_severity_forward_watch_candidate(identity):
+            return {}
+        definition = self._pullback_severity_candidate_definition(identity)
+        if not definition:
+            return {}
+        forward_branch = self._pullback_severity_forward_watch_branch(identity)
+        latest_below_gate = self._latest_metrics_below_default_research_gates(latest_metrics)
+        latest_is_wider = self._latest_evidence_is_wider_than_best(
+            latest_metrics=latest_metrics,
+            best_ever_metrics=best_ever_metrics,
+            strategy_evaluations=strategy_evaluations,
+            variant_id=str(definition.get("variant_id", "") or ""),
+        )
+        forward_negative_early = self._forward_watch_negative_early(forward_branch)
+        if not (forward_negative_early and latest_below_gate and latest_is_wider):
+            return {}
+        return {
+            "candidate_lifecycle_status": _FORWARD_WATCH_PARKED_STATUS,
+            "candidate_parked_reason": (
+                "negative_early_forward_validation_and_latest_wider_metrics_below_gate"
+            ),
+            "excluded_from_next_action_reason": _FORWARD_WATCH_NEGATIVE_EARLY_REASON,
+            "revisit_condition": "forward_decisions>=20 or forward_verdict changes",
+            "candidate_lifecycle_diagnostics": {
+                "variant_id": str(definition.get("variant_id", "") or ""),
+                "generation_reason": PULLBACK_SEVERITY_FILTER_GENERATION_REASON,
+                "latest_metrics_below_gate": "yes",
+                "latest_evidence_wider_than_best_ever": "yes",
+                "forward_watch_negative_early": "yes",
+                "forward_decisions": int(
+                    forward_branch.get("new_forward_shadow_decisions_since_freeze", 0) or 0
+                ),
+                "forward_net_return": float(forward_branch.get("forward_net_return", 0.0) or 0.0),
+                "forward_win_rate": float(forward_branch.get("forward_win_rate", 0.0) or 0.0),
+                "forward_target_hit_rate": float(
+                    forward_branch.get("forward_target_hit_rate", 0.0) or 0.0
+                ),
+                "forward_verdict": str(forward_branch.get("forward_verdict", "") or ""),
+            },
+        }
+
+    def _is_pullback_severity_forward_watch_candidate(self, identity: _StrategyIdentity) -> bool:
+        return (
+            identity.base_strategy_id == _PULLBACK_FORWARD_WATCH_BASE_STRATEGY
+            and identity.profile_id == _PULLBACK_FORWARD_WATCH_PROFILE
+            and identity.timeframe == _PULLBACK_FORWARD_WATCH_TIMEFRAME
+        )
+
+    def _pullback_severity_candidate_definition(self, identity: _StrategyIdentity) -> dict[str, Any]:
+        if not self._is_pullback_severity_forward_watch_candidate(identity):
+            return {}
+        matches: list[dict[str, Any]] = []
+        for row in self._definitions():
+            if (
+                str(row.get("base_strategy_id", "") or "") != identity.base_strategy_id
+                or str(row.get("profile_id", "") or "") != identity.profile_id
+                or str(row.get("timeframe", "") or "") != identity.timeframe
+            ):
+                continue
+            generation_reason = str(row.get("generation_reason", "") or "")
+            variant_id = str(row.get("variant_id", "") or "")
+            if (
+                generation_reason == PULLBACK_SEVERITY_FILTER_GENERATION_REASON
+                or PULLBACK_SEVERITY_FILTER_GENERATION_REASON in variant_id
+            ):
+                matches.append(dict(row))
+        if not matches:
+            return {}
+        return max(
+            matches,
+            key=lambda row: (
+                self._to_datetime(row.get("latest_evaluation_at"))
+                or self._to_datetime(row.get("created_at"))
+                or self._epoch(),
+                str(row.get("variant_id", "") or ""),
+            ),
+        )
+
+    def _pullback_severity_forward_watch_branch(self, identity: _StrategyIdentity) -> dict[str, Any]:
+        report = self._forward_validation_watch_report(
+            base_strategy_id=identity.base_strategy_id,
+            profile_id=identity.profile_id,
+            timeframe=identity.timeframe,
+        )
+        for branch in list(report.get("branches", []) or []):
+            row = dict(branch)
+            if str(row.get("frozen_branch_name", "") or "") == PULLBACK_SEVERITY_FILTER_GENERATION_REASON:
+                return row
+            if str(row.get("variant_id", "") or "").endswith(PULLBACK_SEVERITY_FILTER_GENERATION_REASON):
+                return row
+        return {}
+
+    def _forward_validation_watch_report(
+        self,
+        *,
+        base_strategy_id: str,
+        profile_id: str,
+        timeframe: str,
+    ) -> dict[str, Any]:
+        if not hasattr(self, "_cached_forward_validation_watch_reports"):
+            self._cached_forward_validation_watch_reports = {}
+        cache_key = (base_strategy_id, profile_id, timeframe)
+        cached = self._cached_forward_validation_watch_reports.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+        try:
+            report = StrategyVariantForwardValidationWatchReport(
+                config=self.config,
+                usage_ledger=self.usage_ledger,
+            ).build_report(
+                base_strategy_id=base_strategy_id,
+                profile_id=profile_id,
+                timeframe=timeframe,
+            )
+        except Exception:
+            report = {}
+        self._cached_forward_validation_watch_reports[cache_key] = dict(report)
+        return dict(report)
+
+    def _forward_watch_negative_early(self, branch: dict[str, Any]) -> bool:
+        if not branch:
+            return False
+        decisions = int(branch.get("new_forward_shadow_decisions_since_freeze", 0) or 0)
+        if decisions <= 0 or decisions >= 20:
+            return False
+        forward_net = float(branch.get("forward_net_return", 0.0) or 0.0)
+        forward_win = float(branch.get("forward_win_rate", 0.0) or 0.0)
+        target_hit_rate = float(branch.get("forward_target_hit_rate", 0.0) or 0.0)
+        verdict = str(branch.get("forward_verdict", "") or "")
+        return (
+            forward_net < 0.0
+            and forward_win <= 0.25
+            and target_hit_rate <= 0.0
+            and verdict in {"", "too_early", "degrading", "failed_forward_validation"}
+        )
+
+    def _latest_metrics_below_default_research_gates(self, metrics: dict[str, Any]) -> bool:
+        sample_size = int(metrics.get("sample_size", 0) or 0)
+        if sample_size <= 0:
+            return False
+        net_return = float(metrics.get("net_return_after_costs", 0.0) or 0.0)
+        win_rate = float(metrics.get("win_rate", 0.0) or 0.0)
+        drawdown_value = metrics.get("drawdown")
+        drawdown = self._first_float(drawdown_value)
+        return (
+            net_return < _NEAR_MISS_MIN_NET_RETURN_AFTER_COSTS
+            or win_rate < _NEAR_MISS_MIN_WIN_RATE
+            or (drawdown is not None and drawdown > 0.75)
+        )
+
+    def _latest_evidence_is_wider_than_best(
+        self,
+        *,
+        latest_metrics: dict[str, Any],
+        best_ever_metrics: dict[str, Any],
+        strategy_evaluations: list[dict[str, Any]],
+        variant_id: str,
+    ) -> bool:
+        latest_sample = int(latest_metrics.get("sample_size", 0) or 0)
+        best_sample = int(best_ever_metrics.get("sample_size", 0) or 0)
+        if latest_sample >= max(best_sample * 2, _NEAR_MISS_MIN_SAMPLE_SIZE):
+            return True
+        for evaluation in strategy_evaluations:
+            if variant_id and str(evaluation.get("variant_id", "") or "") != variant_id:
+                continue
+            raw = dict(evaluation.get("raw_json", {}) or {})
+            if str(raw.get("report_type", "") or "") != "symbol_subset_stability_all_symbols":
+                continue
+            sample_size = int(
+                raw.get("sample_size")
+                or raw.get("decision_count")
+                or (dict(raw.get("selected_symbol_summary", {}) or {})).get("sample_size")
+                or evaluation.get("sample_size")
+                or 0
+            )
+            if sample_size >= max(best_sample, latest_sample, 30):
+                return True
+        return False
 
     def _safe_variant_report(self, identity: _StrategyIdentity) -> dict[str, Any]:
         if not hasattr(self, "_cached_variant_reports"):
@@ -1087,19 +1553,75 @@ class StrategyPortfolioResearchPlannerReport:
     def _safe_audit_report(self, identity: _StrategyIdentity) -> dict[str, Any]:
         if not hasattr(self, "_cached_audit_reports"):
             self._cached_audit_reports = {}
+        if not hasattr(self, "expensive_coverage_scan_diagnostics"):
+            self.expensive_coverage_scan_diagnostics = []
         cache_key = (identity.base_strategy_id, identity.profile_id, identity.timeframe)
         cached = self._cached_audit_reports.get(cache_key)
         if cached is not None:
             return dict(cached)
+        if bool(getattr(self, "skip_expensive_coverage_scan", False)):
+            reason = str(
+                getattr(self, "expensive_coverage_scan_skip_reason", "") or
+                "operator report requested persisted-evidence-only fast path"
+            )
+            diagnostic = {
+                "phase": "planner_audit_historical_coverage_lookup",
+                "strategy_id": identity.base_strategy_id,
+                "profile_id": identity.profile_id,
+                "timeframe": identity.timeframe,
+                "status": "skipped",
+                "elapsed_ms": 0,
+                "reason": reason,
+                "deep_scan_command": (
+                    ".venv-mac/bin/python main.py --paper-candidate-audit "
+                    f"--strategy-id {identity.base_strategy_id} --profile-id {identity.profile_id} "
+                    f"--timeframe {identity.timeframe}"
+                ),
+            }
+            self.expensive_coverage_scan_diagnostics.append(diagnostic)
+            report = {
+                "audit_verdict": "paper_candidate_audit_skipped_expensive_coverage_scan",
+                "skipped_expensive_coverage_scan": "yes",
+                "reason": reason,
+                "deep_scan_command": diagnostic["deep_scan_command"],
+                "candidate_metrics": {},
+            }
+            self._cached_audit_reports[cache_key] = dict(report)
+            return report
+        start = time.perf_counter()
         try:
             report = self.audit_reporter.build_report(
                 base_strategy_id=identity.base_strategy_id,
                 profile_id=identity.profile_id,
                 timeframe=identity.timeframe,
             )
+            self.expensive_coverage_scan_diagnostics.append(
+                {
+                    "phase": "planner_audit_historical_coverage_lookup",
+                    "strategy_id": identity.base_strategy_id,
+                    "profile_id": identity.profile_id,
+                    "timeframe": identity.timeframe,
+                    "status": "done",
+                    "elapsed_ms": int((time.perf_counter() - start) * 1000),
+                    "reason": "",
+                    "deep_scan_command": "",
+                }
+            )
             self._cached_audit_reports[cache_key] = dict(report)
             return report
         except Exception:
+            self.expensive_coverage_scan_diagnostics.append(
+                {
+                    "phase": "planner_audit_historical_coverage_lookup",
+                    "strategy_id": identity.base_strategy_id,
+                    "profile_id": identity.profile_id,
+                    "timeframe": identity.timeframe,
+                    "status": "failed",
+                    "elapsed_ms": int((time.perf_counter() - start) * 1000),
+                    "reason": "audit_report_failed",
+                    "deep_scan_command": "",
+                }
+            )
             return {}
 
     def _matching_research_cycle_decision(self, identity: _StrategyIdentity) -> dict[str, Any]:
@@ -2155,6 +2677,13 @@ class StrategyPortfolioResearchPlannerReport:
                     "priority_rank": int(item.get("priority_rank", 99) or 99),
                     "priority_score": float(item.get("priority_score", 0.0) or 0.0),
                     "research_status": str(item.get("research_status", "") or ""),
+                    "candidate_lifecycle_status": str(
+                        item.get("candidate_lifecycle_status", "") or ""
+                    ),
+                    "candidate_parked_reason": str(item.get("candidate_parked_reason", "") or ""),
+                    "excluded_from_next_action_reason": str(
+                        item.get("excluded_from_next_action_reason", "") or ""
+                    ),
                     "selected": rejection_reason == "",
                     "rejection_reason": rejection_reason,
                 }
@@ -2192,6 +2721,12 @@ class StrategyPortfolioResearchPlannerReport:
             ),
         }
 
+    def _first_lifecycle_parked_candidate(self, ranked: list[dict[str, Any]]) -> dict[str, Any]:
+        for item in ranked:
+            if str(item.get("candidate_lifecycle_status", "") or ""):
+                return item
+        return {}
+
     def _select_next_paper_candidate(self, ranked: list[dict[str, Any]]) -> dict[str, Any]:
         for item in ranked:
             if item.get("branch_stopped"):
@@ -2203,6 +2738,7 @@ class StrategyPortfolioResearchPlannerReport:
             "runtime_blocked",
             "exhausted",
             "deprioritise",
+            "stale_near_miss",
             _NEAR_MISS_RESEARCH_CANDIDATE_STATUS,
             "retire_candidate",
             "untested_strategy",
@@ -2283,6 +2819,14 @@ class StrategyPortfolioResearchPlannerReport:
             return "active_paper_experiment_already_enabled"
         if self._candidate_key_from_item(item) in parked_candidate_keys_this_run:
             return "parked_for_current_autopilot_run"
+        lifecycle_status = str(item.get("candidate_lifecycle_status", "") or "")
+        if lifecycle_status == _FORWARD_WATCH_PARKED_STATUS:
+            return str(
+                item.get("excluded_from_next_action_reason")
+                or _FORWARD_WATCH_NEGATIVE_EARLY_REASON
+            )
+        if self._symbol_subset_follow_up_superseded_by_wider_evidence(item):
+            return "symbol_subset_stability_superseded_by_wider_evidence_below_gate"
         if item.get("branch_stopped"):
             return "branch_stopped"
         if not self._generated_candidate_eligible_for_diagnosis(item):
@@ -2294,9 +2838,13 @@ class StrategyPortfolioResearchPlannerReport:
         generated_lifecycle = str(item.get("generated_candidate_lifecycle_status", "") or "")
         if generated_lifecycle in _GENERATED_CANDIDATE_TERMINAL_STATUSES:
             return f"generated_candidate_lifecycle_{generated_lifecycle}"
+        if str(item.get("near_miss_evidence_status", "") or "") == "stale_near_miss":
+            return "stale_near_miss_latest_evidence_negative"
         if generated_lifecycle == _NEAR_MISS_RESEARCH_CANDIDATE_STATUS:
             return ""
         status = str(item.get("research_status", "") or "")
+        if status == "stale_near_miss":
+            return "stale_near_miss_latest_evidence_negative"
         if status == _NEAR_MISS_RESEARCH_CANDIDATE_STATUS:
             return ""
         if status in {
@@ -2345,6 +2893,17 @@ class StrategyPortfolioResearchPlannerReport:
                 normalised.append(candidate_key)
         return normalised
 
+    def _symbol_subset_follow_up_superseded_by_wider_evidence(self, item: dict[str, Any]) -> bool:
+        command = str(item.get("latest_planner_command", "") or "")
+        if "--symbol-subset-stability-report" not in command:
+            return False
+        latest_metrics = dict(item.get("latest_metrics", {}) or {})
+        latest_sample = int(latest_metrics.get("sample_size", 0) or 0)
+        best_sample = int((dict(item.get("best_ever_metrics", {}) or {})).get("sample_size", 0) or 0)
+        if latest_sample < max(best_sample * 2, _NEAR_MISS_MIN_SAMPLE_SIZE):
+            return False
+        return self._latest_metrics_below_default_research_gates(latest_metrics)
+
     def _candidate_key_from_item(self, item: dict[str, Any]) -> str:
         if not item:
             return ""
@@ -2364,6 +2923,8 @@ class StrategyPortfolioResearchPlannerReport:
             generated_lifecycle == _NEAR_MISS_RESEARCH_CANDIDATE_STATUS
             or status == _NEAR_MISS_RESEARCH_CANDIDATE_STATUS
         ):
+            if str(item.get("near_miss_evidence_status", "") or "") == "stale_near_miss":
+                return 5
             return 0
         if generated_lifecycle in {
             "generated_not_evaluated",
@@ -2720,6 +3281,19 @@ class StrategyPortfolioResearchPlannerReport:
             "reason": reason,
             "parked_until": str(item.get("parked_until", "") or ""),
             "strategy_family_id": str(item.get("strategy_family_id", "") or ""),
+            "planner_evidence_source": str(item.get("planner_evidence_source", "") or ""),
+            "blocker_evidence_source": str(item.get("blocker_evidence_source", "") or ""),
+            "last_evaluation_timestamp": str(item.get("last_evaluation_timestamp", "") or ""),
+            "best_ever_metrics": dict(item.get("best_ever_metrics", {}) or {}),
+            "latest_metrics": dict(item.get("latest_metrics", {}) or {}),
+            "near_miss_evidence_status": str(item.get("near_miss_evidence_status", "") or ""),
+            "near_miss_deprioritised_reason": str(item.get("near_miss_deprioritised_reason", "") or ""),
+            "candidate_lifecycle_status": str(item.get("candidate_lifecycle_status", "") or ""),
+            "candidate_parked_reason": str(item.get("candidate_parked_reason", "") or ""),
+            "excluded_from_next_action_reason": str(
+                item.get("excluded_from_next_action_reason", "") or ""
+            ),
+            "revisit_condition": str(item.get("revisit_condition", "") or ""),
         }
         if self._is_active_paper_experiment(item):
             summary["active_paper_experiment"] = "yes"
@@ -3257,6 +3831,22 @@ class StrategyPortfolioResearchPlannerReport:
                 continue
             return float(value or 0.0)
         return 0.0
+
+    def _first_float(self, *values: Any) -> float | None:
+        for value in values:
+            if value in (None, ""):
+                continue
+            if isinstance(value, dict):
+                for nested_key in ("value", "max_drawdown", "drawdown", "pct"):
+                    parsed = self._first_float(value.get(nested_key))
+                    if parsed is not None:
+                        return parsed
+                continue
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                continue
+        return None
 
     def _definitions(self) -> list[dict[str, Any]]:
         if getattr(self, "_cached_definitions", None) is None:
@@ -4081,6 +4671,35 @@ class StrategyPortfolioResearchPlannerReport:
 
     def _epoch(self) -> datetime:
         return datetime.fromtimestamp(0).astimezone()
+
+    def _compact_metrics(self, metrics: Any) -> str:
+        item = dict(metrics or {})
+        if not item:
+            return ""
+        parts = [
+            f"source={str(item.get('source', '') or '')}",
+            f"sample_size={int(item.get('sample_size', 0) or 0)}",
+            f"net_return_after_costs={float(item.get('net_return_after_costs', 0.0) or 0.0):.6f}",
+            f"win_rate={float(item.get('win_rate', 0.0) or 0.0):.6f}",
+        ]
+        if item.get("drawdown") not in (None, ""):
+            parts.append(f"drawdown={item.get('drawdown')}")
+        if item.get("evaluated_at"):
+            parts.append(f"evaluated_at={item.get('evaluated_at')}")
+        if item.get("variant_id"):
+            parts.append(f"variant_id={item.get('variant_id')}")
+        for key in (
+            "evaluation_id",
+            "report_type",
+            "dataset_id",
+            "replay_id",
+            "replay_window_start",
+            "replay_window_end",
+            "recommended_status",
+        ):
+            if item.get(key):
+                parts.append(f"{key}={item.get(key)}")
+        return ",".join(parts)
 
     def _summary_identity(self, summary: dict[str, Any] | None) -> str:
         item = dict(summary or {})

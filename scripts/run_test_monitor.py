@@ -12,6 +12,19 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+
+def _runtime_disabled_reason() -> str:
+    """Return the operator pause reason before monitor work can send Slack."""
+
+    disable_file = PROJECT_ROOT / ".runtime" / "control_heartbeat.disabled"
+    if disable_file.exists():
+        return f"disabled_by={disable_file}"
+    raw_env = str(os.getenv("CENTAUR_HEARTBEAT_DISABLED", "") or "").strip().lower()
+    if raw_env in {"1", "true", "yes", "on"}:
+        return "disabled_by=CENTAUR_HEARTBEAT_DISABLED"
+    return ""
+
+
 from app.framework.runtime.slack import SlackNotificationError
 from app.framework.runtime.settings import load_runtime_config
 from app.framework.runtime.test_monitor import (
@@ -39,6 +52,15 @@ def main() -> int:
         help="Acknowledge the current failure fingerprint and stop reminders until it changes.",
     )
     args = parser.parse_args()
+
+    disabled_reason = _runtime_disabled_reason()
+    if disabled_reason and not args.reset_failure_notification:
+        print(
+            "Centaur test monitor disabled while heartbeat runtime is paused; "
+            f"no tests, scheduler freshness checks, or Slack alerts started | {disabled_reason}",
+            flush=True,
+        )
+        return 0
 
     dotenv = load_dotenv(PROJECT_ROOT / ".env")
     environ = {**dotenv, **os.environ}

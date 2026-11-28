@@ -322,6 +322,61 @@ class StrategyRegistryTests(unittest.TestCase):
             )
         )
 
+    def test_crypto_pullback_research_regime_profiles_are_non_executable_and_bounded(self) -> None:
+        config = self._config()
+        strategy = CryptoPullbackStrategy()
+        profiles = {profile.profile_id: profile for profile in strategy.build_profiles(config)}
+
+        self.assertIn("downside_reversal_watch", profiles)
+        self.assertIn("downside_continuation_watch", profiles)
+        self.assertIn("extreme_drop_reversal_watch", profiles)
+        self.assertTrue(profiles["downside_reversal_watch"].parameters["paper_allowed"])
+        self.assertFalse(profiles["downside_continuation_watch"].parameters["paper_allowed"])
+        self.assertFalse(profiles["extreme_drop_reversal_watch"].parameters["paper_allowed"])
+        self.assertFalse(profiles["extreme_drop_reversal_watch"].parameters["live_allowed"])
+
+        base_candidate = {
+            "source": "alpaca_crypto_data",
+            "symbol": "AVAX/USD",
+            "asset_class": "crypto",
+            "canonical_instrument_id": "AVAX-USD-SPOT",
+            "close_price": 100.0,
+            "close_price_gbp": 79.0,
+            "discovery_score": 3.2,
+            "trade_count": 3,
+            "volume": 1_000,
+            "volume_gbp": 79_000.0,
+            "spread_pct": 0.12,
+        }
+
+        continuation_signal = strategy.evaluate_candidate(
+            profile=profiles["downside_continuation_watch"],
+            candidate={**base_candidate, "movement_pct": -0.5},
+            market_context={},
+        )
+        extreme_signal = strategy.evaluate_candidate(
+            profile=profiles["extreme_drop_reversal_watch"],
+            candidate={**base_candidate, "movement_pct": -1.25},
+            market_context={},
+        )
+
+        self.assertIsNotNone(continuation_signal)
+        self.assertIsNotNone(extreme_signal)
+        self.assertIsNone(
+            strategy.evaluate_candidate(
+                profile=profiles["downside_continuation_watch"],
+                candidate={**base_candidate, "movement_pct": -1.25},
+                market_context={},
+            )
+        )
+        self.assertIsNone(
+            strategy.evaluate_candidate(
+                profile=profiles["extreme_drop_reversal_watch"],
+                candidate={**base_candidate, "movement_pct": -0.5},
+                market_context={},
+            )
+        )
+
     def test_crypto_research_range_breakout_requires_crypto_technical_confirmation(self) -> None:
         config = self._config()
         strategy = CryptoResearchStrategy()

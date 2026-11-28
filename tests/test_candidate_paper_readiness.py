@@ -15,7 +15,14 @@ VARIANT_ID = "mean_reversion.snapback:snapback_generated_equity_6ac8a2d355:1Hour
 
 
 class _Ledger:
-    def __init__(self, *, enabled: bool = True, params: dict[str, object] | None = None, promotion: dict[str, object] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        params: dict[str, object] | None = None,
+        promotion: dict[str, object] | None = None,
+        evaluations: list[dict[str, object]] | None = None,
+    ) -> None:
         self.definitions = [
             {
                 "variant_id": VARIANT_ID,
@@ -33,6 +40,7 @@ class _Ledger:
             }
         ]
         self.promotion = promotion or {"paper_approved": False, "live_approved": False}
+        self.evaluations = list(evaluations or [])
 
     def list_strategy_variant_definitions(self, *, base_strategy_id: str = "", profile_id: str = "", timeframe: str = ""):
         rows = list(self.definitions)
@@ -48,6 +56,26 @@ class _Ledger:
         if strategy_id == "mean_reversion.snapback" and profile_id == "snapback_generated_equity_6ac8a2d355":
             return dict(self.promotion)
         return None
+
+    def list_strategy_variant_evaluations(
+        self,
+        *,
+        base_strategy_id: str = "",
+        profile_id: str = "",
+        timeframe: str = "",
+        variant_id: str = "",
+        limit: int = 500,
+    ):
+        rows = [dict(row) for row in self.evaluations]
+        if base_strategy_id:
+            rows = [row for row in rows if row["base_strategy_id"] == base_strategy_id]
+        if profile_id:
+            rows = [row for row in rows if row["profile_id"] == profile_id]
+        if timeframe:
+            rows = [row for row in rows if row["timeframe"] == timeframe]
+        if variant_id:
+            rows = [row for row in rows if row["variant_id"] == variant_id]
+        return rows[:limit]
 
 
 def _config(**overrides):
@@ -185,6 +213,45 @@ class CandidatePaperReadinessTests(unittest.TestCase):
         )
         self.assertIn("enabled_exact_variant_missing", built["blockers"])
 
+    def test_readiness_shows_wider_stability_variant_without_overriding_exact_variant(self) -> None:
+        wider_variant_id = "mean_reversion.snapback:snapback_generated_equity_6ac8a2d355:1Hour:14996a7d95f1"
+        built = self._build(
+            self._report(
+                ledger=_Ledger(
+                    evaluations=[
+                        {
+                            "variant_id": wider_variant_id,
+                            "base_strategy_id": "mean_reversion.snapback",
+                            "profile_id": "snapback_generated_equity_6ac8a2d355",
+                            "timeframe": "1Hour",
+                            "sample_size": 2547,
+                            "net_return_after_costs": 0.347575,
+                            "win_rate": 0.595603,
+                            "drawdown": 0.7717,
+                            "evaluated_at": "2026-06-22T12:00:00+01:00",
+                            "raw_json": {
+                                "report_type": "symbol_subset_stability_all_symbols",
+                                "wider_period": True,
+                                "overall_verdict": "stable_across_symbols",
+                                "concentration_risk": {"status": "not_concentrated"},
+                                "aggregate_summary": {
+                                    "sample_size": 2547,
+                                    "net_return_after_costs": 0.347575,
+                                    "win_rate": 0.595603,
+                                    "drawdown": 0.7717,
+                                },
+                            },
+                        }
+                    ]
+                )
+            )
+        )
+
+        self.assertEqual(built["candidate_variant_id"], VARIANT_ID)
+        self.assertEqual(built["wider_symbol_stability_variant_id"], wider_variant_id)
+        self.assertEqual(built["wider_symbol_stability_verdict"], "stable_across_symbols")
+        self.assertEqual(built["exact_variant_matches_wider_symbol_stability"], "no")
+
     def test_cli_wires_candidate_paper_readiness(self) -> None:
         original_reporter = main_module.CandidatePaperReadinessReport
         original_argv = sys.argv
@@ -218,6 +285,18 @@ class CandidatePaperReadinessTests(unittest.TestCase):
         self.assertIn("Candidate Paper Readiness Report", stdout.getvalue())
         self.assertEqual(captured["variant_id"], VARIANT_ID)
         self.assertEqual(captured["timeframe"], "1Hour")
+
+    def test_short_variant_suffix_resolves_enabled_exact_variant(self) -> None:
+        built = self._report().build_report(
+            strategy_id="mean_reversion.snapback",
+            profile_id="snapback_generated_equity_6ac8a2d355",
+            timeframe="1Hour",
+            variant_id="7bb2d5e1c655",
+        )
+
+        self.assertEqual(built["variant_definition_loaded"], "yes")
+        self.assertEqual(built["enabled_exact_variant_exists"], "yes")
+        self.assertEqual(built["paper_approval_readiness"], "ready_for_manual_paper_approval")
 
 
 if __name__ == "__main__":

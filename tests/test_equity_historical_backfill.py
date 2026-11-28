@@ -49,7 +49,13 @@ class _Ledger:
         _ = asset_class
         requested_symbols = {str(item).replace("/", "").upper() for item in list(symbols or [])}
         requested_timeframes = set(timeframes or [])
-        summary = [dict(row) for row in self.coverage_rows]
+        buckets: dict[tuple[str, str], dict[str, object]] = {}
+        for row in self.coverage_rows:
+            key = (
+                str(row.get("symbol", "")).replace("/", "").upper(),
+                str(row.get("timeframe", "")),
+            )
+            buckets[key] = dict(row)
         for call in self.saved_calls:
             timeframe = str(call.get("timeframe", ""))
             if requested_timeframes and timeframe not in requested_timeframes:
@@ -59,23 +65,42 @@ class _Ledger:
                 if requested_symbols and normalized_symbol not in requested_symbols:
                     continue
                 timestamps = [bar.get("t") for bar in list(bars or []) if bar.get("t") is not None]
-                summary.append(
+                key = (normalized_symbol, timeframe)
+                current = buckets.setdefault(
+                    key,
                     {
                         "symbol": normalized_symbol,
                         "timeframe": timeframe,
-                        "row_count": len(timestamps),
-                        "distinct_bar_days": len({ts.date() for ts in timestamps}),
-                        "latest_bar_timestamp": max(timestamps) if timestamps else None,
-                        "earliest_bar_timestamp": min(timestamps) if timestamps else None,
-                    }
+                        "row_count": 0,
+                        "distinct_bar_days": 0,
+                        "latest_bar_timestamp": None,
+                        "earliest_bar_timestamp": None,
+                        "sources": [],
+                        "venues": [],
+                    },
                 )
-        merged: dict[tuple[str, str], dict[str, object]] = {}
-        for row in summary:
-            key = (str(row.get("symbol", "")), str(row.get("timeframe", "")))
-            current = merged.get(key)
-            if current is None or int(row.get("row_count", 0) or 0) >= int(current.get("row_count", 0) or 0):
-                merged[key] = row
-        return list(merged.values())
+                all_dates = set(current.get("_dates", set()) or set())
+                all_dates.update(ts.date() for ts in timestamps)
+                current["_dates"] = all_dates
+                current["distinct_bar_days"] = len(all_dates)
+                current["row_count"] = int(current.get("row_count", 0) or 0) + len(timestamps)
+                if timestamps:
+                    earliest = min(timestamps)
+                    latest = max(timestamps)
+                    existing_earliest = current.get("earliest_bar_timestamp")
+                    existing_latest = current.get("latest_bar_timestamp")
+                    if existing_earliest is None or earliest < existing_earliest:
+                        current["earliest_bar_timestamp"] = earliest
+                    if existing_latest is None or latest > existing_latest:
+                        current["latest_bar_timestamp"] = latest
+                    current["sources"] = sorted(set(list(current.get("sources", []) or []) + [str(call.get("source", ""))]))
+                    current["venues"] = sorted(set(list(current.get("venues", []) or []) + ["alpaca"]))
+        rows = []
+        for row in buckets.values():
+            item = dict(row)
+            item.pop("_dates", None)
+            rows.append(item)
+        return rows
 
     def record_historical_bars(self, **kwargs):
         self.saved_calls.append(kwargs)
@@ -186,6 +211,37 @@ class _MarketData:
                 for symbol in symbols
             }
         return {}
+
+
+class _ChunkedCryptoMarketData:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    def get_historical_crypto_bars(self, context, *, location, symbols, timeframe, start, end):
+        _ = (context, end)
+        self.calls.append(
+            {
+                "location": location,
+                "symbols": list(symbols),
+                "timeframe": timeframe,
+                "start": start,
+                "end": end,
+            }
+        )
+        return {
+            symbol.replace("/", "").upper(): [
+                {
+                    "t": start,
+                    "o": 100.0,
+                    "h": 101.0,
+                    "l": 99.0,
+                    "c": 100.5,
+                    "v": 10.0,
+                    "n": 2,
+                }
+            ]
+            for symbol in symbols
+        }
 
 
 class EquityHistoricalBackfillTests(unittest.TestCase):
@@ -585,6 +641,95 @@ class EquityHistoricalBackfillTests(unittest.TestCase):
             sys.argv = original_argv
 
         self.assertEqual(calls, [(1, ("BTC/USD",))])
+
+    def test_crypto_historical_backfill_chunks_upserts_and_reports_coverage(self) -> None:
+        ledger = _Ledger()
+        market_data = _ChunkedCryptoMarketData()
+        original_get_market_data_adapter = backfill_module.get_market_data_adapter
+        original_fx_gbp_reference = backfill_module.fx_gbp_reference
+        backfill_module.get_market_data_adapter = lambda context, provider: market_data
+        backfill_module.fx_gbp_reference = lambda context: {"usd_to_gbp": 0.79}
+        try:
+            runner = backfill_module.HistoricalBackfillRunner(
+                config=self._config(crypto_symbols=("BTC/USD", "ETH/USD")),
+                usage_ledger=ledger,
+                logger=_Logger(),
+                sleep_fn=lambda seconds: None,
+            )
+            report = runner.run_crypto_historical_bars_backfill(
+                years=1,
+                timeframes=("1Hour", "15Min"),
+                crypto_symbols=("BTC/USD", "ETH/USD"),
+            )
+        finally:
+            backfill_module.get_market_data_adapter = original_get_market_data_adapter
+            backfill_module.fx_gbp_reference = original_fx_gbp_reference
+
+        summary = report.state_snapshot["historical_crypto_historical_bars_backfill"]
+        self.assertEqual(summary["report_type"], "historical_crypto_bars_backfill")
+        self.assertEqual(summary["source"], "alpaca_crypto_data")
+        self.assertEqual(summary["provider_location"], "us")
+        self.assertEqual(summary["paper_trades_created"], "no")
+        self.assertEqual(summary["live_changed"], "no")
+        self.assertEqual(summary["alerts_changed"], "no")
+        self.assertEqual(summary["promotion_policy_changed"], "no")
+        self.assertEqual({call["timeframe"] for call in market_data.calls}, {"1Hour", "15Min"})
+        self.assertGreater(
+            sum(1 for call in market_data.calls if call["timeframe"] == "15Min"),
+            sum(1 for call in market_data.calls if call["timeframe"] == "1Hour"),
+        )
+        self.assertTrue(all(call["source"] == "alpaca_crypto_data" for call in ledger.saved_calls))
+        first_saved = ledger.saved_calls[0]["bars_by_symbol"]["BTCUSD"][0]
+        self.assertEqual(first_saved["provider"], "alpaca")
+        self.assertEqual(first_saved["provider_location"], "us")
+        self.assertEqual(first_saved["requested_timeframe"], "1Hour")
+        self.assertEqual(
+            {(row["symbol"], row["timeframe"]) for row in summary["coverage_report"]},
+            {("BTCUSD", "1Hour"), ("ETHUSD", "1Hour"), ("BTCUSD", "15Min"), ("ETHUSD", "15Min")},
+        )
+        self.assertTrue(
+            all("missing_ranges" in row and "coverage_status" in row for row in summary["coverage_report"])
+        )
+        self.assertEqual(len(ledger.recorded_evaluations), 1)
+        self.assertEqual(ledger.recorded_evaluations[0]["raw"]["report_type"], "historical_crypto_bars_backfill")
+
+    def test_cli_dispatches_crypto_historical_backfill_command(self) -> None:
+        original_runner = main_module.HistoricalBackfillRunner
+        original_argv = sys.argv
+        sys.argv = [
+            "main.py",
+            "--backfill-crypto-historical-bars",
+            "--timeframes",
+            "1Hour,15Min",
+            "--years",
+            "3",
+            "--symbols",
+            "BTC/USD,ETH/USD",
+            "--dry-run",
+        ]
+        calls: list[tuple[object, object, object, object]] = []
+
+        class _Runner:
+            def run_crypto_historical_bars_backfill(
+                self,
+                *,
+                years=3,
+                timeframes=("1Hour", "15Min"),
+                crypto_symbols=None,
+                dry_run=False,
+            ):
+                calls.append((years, timeframes, crypto_symbols, dry_run))
+
+        main_module.HistoricalBackfillRunner = _Runner
+        stdout = StringIO()
+        try:
+            with contextlib.redirect_stdout(stdout):
+                main_module.main()
+        finally:
+            main_module.HistoricalBackfillRunner = original_runner
+            sys.argv = original_argv
+
+        self.assertEqual(calls, [(3, ("1Hour", "15Min"), ("BTC/USD", "ETH/USD"), True)])
 
     def test_crypto_15min_bulk_import_from_csv_folder_is_idempotent_and_persists_readiness(self) -> None:
         ledger = _Ledger()

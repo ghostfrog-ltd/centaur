@@ -68,6 +68,67 @@ class RuntimeLiveBoundaryTests(unittest.TestCase):
         self.assertEqual(result["orders_submitted"], 0)
         self.assertEqual(result["intended_orders"], 1)
 
+    def test_live_cfo_rejects_paper_only_allocation_bypass_proposals(self) -> None:
+        context = TickContext(
+            tick_id="test",
+            started_at=datetime.now().astimezone(),
+            config=SimpleNamespace(
+                centaur_mode="live",
+                centaur_environment="live",
+                live_execution_enabled=True,
+                live_execution_kill_switch=False,
+                alpaca_live_api_configured=True,
+                live_execution_activation_ack="LIVE_TRADING_APPROVED",
+                live_execution_allowed_strategies=("mean_reversion.snapback",),
+                live_execution_max_open_positions=10,
+                live_execution_default_notional_usd=10.0,
+                live_execution_max_orders_per_tick=1,
+            ),
+            usage_ledger=SimpleNamespace(
+                get_first_paper_trade_order=lambda **_kwargs: None,
+                list_recent_execution_lane_trade_orders=lambda **_kwargs: [],
+            ),
+            state={
+                "market_gate": {
+                    "account_trade_ready": True,
+                    "reason": "market_open",
+                },
+                "live_daily_protection": {"system_status": "active"},
+                "shadow_trade_proposals": {
+                    "proposals": [
+                        {
+                            "proposal_id": "paper-only-proposal",
+                            "symbol": "MSFT",
+                            "strategy_id": "mean_reversion.snapback",
+                            "profile_id": "snapback_generated_equity_6ac8a2d355",
+                            "variant_id": "approved-paper-variant",
+                            "allocation_status": "exact_paper_candidate",
+                        }
+                    ]
+                },
+                "alpaca_live_account": {
+                    "summary": {
+                        "status": "ACTIVE",
+                        "trading_blocked": False,
+                        "account_blocked": False,
+                        "trade_suspended_by_user": False,
+                    }
+                },
+                "alpaca_live_positions": {"summary": {"open_positions": 0, "symbols": []}, "raw": []},
+                "alpaca_live_orders": {"summary": {"open_orders": 0, "open_order_symbols": []}},
+            },
+        )
+
+        result = pipelines.live_risk_cfo_gate(context)
+
+        self.assertEqual(result["decision"], "hold")
+        self.assertEqual(result["reason"], "paper_only_allocation_bypass_not_live_authority")
+        self.assertEqual(context.state["live_risk_cfo"]["approved_order_requests"], [])
+        self.assertEqual(
+            context.state["live_risk_cfo"]["rejected_candidates"][0]["reason"],
+            "paper_only_allocation_bypass_not_live_authority",
+        )
+
     def test_independent_live_entry_blocks_when_existing_live_position_lacks_plan(self) -> None:
         context = TickContext(
             tick_id="test",
@@ -1277,6 +1338,17 @@ class RuntimeLiveBoundaryTests(unittest.TestCase):
         self.assertEqual(exit_request["exit_reason"], "profit_capture_hit")
         self.assertEqual(exit_request["planned_profit_capture_pct"], 0.005)
         self.assertEqual(exit_request["planned_profit_capture_price"], 100.5)
+        trigger = exit_request["exit_trigger_evidence"]
+        self.assertEqual(trigger["exit_trigger_reason"], "profit_capture_hit")
+        self.assertEqual(trigger["trigger_source"], "latest_bar_high")
+        self.assertEqual(trigger["trigger_price"], 100.6)
+        self.assertEqual(trigger["latest_price_used"], 100.5)
+        self.assertEqual(trigger["decision_data_basis"], "latest_bar_data")
+        self.assertFalse(trigger["stop_condition_met"])
+        self.assertFalse(trigger["target_condition_checked"])
+        self.assertTrue(trigger["profit_condition_checked"])
+        self.assertTrue(trigger["profit_condition_met"])
+        self.assertEqual(trigger["which_condition_won"], "profit_capture_hit")
         audit = exit_request["exit_quality_audit"]
         self.assertFalse(audit["affects_execution"])
         self.assertEqual(audit["availability"], "observed")
@@ -1429,6 +1501,302 @@ class RuntimeLiveBoundaryTests(unittest.TestCase):
         self.assertEqual(exit_request["exit_reason"], "holding_window_elapsed")
         self.assertEqual(exit_request["planned_holding_window_minutes"], 240)
         self.assertEqual(exit_request["planned_max_hold_window_minutes"], 240)
+
+    def test_exact_candidate_contract_does_not_exit_small_profit_after_one_hour_below_target(self) -> None:
+        class FakeExecutionAdapter:
+            def build_exit_order_request(self, **_kwargs):
+                raise AssertionError("tiny exact-contract profit should not build an early sell")
+
+        started_at = datetime(2026, 6, 2, 12, 10, tzinfo=ZoneInfo("America/New_York"))
+        context = TickContext(
+            tick_id="test",
+            started_at=started_at,
+            config=SimpleNamespace(
+                market_timezone="America/New_York",
+                paper_execution_equity_no_weekend_carry_enabled=True,
+                paper_execution_profit_capture_pct=0.005,
+            ),
+            usage_ledger=SimpleNamespace(),
+            state={
+                "market_gate": {"next_close": "2026-06-02T16:00:00-04:00"},
+                "fx_gbp_reference": {},
+            },
+        )
+        original = heartbeat_support.get_execution_adapter
+        heartbeat_support.get_execution_adapter = lambda _context, _broker_id: FakeExecutionAdapter()
+        try:
+            exit_request, skip_reason = heartbeat_support._build_exit_order_request(
+                context=context,
+                tick_id="test",
+                position={"symbol": "WDC", "qty": "0.1", "current_price": "100.20"},
+                entry_order={
+                    "order_id": "entry-1",
+                    "broker_id": "alpaca_paper",
+                    "symbol": "WDC",
+                    "asset_class": "equity",
+                    "strategy_id": "mean_reversion.snapback",
+                    "submitted_at": started_at - timedelta(minutes=61),
+                    "filled_avg_price": 100.0,
+                    "raw_json": {
+                        "planned_execution_contract_policy": "exact_variant_replay_contract",
+                        "planned_stop_loss_price": 99.0,
+                        "planned_take_profit_price": 101.1,
+                        "planned_holding_window_code": "240m",
+                        "planned_holding_window_minutes": 240,
+                        "planned_managed_exit_policy": "profit_after_1h_else_1d",
+                        "planned_profit_exit_window_minutes": 60,
+                        "planned_max_hold_window_minutes": 240,
+                        "planned_profit_capture_pct": None,
+                    },
+                },
+                latest_bar={
+                    "t": started_at.isoformat(),
+                    "l": 100.0,
+                    "h": 100.25,
+                    "c": 100.2,
+                },
+                bar_history=[],
+                as_of=started_at,
+                limit_buffer_bps=5.0,
+            )
+        finally:
+            heartbeat_support.get_execution_adapter = original
+
+        self.assertIsNone(exit_request)
+        self.assertEqual(skip_reason, "exit_not_due")
+
+    def test_paper_stop_hit_anchors_exit_reference_to_planned_stop_price(self) -> None:
+        captured: dict[str, object] = {}
+
+        class FakeExecutionAdapter:
+            def build_exit_order_request(self, **kwargs):
+                captured.update(kwargs)
+                return {"symbol": kwargs["symbol"], "side": "sell"}
+
+        started_at = datetime(2026, 6, 2, 12, 10, tzinfo=ZoneInfo("America/New_York"))
+        context = TickContext(
+            tick_id="test",
+            started_at=started_at,
+            config=SimpleNamespace(
+                market_timezone="America/New_York",
+                paper_execution_equity_no_weekend_carry_enabled=True,
+                paper_execution_profit_capture_pct=0.005,
+            ),
+            usage_ledger=SimpleNamespace(),
+            state={
+                "market_gate": {"next_close": "2026-06-02T16:00:00-04:00"},
+                "fx_gbp_reference": {},
+            },
+        )
+        original = heartbeat_support.get_execution_adapter
+        heartbeat_support.get_execution_adapter = lambda _context, _broker_id: FakeExecutionAdapter()
+        try:
+            exit_request, skip_reason = heartbeat_support._build_exit_order_request(
+                context=context,
+                tick_id="test",
+                position={"symbol": "WDC", "qty": "0.1", "current_price": "98.70"},
+                entry_order={
+                    "order_id": "entry-1",
+                    "broker_id": "alpaca_paper",
+                    "symbol": "WDC",
+                    "asset_class": "equity",
+                    "strategy_id": "mean_reversion.snapback",
+                    "mode": "paper",
+                    "submitted_at": started_at - timedelta(minutes=20),
+                    "filled_avg_price": 100.0,
+                    "raw_json": {
+                        "planned_execution_contract_policy": "exact_variant_replay_contract",
+                        "planned_stop_loss_price": 99.0,
+                        "planned_take_profit_price": 101.1,
+                        "planned_holding_window_code": "240m",
+                        "planned_holding_window_minutes": 240,
+                        "planned_managed_exit_policy": "profit_after_1h_else_1d",
+                        "planned_profit_exit_window_minutes": 60,
+                        "planned_max_hold_window_minutes": 240,
+                        "planned_profit_capture_pct": None,
+                    },
+                },
+                latest_bar={
+                    "t": started_at.isoformat(),
+                    "l": 98.5,
+                    "h": 100.0,
+                    "c": 98.7,
+                },
+                bar_history=[],
+                as_of=started_at,
+                limit_buffer_bps=5.0,
+            )
+        finally:
+            heartbeat_support.get_execution_adapter = original
+
+        self.assertIsNotNone(exit_request)
+        self.assertIsNone(skip_reason)
+        self.assertEqual(exit_request["exit_reason"], "stop_loss_hit")
+        self.assertEqual(captured["reference_price"], 99.0)
+        trigger = exit_request["exit_trigger_evidence"]
+        self.assertEqual(trigger["exit_trigger_reason"], "stop_loss_hit")
+        self.assertEqual(trigger["trigger_source"], "latest_bar_low")
+        self.assertEqual(trigger["trigger_price"], 98.5)
+        self.assertEqual(trigger["latest_price_used"], 98.7)
+        self.assertEqual(trigger["planned_stop"], 99.0)
+        self.assertEqual(trigger["planned_target"], 101.1)
+        self.assertTrue(trigger["stop_condition_checked"])
+        self.assertTrue(trigger["stop_condition_met"])
+        self.assertTrue(trigger["target_condition_checked"])
+        self.assertFalse(trigger["target_condition_met"])
+        self.assertFalse(trigger["profit_condition_checked"])
+        self.assertEqual(trigger["which_condition_won"], "stop_loss_hit")
+
+    def test_ctsh_exact_candidate_take_profit_anchors_paper_exit_to_planned_target(self) -> None:
+        captured: dict[str, object] = {}
+
+        class FakeExecutionAdapter:
+            def build_exit_order_request(self, **kwargs):
+                captured.update(kwargs)
+                return {"symbol": kwargs["symbol"], "side": "sell"}
+
+        entry_at = datetime(2026, 6, 18, 9, 32, 14, tzinfo=ZoneInfo("America/New_York"))
+        exit_at = datetime(2026, 6, 18, 9, 35, 37, tzinfo=ZoneInfo("America/New_York"))
+        context = TickContext(
+            tick_id="test",
+            started_at=exit_at,
+            config=SimpleNamespace(
+                market_timezone="America/New_York",
+                paper_execution_equity_no_weekend_carry_enabled=True,
+                paper_execution_profit_capture_pct=0.005,
+            ),
+            usage_ledger=SimpleNamespace(),
+            state={
+                "market_gate": {"next_close": "2026-06-18T16:00:00-04:00"},
+                "fx_gbp_reference": {},
+            },
+        )
+        original = heartbeat_support.get_execution_adapter
+        heartbeat_support.get_execution_adapter = lambda _context, _broker_id: FakeExecutionAdapter()
+        try:
+            exit_request, skip_reason = heartbeat_support._build_exit_order_request(
+                context=context,
+                tick_id="test",
+                position={"symbol": "CTSH", "qty": "0.0066", "current_price": "45.5340"},
+                entry_order={
+                    "order_id": "entry-ctsh",
+                    "broker_id": "alpaca_paper",
+                    "symbol": "CTSH",
+                    "asset_class": "equity",
+                    "strategy_id": "mean_reversion.snapback",
+                    "mode": "paper",
+                    "submitted_at": entry_at,
+                    "filled_avg_price": 45.4,
+                    "raw_json": {
+                        "planned_execution_contract_policy": "exact_variant_replay_contract",
+                        "planned_stop_loss_price": 44.946,
+                        "planned_take_profit_price": 45.8792,
+                        "planned_holding_window_code": "240m",
+                        "planned_holding_window_minutes": 240,
+                        "planned_managed_exit_policy": "profit_after_1h_else_1d",
+                        "planned_profit_exit_window_minutes": 60,
+                        "planned_max_hold_window_minutes": 240,
+                        "planned_profit_capture_pct": None,
+                    },
+                },
+                latest_bar={
+                    "t": "2026-06-18T09:34:00-04:00",
+                    "l": 45.4,
+                    "h": 45.8792,
+                    "c": 45.5340,
+                },
+                bar_history=[],
+                as_of=exit_at,
+                limit_buffer_bps=5.0,
+            )
+        finally:
+            heartbeat_support.get_execution_adapter = original
+
+        self.assertIsNone(skip_reason)
+        self.assertIsNotNone(exit_request)
+        self.assertEqual(exit_request["exit_reason"], "take_profit_hit")
+        self.assertEqual(exit_request["planned_take_profit_price"], 45.8792)
+        self.assertEqual(captured["reference_price"], 45.8792)
+        trigger = exit_request["exit_trigger_evidence"]
+        self.assertEqual(trigger["exit_trigger_reason"], "take_profit_hit")
+        self.assertEqual(trigger["trigger_source"], "latest_bar_high")
+        self.assertEqual(trigger["trigger_price"], 45.8792)
+        self.assertEqual(trigger["latest_price_used"], 45.534)
+        self.assertEqual(trigger["decision_data_basis"], "latest_bar_data")
+        self.assertTrue(trigger["target_condition_checked"])
+        self.assertTrue(trigger["target_condition_met"])
+        self.assertEqual(trigger["which_condition_won"], "take_profit_hit")
+        audit = exit_request["exit_quality_audit"]
+        self.assertEqual(audit["exit_reference_price"], 45.8792)
+
+    def test_live_take_profit_still_uses_latest_price_reference(self) -> None:
+        captured: dict[str, object] = {}
+
+        class FakeExecutionAdapter:
+            def build_exit_order_request(self, **kwargs):
+                captured.update(kwargs)
+                return {"symbol": kwargs["symbol"], "side": "sell"}
+
+        started_at = datetime(2026, 6, 2, 12, 10, tzinfo=ZoneInfo("America/New_York"))
+        context = TickContext(
+            tick_id="test",
+            started_at=started_at,
+            config=SimpleNamespace(
+                market_timezone="America/New_York",
+                paper_execution_equity_no_weekend_carry_enabled=True,
+                live_execution_profit_capture_pct=0.0,
+            ),
+            usage_ledger=SimpleNamespace(),
+            state={
+                "market_gate": {"next_close": "2026-06-02T16:00:00-04:00"},
+                "fx_gbp_reference": {},
+            },
+        )
+        original = heartbeat_support.get_execution_adapter
+        heartbeat_support.get_execution_adapter = lambda _context, _broker_id: FakeExecutionAdapter()
+        try:
+            exit_request, skip_reason = heartbeat_support._build_exit_order_request(
+                context=context,
+                tick_id="test",
+                position={"symbol": "WDC", "qty": "0.1", "current_price": "101.05"},
+                entry_order={
+                    "order_id": "entry-live",
+                    "broker_id": "alpaca_live",
+                    "symbol": "WDC",
+                    "asset_class": "equity",
+                    "strategy_id": "mean_reversion.snapback",
+                    "mode": "live",
+                    "submitted_at": started_at - timedelta(minutes=10),
+                    "filled_avg_price": 100.0,
+                    "raw_json": {
+                        "planned_execution_contract_policy": "exact_variant_replay_contract",
+                        "planned_stop_loss_price": 99.0,
+                        "planned_take_profit_price": 101.1,
+                        "planned_holding_window_code": "240m",
+                        "planned_holding_window_minutes": 240,
+                        "planned_managed_exit_policy": "time_exit",
+                        "planned_profit_exit_window_minutes": 0,
+                        "planned_max_hold_window_minutes": 240,
+                        "planned_profit_capture_pct": None,
+                    },
+                },
+                latest_bar={
+                    "t": started_at.isoformat(),
+                    "l": 100.8,
+                    "h": 101.2,
+                    "c": 101.05,
+                },
+                bar_history=[],
+                as_of=started_at,
+                limit_buffer_bps=5.0,
+            )
+        finally:
+            heartbeat_support.get_execution_adapter = original
+
+        self.assertIsNone(skip_reason)
+        self.assertIsNotNone(exit_request)
+        self.assertEqual(exit_request["exit_reason"], "take_profit_hit")
+        self.assertEqual(captured["reference_price"], 101.05)
 
     def test_current_profit_capture_overrides_stale_entry_target(self) -> None:
         class FakeExecutionAdapter:

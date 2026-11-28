@@ -37,12 +37,39 @@ class CryptoPullbackStrategy(StrategyDefinition):
     def build_profiles(self, config: RuntimeConfig) -> list[StrategyProfile]:
         stop_loss_pct = max(float(config.crypto_momentum_stop_loss_pct), 0.01)
         target_multiple = max(float(config.crypto_momentum_target_multiple), 2.0)
-        return [
-            StrategyProfile(
-                strategy_id="crypto_pullback.downside_reversal_watch",
+        common_parameters = {
+            "min_discovery_score": 2.500,
+            "preferred_min_trade_count": 2,
+            "preferred_min_volume_gbp": 50_000.0,
+            "max_spread_pct": float(
+                getattr(config, "crypto_momentum_max_spread_pct", 0.25)
+            ),
+            "paper_allowed": False,
+            "live_allowed": False,
+            "research_only": True,
+            "diagnostics_always_include": True,
+        }
+
+        def watch_profile(
+            *,
+            strategy_id: str,
+            profile_id: str,
+            label: str,
+            min_pullback_pct: float,
+            max_pullback_pct: float,
+            paper_allowed: bool = False,
+        ) -> StrategyProfile:
+            parameters = {
+                **common_parameters,
+                "min_pullback_pct": min_pullback_pct,
+                "max_pullback_pct": max_pullback_pct,
+                "paper_allowed": paper_allowed,
+            }
+            return StrategyProfile(
+                strategy_id=strategy_id,
                 family=self.family,
-                profile_id="downside_reversal_watch",
-                label="Crypto Pullback Downside Reversal Watch",
+                profile_id=profile_id,
+                label=label,
                 asset_classes=("crypto",),
                 holding_window_code="1h",
                 holding_window_minutes=window_code_to_minutes("1h"),
@@ -50,21 +77,32 @@ class CryptoPullbackStrategy(StrategyDefinition):
                 target_multiple=target_multiple,
                 max_signals_per_tick=2,
                 min_signal_score=max(58.0, config.shadow_min_opportunity_score),
-                parameters={
-                    "min_pullback_pct": 0.150,
-                    "max_pullback_pct": 2.500,
-                    "min_discovery_score": 2.500,
-                    "preferred_min_trade_count": 2,
-                    "preferred_min_volume_gbp": 50_000.0,
-                    "max_spread_pct": float(
-                        getattr(config, "crypto_momentum_max_spread_pct", 0.25)
-                    ),
-                    "paper_allowed": True,
-                    "live_allowed": False,
-                    "research_only": True,
-                    "diagnostics_always_include": True,
-                },
+                parameters=parameters,
             )
+
+        return [
+            watch_profile(
+                strategy_id="crypto_pullback.downside_reversal_watch",
+                profile_id="downside_reversal_watch",
+                label="Crypto Pullback Downside Reversal Watch",
+                min_pullback_pct=0.150,
+                max_pullback_pct=2.500,
+                paper_allowed=True,
+            ),
+            watch_profile(
+                strategy_id="crypto_pullback.downside_continuation_watch",
+                profile_id="downside_continuation_watch",
+                label="Crypto Pullback Downside Continuation Watch",
+                min_pullback_pct=0.150,
+                max_pullback_pct=1.000,
+            ),
+            watch_profile(
+                strategy_id="crypto_pullback.extreme_drop_reversal_watch",
+                profile_id="extreme_drop_reversal_watch",
+                label="Crypto Pullback Extreme Drop Reversal Watch",
+                min_pullback_pct=1.000,
+                max_pullback_pct=10.000,
+            ),
         ]
 
     def evaluate_candidate(
@@ -132,6 +170,7 @@ class CryptoPullbackStrategy(StrategyDefinition):
         entry_price_gbp = to_float(candidate.get("close_price_gbp"))
         trade_count = to_int(candidate.get("trade_count"))
         volume = to_int(candidate.get("volume"))
+        volume_ratio = to_float(candidate.get("volume_ratio_20"))
         volume_gbp = to_float(candidate.get("volume_gbp"))
         if volume_gbp is None and entry_price_gbp is not None and volume is not None:
             volume_gbp = entry_price_gbp * volume
@@ -207,6 +246,7 @@ class CryptoPullbackStrategy(StrategyDefinition):
             holding_window_minutes=profile.holding_window_minutes,
             movement_pct=movement_pct,
             discovery_score=round(discovery_score, 6),
+            volume_ratio=round(volume_ratio, 6) if volume_ratio is not None else None,
             rationale=(
                 f"{profile.label} observes a {pullback_pct:.3f}% downside move in "
                 f"{normalized_symbol(candidate)} for paper-only research follow-up."

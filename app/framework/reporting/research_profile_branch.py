@@ -27,6 +27,7 @@ class ResearchProfileBranchOptions(BaseModel):
     base_strategy_id: str = Field(min_length=1)
     profile_id: str = Field(min_length=1)
     timeframe: str = Field(min_length=1)
+    base_variant_id: str = ""
     max_generations: int = Field(default=50, ge=1)
     children_per_generation: int = Field(default=10, ge=0)
     patience_generations: int = Field(default=3, ge=1)
@@ -94,6 +95,14 @@ BRANCH_CLI_ARGS: tuple[dict[str, str], ...] = (
         "type": "str",
         "description": "Replay timeframe for the branch root.",
         "consumed_by": "main.py -> ResearchProfileBranchOptions.timeframe",
+    },
+    {
+        "arg": "--base-variant-id",
+        "required": "no",
+        "default": "''",
+        "type": "str",
+        "description": "Optional exact variant id or digest suffix to anchor the research-only branch parent.",
+        "consumed_by": "main.py -> ResearchProfileBranchOptions.base_variant_id",
     },
     {
         "arg": "--max-generations",
@@ -240,7 +249,8 @@ class ResearchProfileBranchRunner:
             )
 
         before_ranked = self._ranked_rows(options)
-        current_best_before = before_ranked[0] if before_ranked else {}
+        selected_base_before = self._selected_base_ranked_row(options=options, ranked=before_ranked)
+        current_best_before = selected_base_before or (before_ranked[0] if before_ranked else {})
         current_best = dict(current_best_before)
         replay_scope = self._branch_replay_scope(options)
         precompute_diagnostics = self._precompute_diagnostics(options)
@@ -260,7 +270,13 @@ class ResearchProfileBranchRunner:
                 stop_reason = "max_runtime_minutes_reached"
                 break
             ranked_before_generation = self._ranked_rows(options)
-            if ranked_before_generation:
+            selected_base_before_generation = self._selected_base_ranked_row(
+                options=options,
+                ranked=ranked_before_generation,
+            )
+            if selected_base_before_generation and generations_attempted == 0:
+                current_best = selected_base_before_generation
+            elif ranked_before_generation:
                 current_best = ranked_before_generation[0]
             gate_passed = bool(current_best.get("promotion_gate_passed"))
             if gate_passed:
@@ -269,6 +285,13 @@ class ResearchProfileBranchRunner:
                 break
 
             pending = self._pending_definitions(options)
+            if options.base_variant_id and generations_attempted == 0:
+                selected_base_definition = self._definition_for_base_variant(options=options)
+                selected_base_variant_id = str(selected_base_definition.get("variant_id", "") or "")
+                pending = [
+                    row for row in pending
+                    if str(row.get("parent_variant_id", "") or "") == selected_base_variant_id
+                ]
             created_this_generation: list[dict[str, Any]] = []
             if pending:
                 selected = pending[: max(1, options.children_per_generation or len(pending))]
@@ -276,10 +299,13 @@ class ResearchProfileBranchRunner:
                 if options.children_per_generation <= 0:
                     stop_reason = "no_eligible_mutations_remain"
                     break
-                parent_branches = self._parent_branches_for_generation(
-                    ranked_before_generation,
-                    active_row=current_best,
-                )
+                if options.base_variant_id and generations_attempted == 0 and current_best:
+                    parent_branches = [{"role": "selected_base_variant", "row": current_best}]
+                else:
+                    parent_branches = self._parent_branches_for_generation(
+                        ranked_before_generation,
+                        active_row=current_best,
+                    )
                 if not parent_branches:
                     parent_branches = [{"role": "best_score", "row": current_best}]
                 remaining_children = options.children_per_generation
@@ -402,6 +428,7 @@ class ResearchProfileBranchRunner:
             "promoted_variant": promoted_variant,
             "paper_execution_has_enabled_exact_variant_available": self._paper_execution_available(options),
             "paper_trading_allowed": "no",
+            "drawdown_reduction_conclusion": self._drawdown_reduction_conclusion(ranked_after),
             "stop_reason": stop_reason,
             "next_recommended_command": self._next_recommended_command(options=options, stop_reason=stop_reason),
             "ranked_table": ranked_after,
@@ -441,10 +468,11 @@ class ResearchProfileBranchRunner:
             "paper_execution_has_enabled_exact_variant_available="
             f"{report.get('paper_execution_has_enabled_exact_variant_available', 'no') or 'no'}",
             f"paper_trading_allowed={report.get('paper_trading_allowed', 'no') or 'no'}",
+            f"drawdown_reduction_conclusion={json.dumps(report.get('drawdown_reduction_conclusion', {}) or {}, sort_keys=True, default=str)}",
             f"stop_reason={report.get('stop_reason', '-') or '-'}",
             f"next_recommended_command={report.get('next_recommended_command', '-') or '-'}",
             "",
-            "rank | generation | variant_id | parent_variant_id | sample_size | net_return_after_costs | win_rate | max_drawdown | drawdown_gate_gap | score | gate_passed | failure_reasons | next_action",
+            "rank | generation | variant_id | parent_variant_id | sample_size | net_return_after_costs | win_rate | max_drawdown | drawdown_to_abs_net_return | symbols_profitable_count | concentration_status | stable_across_symbols | drawdown_policy_pass | per_symbol_degradation | drawdown_gate_gap | score | gate_passed | failure_reasons | next_action",
         ]
         for row in list(report.get("ranked_table", []) or []):
             lines.append(
@@ -458,6 +486,12 @@ class ResearchProfileBranchRunner:
                         f"{float(row.get('net_return_after_costs', 0.0) or 0.0):.6f}",
                         f"{float(row.get('win_rate', 0.0) or 0.0):.6f}",
                         "-" if row.get("max_drawdown") is None else f"{float(row.get('max_drawdown', 0.0) or 0.0):.6f}",
+                        "-" if row.get("drawdown_to_abs_net_return") is None else f"{float(row.get('drawdown_to_abs_net_return', 0.0) or 0.0):.6f}",
+                        "-" if row.get("symbols_profitable_count") is None else str(row.get("symbols_profitable_count")),
+                        str(row.get("concentration_status", "") or "-"),
+                        str(row.get("stable_across_symbols", "") or "-"),
+                        str(row.get("drawdown_policy_pass", "") or "-"),
+                        json.dumps(row.get("per_symbol_degradation", []) or [], sort_keys=True, default=str),
                         "-" if row.get("drawdown_gate_gap") is None else f"{float(row.get('drawdown_gate_gap', 0.0) or 0.0):.6f}",
                         f"{float(row.get('score', 0.0) or 0.0):.6f}",
                         "yes" if bool(row.get("promotion_gate_passed")) else "no",
@@ -746,6 +780,9 @@ class ResearchProfileBranchRunner:
         return ranges.get(name, "")
 
     def _current_parent_definition(self, options: ResearchProfileBranchOptions) -> dict[str, Any]:
+        selected_base = self._definition_for_base_variant(options=options)
+        if selected_base:
+            return selected_base
         ranked = self._ranked_rows(options)
         if ranked:
             variant_id = str(ranked[0].get("variant_id", "") or "")
@@ -892,11 +929,17 @@ class ResearchProfileBranchRunner:
                 if key != _RESEARCH_METADATA_KEY
             },
         }
-        specs = self.research_service._follow_on_variant_specs(
-            profile=profile,
-            parent_params=parent_params,
+        if self._is_crypto_pullback_drawdown_policy_branch(
+            options=options,
             failure_reasons=failure_reasons,
-        )
+        ):
+            specs = self._crypto_pullback_drawdown_policy_specs(parent_params=parent_params)
+        else:
+            specs = self.research_service._follow_on_variant_specs(
+                profile=profile,
+                parent_params=parent_params,
+                failure_reasons=failure_reasons,
+            )
         specs = self._prioritize_specs_for_failure_focus(specs=specs, failure_reasons=failure_reasons)
         supported = set(str(name) for name in list(param_report.get("supported_mutation_params", []) or []))
         created: list[dict[str, Any]] = []
@@ -972,6 +1015,63 @@ class ResearchProfileBranchRunner:
                 }
             )
         return {"created": created, "skipped": skipped}
+
+    def _is_crypto_pullback_drawdown_policy_branch(
+        self,
+        *,
+        options: ResearchProfileBranchOptions,
+        failure_reasons: list[str],
+    ) -> bool:
+        return (
+            str(options.base_strategy_id or "").startswith("crypto_pullback.")
+            and [str(item) for item in failure_reasons if str(item)] == ["max_drawdown_too_high"]
+        )
+
+    def _crypto_pullback_drawdown_policy_specs(
+        self,
+        *,
+        parent_params: dict[str, Any],
+    ) -> list[tuple[str, dict[str, Any]]]:
+        stop_loss_pct = float(parent_params.get("stop_loss_pct", 0.01) or 0.01)
+        target_multiple = float(parent_params.get("target_multiple", 2.0) or 2.0)
+        holding_window_minutes = int(parent_params.get("holding_window_minutes", 60) or 60)
+        tighter_stop_90 = round(max(0.003, stop_loss_pct * 0.90), 6)
+        tighter_stop_80 = round(max(0.003, stop_loss_pct * 0.80), 6)
+        lower_target_90 = round(max(0.75, target_multiple * 0.90), 6)
+        lower_target_80 = round(max(0.75, target_multiple * 0.80), 6)
+        shorter_hold_50 = max(15, holding_window_minutes // 2)
+        shorter_hold_25 = max(15, holding_window_minutes // 4)
+        specs: list[tuple[str, dict[str, Any]]] = [
+            ("drawdown_policy_tighter_stop_090", {"stop_loss_pct": tighter_stop_90}),
+            ("drawdown_policy_tighter_stop_080", {"stop_loss_pct": tighter_stop_80}),
+            ("drawdown_policy_lower_target_090", {"target_multiple": lower_target_90}),
+            ("drawdown_policy_lower_target_080", {"target_multiple": lower_target_80}),
+        ]
+        if shorter_hold_50 < holding_window_minutes:
+            specs.append(("drawdown_policy_shorter_hold_050", {"holding_window_minutes": shorter_hold_50}))
+        if shorter_hold_25 < shorter_hold_50:
+            specs.append(("drawdown_policy_shorter_hold_025", {"holding_window_minutes": shorter_hold_25}))
+        specs.extend(
+            [
+                (
+                    "drawdown_policy_tighter_stop_lower_target",
+                    {"stop_loss_pct": round(max(0.003, stop_loss_pct * 0.85), 6), "target_multiple": lower_target_90},
+                ),
+                (
+                    "drawdown_policy_tighter_stop_shorter_hold",
+                    {"stop_loss_pct": round(max(0.003, stop_loss_pct * 0.85), 6), "holding_window_minutes": shorter_hold_50},
+                ),
+                (
+                    "drawdown_policy_lower_target_shorter_hold",
+                    {"target_multiple": lower_target_90, "holding_window_minutes": shorter_hold_50},
+                ),
+            ]
+        )
+        return [
+            (reason, overrides)
+            for reason, overrides in specs
+            if any(parent_params.get(name) != value for name, value in overrides.items())
+        ]
 
     def _prioritize_specs_for_failure_focus(
         self,
@@ -1116,6 +1216,7 @@ class ResearchProfileBranchRunner:
 
     def _ranked_rows(self, options: ResearchProfileBranchOptions) -> list[dict[str, Any]]:
         definitions = {str(row.get("variant_id", "") or ""): row for row in self._definitions(options)}
+        stability_by_variant = self._latest_all_symbol_stability_by_variant(options)
         ranked: list[dict[str, Any]] = []
         for variant_id, evaluation in self._latest_by_variant(options).items():
             definition = definitions.get(variant_id, {})
@@ -1125,6 +1226,7 @@ class ResearchProfileBranchRunner:
                 definition=definition,
                 evaluation=evaluation,
                 definitions_by_variant=definitions,
+                stability_evaluation=stability_by_variant.get(variant_id, {}),
             )
             ranked.append(row)
         ranked.sort(key=self._ranking_key)
@@ -1138,16 +1240,30 @@ class ResearchProfileBranchRunner:
         definition: dict[str, Any],
         evaluation: dict[str, Any],
         definitions_by_variant: dict[str, dict[str, Any]],
+        stability_evaluation: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         sample_size = int(evaluation.get("sample_size", 0) or 0)
         net_return = float(evaluation.get("net_return_after_costs", 0.0) or 0.0)
         win_rate = float(evaluation.get("win_rate", 0.0) or 0.0)
         drawdown = evaluation.get("drawdown")
         drawdown_gate_gap = self._drawdown_gate_gap(drawdown=drawdown, net_return=net_return)
+        drawdown_to_abs_net_return = self._drawdown_to_abs_net_return(
+            drawdown=drawdown,
+            net_return=net_return,
+        )
         target_hits = int(evaluation.get("target_hit_count", 0) or 0)
         stop_hits = int(evaluation.get("stop_hit_count", 0) or 0)
         time_exits = int(evaluation.get("time_exit_count", 0) or 0)
         diagnostics = self._evaluation_diagnostics(evaluation)
+        raw = self._evaluation_raw(evaluation)
+        stability_raw = self._evaluation_raw(stability_evaluation or {})
+        if not stability_raw:
+            stability_raw = raw
+        stability = self._all_symbol_stability_fields(
+            evaluation=stability_evaluation or evaluation,
+            raw=stability_raw,
+            drawdown_gate_gap=drawdown_gate_gap,
+        )
         symbols = self._symbols_with_decisions(evaluation)
         failure_reasons = self.research_service.explain_variant_failure(evaluation)
         gate_passed = not failure_reasons or failure_reasons == ["failed_unknown_reason"] and bool(evaluation.get("beats_thresholds"))
@@ -1189,10 +1305,12 @@ class ResearchProfileBranchRunner:
             "win_rate": win_rate,
             "max_drawdown": drawdown,
             "drawdown_gate_gap": drawdown_gate_gap,
+            "drawdown_to_abs_net_return": drawdown_to_abs_net_return,
             "score": score,
             "promotion_gate_passed": gate_passed,
             "failed_promotion_gate_reasons": failure_reasons,
             "symbols_with_decisions": symbols,
+            **stability,
             "target_hit_rate": target_hit_rate,
             "stop_hit_rate": stop_hit_rate,
             "time_exit_rate": time_exit_rate,
@@ -1297,6 +1415,72 @@ class ResearchProfileBranchRunner:
         if drawdown is None:
             return None
         return round(float(drawdown or 0.0) - abs(float(net_return or 0.0)), 6)
+
+    def _drawdown_to_abs_net_return(self, *, drawdown: Any, net_return: float) -> float | None:
+        if drawdown is None or abs(float(net_return or 0.0)) <= 0.0:
+            return None
+        return round(float(drawdown or 0.0) / abs(float(net_return or 0.0)), 6)
+
+    def _all_symbol_stability_fields(
+        self,
+        *,
+        evaluation: dict[str, Any],
+        raw: dict[str, Any],
+        drawdown_gate_gap: float | None,
+    ) -> dict[str, Any]:
+        aggregate = dict(raw.get("aggregate_summary", {}) or {})
+        per_symbol_rows = list(raw.get("per_symbol_rows", []) or [])
+        symbols_profitable = list(raw.get("symbols_profitable", []) or [])
+        symbols_tested = list(raw.get("symbols_tested", []) or evaluation.get("symbols_tested", []) or [])
+        if not symbols_profitable and per_symbol_rows:
+            symbols_profitable = [
+                str(row.get("symbol", "") or "")
+                for row in per_symbol_rows
+                if float(row.get("net_return_after_costs", 0.0) or 0.0) > 0.0
+            ]
+        concentration = dict(raw.get("concentration_risk", {}) or {})
+        verdict = str(raw.get("overall_verdict", "") or raw.get("stability_verdict", "") or "")
+        drawdown_policy_pass = drawdown_gate_gap is not None and float(drawdown_gate_gap) <= 0.0
+        return {
+            "aggregate_sample_size": int(aggregate.get("sample_size", evaluation.get("sample_size", 0)) or 0),
+            "aggregate_net_return_after_costs": float(
+                aggregate.get("net_return_after_costs", evaluation.get("net_return_after_costs", 0.0)) or 0.0
+            ),
+            "aggregate_win_rate": float(aggregate.get("win_rate", evaluation.get("win_rate", 0.0)) or 0.0),
+            "aggregate_drawdown": aggregate.get("drawdown", evaluation.get("drawdown")),
+            "symbols_profitable_count": len(symbols_profitable) if (symbols_profitable or per_symbol_rows) else None,
+            "symbols_tested_count": len(symbols_tested) if symbols_tested else None,
+            "concentration_status": str(concentration.get("status", "") or ""),
+            "stable_across_symbols": "yes" if verdict == "stable_across_symbols" else ("no" if verdict else "unknown"),
+            "overall_verdict": verdict,
+            "drawdown_policy_pass": "yes" if drawdown_policy_pass else "no",
+            "per_symbol_degradation": self._per_symbol_degradation(per_symbol_rows),
+        }
+
+    def _per_symbol_degradation(self, per_symbol_rows: list[Any]) -> list[dict[str, Any]]:
+        degraded: list[dict[str, Any]] = []
+        for raw_row in per_symbol_rows:
+            row = dict(raw_row or {})
+            symbol = str(row.get("symbol", "") or "")
+            verdict = str(row.get("stability_verdict", "") or "")
+            net = float(row.get("net_return_after_costs", 0.0) or 0.0)
+            comparison = dict(row.get("narrow_vs_wide_comparison", {}) or {})
+            degraded_flag = (
+                net <= 0.0
+                or verdict in {"symbol_unstable", "symbol_not_promising", "no_usable_subset_data"}
+                or str(comparison.get("net_return_degraded", "") or "") == "yes"
+            )
+            if not symbol or not degraded_flag:
+                continue
+            degraded.append(
+                {
+                    "symbol": symbol,
+                    "sample_size": int(row.get("sample_size", 0) or 0),
+                    "net_return_after_costs": round(net, 6),
+                    "stability_verdict": verdict or "unknown",
+                }
+            )
+        return degraded
 
     def _score(
         self,
@@ -1412,6 +1596,19 @@ class ResearchProfileBranchRunner:
                 "holding_window_minutes": "StrategyVariantResearchService._profile_from_variant -> replay checkpoint window",
                 "min_signal_score": "StrategyProfile.min_signal_score signal-score gate when carried by a generated profile",
             }
+        if str(base_strategy_id or "").startswith("crypto_pullback."):
+            return {
+                "min_pullback_pct": "CryptoPullbackStrategy.evaluate_candidate pullback_below_min gate",
+                "max_pullback_pct": "CryptoPullbackStrategy.evaluate_candidate pullback_above_max gate",
+                "min_discovery_score": "CryptoPullbackStrategy.evaluate_candidate discovery gate",
+                "preferred_min_trade_count": "CryptoPullbackStrategy.evaluate_candidate signal-score trade-count bonus",
+                "preferred_min_volume_gbp": "CryptoPullbackStrategy.evaluate_candidate signal-score volume bonus",
+                "max_spread_pct": "CryptoPullbackStrategy.evaluate_candidate signal-score spread bonus",
+                "stop_loss_pct": "StrategyVariantResearchService._profile_from_variant -> build_signal stop and replay exits",
+                "target_multiple": "StrategyVariantResearchService._profile_from_variant -> build_signal target and replay exits",
+                "holding_window_minutes": "StrategyVariantResearchService._profile_from_variant -> replay checkpoint window",
+                "min_signal_score": "StrategyProfile.min_signal_score signal-score gate when carried by a generated profile",
+            }
         return {}
 
     def _improved(
@@ -1434,6 +1631,12 @@ class ResearchProfileBranchRunner:
     def _root_status(self, options: ResearchProfileBranchOptions) -> dict[str, Any]:
         definitions = self._definitions(options)
         if definitions:
+            if options.base_variant_id and not self._definition_for_base_variant(options=options):
+                return {
+                    "accepted": False,
+                    "reason": f"base_variant_not_found:{options.base_variant_id}",
+                    "definition_count": len(definitions),
+                }
             latest = list(self._latest_by_variant(options).values())
             near_miss = any(self._evaluation_is_near_miss(row) for row in latest)
             return {
@@ -1499,6 +1702,26 @@ class ResearchProfileBranchRunner:
                 latest[variant_id] = row
         return latest
 
+    def _latest_all_symbol_stability_by_variant(self, options: ResearchProfileBranchOptions) -> dict[str, dict[str, Any]]:
+        latest: dict[str, dict[str, Any]] = {}
+        rows = self.usage_ledger.list_strategy_variant_evaluations(
+            base_strategy_id=options.base_strategy_id,
+            profile_id=options.profile_id,
+            timeframe=options.timeframe,
+            limit=1000,
+        )
+        for row in rows:
+            variant_id = str(row.get("variant_id", "") or "")
+            raw = self._evaluation_raw(row)
+            if (
+                variant_id
+                and variant_id not in latest
+                and str(raw.get("report_type", "") or "") == "symbol_subset_stability_all_symbols"
+                and bool(raw.get("wider_period", False))
+            ):
+                latest[variant_id] = row
+        return latest
+
     def _is_diagnostic_evaluation(
         self,
         *,
@@ -1536,6 +1759,31 @@ class ResearchProfileBranchRunner:
         for row in self._definitions(options):
             if str(row.get("variant_id", "") or "") == variant_id:
                 return row
+        return {}
+
+    def _definition_for_base_variant(self, *, options: ResearchProfileBranchOptions) -> dict[str, Any]:
+        requested = str(options.base_variant_id or "").strip()
+        if not requested:
+            return {}
+        for row in self._definitions(options):
+            variant_id = str(row.get("variant_id", "") or "")
+            if variant_id == requested or variant_id.endswith(requested):
+                return row
+        return {}
+
+    def _selected_base_ranked_row(
+        self,
+        *,
+        options: ResearchProfileBranchOptions,
+        ranked: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        requested = str(options.base_variant_id or "").strip()
+        if not requested:
+            return {}
+        for row in ranked:
+            variant_id = str(row.get("variant_id", "") or "")
+            if variant_id == requested or variant_id.endswith(requested):
+                return dict(row)
         return {}
 
     def _generated_candidate_id(self, options: ResearchProfileBranchOptions) -> str:
@@ -1584,8 +1832,12 @@ class ResearchProfileBranchRunner:
         return list(diagnostics.get("symbols_with_decisions", []) or evaluation.get("symbols_tested", []) or [])
 
     def _evaluation_diagnostics(self, evaluation: dict[str, Any]) -> dict[str, Any]:
-        raw = dict(evaluation.get("raw_json", {}) or evaluation.get("raw", {}) or {})
+        raw = self._evaluation_raw(evaluation)
         return dict(raw.get("diagnostics", {}) or {})
+
+    def _evaluation_raw(self, evaluation: dict[str, Any]) -> dict[str, Any]:
+        raw = dict(evaluation.get("raw_json", {}) or evaluation.get("raw", {}) or {})
+        return raw
 
     def _profit_factor(self, evaluation: dict[str, Any]) -> float | None:
         raw = dict(evaluation.get("raw_json", {}) or evaluation.get("raw", {}) or {})
@@ -1598,6 +1850,48 @@ class ResearchProfileBranchRunner:
 
     def _paper_execution_available(self, options: ResearchProfileBranchOptions) -> str:
         return "yes" if any(bool(row.get("enabled")) for row in self._definitions(options)) else "no"
+
+    def _drawdown_reduction_conclusion(self, ranked: list[dict[str, Any]]) -> dict[str, Any]:
+        candidates = []
+        for row in ranked:
+            stable = str(row.get("stable_across_symbols", "") or "") == "yes"
+            drawdown_pass = str(row.get("drawdown_policy_pass", "") or "") == "yes"
+            concentration_ok = str(row.get("concentration_status", "") or "") in {
+                "not_concentrated",
+                "no",
+                "",
+            }
+            sample_ok = int(row.get("sample_size", 0) or 0) >= int(getattr(self.config, "research_min_proposals", 1000) or 1000)
+            net_ok = float(row.get("net_return_after_costs", 0.0) or 0.0) >= float(
+                getattr(self.config, "research_min_net_return_pct", 0.10) or 0.10
+            )
+            win_ok = float(row.get("win_rate", 0.0) or 0.0) >= float(
+                getattr(self.config, "research_min_net_win_rate", 0.55) or 0.55
+            )
+            if stable and drawdown_pass and concentration_ok and sample_ok and net_ok and win_ok:
+                candidates.append(row)
+        if candidates:
+            best = self._best_score_row(candidates)
+            return {
+                "realistic_paper_candidate": "yes",
+                "variant_id": str(best.get("variant_id", "") or ""),
+                "reason": "all_symbol_stability_and_drawdown_policy_passed_research_only_manual_review_required",
+                "paper_trading_allowed": "no",
+            }
+        best_gap = self._closest_to_drawdown_pass_row(ranked)
+        if best_gap:
+            return {
+                "realistic_paper_candidate": "no",
+                "variant_id": str(best_gap.get("variant_id", "") or ""),
+                "reason": "closest_variant_still_fails_drawdown_policy",
+                "drawdown_gate_gap": best_gap.get("drawdown_gate_gap"),
+                "paper_trading_allowed": "no",
+            }
+        return {
+            "realistic_paper_candidate": "no",
+            "reason": "no_variant_passed_all_symbol_stability_and_drawdown_policy",
+            "paper_trading_allowed": "no",
+        }
 
     def _best_child_comparison(
         self,
@@ -1777,6 +2071,10 @@ class ResearchProfileBranchRunner:
             "promoted_variant": "",
             "paper_execution_has_enabled_exact_variant_available": "no",
             "paper_trading_allowed": "no",
+            "drawdown_reduction_conclusion": {
+                "realistic_paper_candidate": "no",
+                "reason": "branch_root_not_accepted",
+            },
             "stop_reason": stop_reason,
             "next_recommended_command": ".venv-mac/bin/python main.py --strategy-portfolio-research-planner",
             "ranked_table": [],

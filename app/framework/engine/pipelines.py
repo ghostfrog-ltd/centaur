@@ -97,8 +97,6 @@ def build_default_pipeline():
     return build_heartbeat_cron_pipeline()
 
 
-from app.heartbeat.support import *  # noqa: F403,E402
-
 def _build_paper_trade_approval(*args: Any, **kwargs: Any):
     _sync_support_patchables()
     import app.heartbeat.support as support
@@ -115,6 +113,8 @@ def _build_live_trade_approval(*args: Any, **kwargs: Any):
 
 def __getattr__(name: str) -> Any:
     """Resolve legacy support helpers after heartbeat circular imports settle."""
+    if name.startswith("__"):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     import app.heartbeat.support as support
 
     if hasattr(support, name):

@@ -739,6 +739,31 @@ class UsageLedger:
             self._record_paper_trade_orders_sqlite(rows=rows)
         return len(rows)
 
+    def record_paper_execution_decisions(
+        self,
+        *,
+        tick_id: str,
+        captured_at: datetime,
+        decisions: list[dict[str, Any]],
+    ) -> int:
+        """Persist paper-only runtime decision rows for approved-candidate audits."""
+        if not decisions:
+            return 0
+        rows = [
+            self._paper_execution_decision_row(
+                tick_id=tick_id,
+                captured_at=captured_at,
+                decision=decision,
+            )
+            for decision in decisions
+        ]
+        rows = self._dedupe_paper_execution_decision_rows(rows)
+        if self.backend == "postgres":
+            self._record_paper_execution_decisions_postgres(rows=rows)
+        else:
+            self._record_paper_execution_decisions_sqlite(rows=rows)
+        return len(rows)
+
     def paper_order_client_id_exists(
         self,
         *,
@@ -1154,6 +1179,44 @@ class UsageLedger:
             normalized_rows.append(normalized)
         return normalized_rows
 
+    def list_shadow_trade_outcomes_for_strategy(
+        self,
+        *,
+        strategy_id: str,
+        profile_id: str,
+        since: datetime,
+        holding_window_minutes: int | None = None,
+        limit: int = 1000,
+    ) -> list[dict[str, Any]]:
+        bounded_limit = max(1, min(int(limit or 1000), 5000))
+        if self.backend == "postgres":
+            rows = self._list_shadow_trade_outcomes_for_strategy_postgres(
+                strategy_id=strategy_id,
+                profile_id=profile_id,
+                since=since,
+                holding_window_minutes=holding_window_minutes,
+                limit=bounded_limit,
+            )
+        else:
+            rows = self._list_shadow_trade_outcomes_for_strategy_sqlite(
+                strategy_id=strategy_id,
+                profile_id=profile_id,
+                since=since,
+                holding_window_minutes=holding_window_minutes,
+                limit=bounded_limit,
+            )
+        normalized_rows: list[dict[str, Any]] = []
+        for row in rows:
+            normalized = dict(row)
+            for key in ("proposed_at", "due_at", "evaluated_at"):
+                if key in normalized:
+                    normalized[key] = self._normalize_db_datetime_value(normalized[key])
+            for key in ("raw_json", "proposal_raw_json"):
+                if key in normalized:
+                    normalized[key] = self._from_json(normalized[key], default={})
+            normalized_rows.append(normalized)
+        return normalized_rows
+
     def list_shadow_proposal_events(
         self,
         *,
@@ -1532,6 +1595,33 @@ class UsageLedger:
             rows = self._list_recent_paper_trade_orders_sqlite(limit=limit)
         return self._normalize_trade_order_rows(rows)
 
+    def list_recent_paper_execution_decisions(
+        self,
+        *,
+        strategy_id: str = "",
+        profile_id: str = "",
+        timeframe: str = "",
+        exact_variant_id: str = "",
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        if self.backend == "postgres":
+            rows = self._list_recent_paper_execution_decisions_postgres(
+                strategy_id=strategy_id,
+                profile_id=profile_id,
+                timeframe=timeframe,
+                exact_variant_id=exact_variant_id,
+                limit=limit,
+            )
+        else:
+            rows = self._list_recent_paper_execution_decisions_sqlite(
+                strategy_id=strategy_id,
+                profile_id=profile_id,
+                timeframe=timeframe,
+                exact_variant_id=exact_variant_id,
+                limit=limit,
+            )
+        return self._normalize_paper_execution_decision_rows(rows)
+
     def list_recent_execution_lane_trade_orders(
         self,
         *,
@@ -1555,6 +1645,28 @@ class UsageLedger:
                     normalized[key] = self._normalize_db_datetime_value(normalized[key])
             if "raw_json" in normalized:
                 normalized["raw_json"] = self._from_json(normalized["raw_json"], default={})
+            normalized_rows.append(normalized)
+        return normalized_rows
+
+    def _normalize_paper_execution_decision_rows(
+        self,
+        rows: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        normalized_rows: list[dict[str, Any]] = []
+        for row in rows:
+            normalized = dict(row)
+            if "decision_at" in normalized:
+                normalized["decision_at"] = self._normalize_db_datetime_value(
+                    normalized["decision_at"]
+                )
+            for key in ("signal_seen", "proposal_created"):
+                if key in normalized:
+                    normalized[key] = bool(normalized[key])
+            if "metadata_json" in normalized:
+                normalized["metadata_json"] = self._from_json(
+                    normalized["metadata_json"],
+                    default={},
+                )
             normalized_rows.append(normalized)
         return normalized_rows
 
@@ -3629,11 +3741,6 @@ class UsageLedger:
             )
             connection.execute(
                 """
-                DROP INDEX IF EXISTS idx_slow_enrichment_jobs_work_key
-                """
-            )
-            connection.execute(
-                """
                 UPDATE slow_enrichment_jobs
                 SET work_key = source || ':' || UPPER(symbol)
                 WHERE work_key = ''
@@ -3653,7 +3760,7 @@ class UsageLedger:
             )
             connection.execute(
                 """
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_slow_enrichment_jobs_work_key
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_slow_enrichment_jobs_work_key_unique
                 ON slow_enrichment_jobs (work_key)
                 """
             )
@@ -3862,6 +3969,15 @@ class UsageLedger:
                     END,
                     execution_provider = broker_id
                 WHERE broker_id LIKE '%_live'
+                  AND (
+                      COALESCE(environment, '') <> 'live'
+                      OR COALESCE(mode, '') <> 'live'
+                      OR COALESCE(source_environment, '') <> CASE
+                          WHEN proposal_id <> '' THEN 'paper'
+                          ELSE 'live'
+                      END
+                      OR COALESCE(execution_provider, '') <> COALESCE(broker_id, '')
+                  )
                 """
             )
             connection.execute(
@@ -3876,6 +3992,48 @@ class UsageLedger:
                 CREATE INDEX IF NOT EXISTS idx_paper_trade_orders_proposal_side_submitted
                 ON paper_trade_orders (proposal_id, side, submitted_at)
                 WHERE proposal_id <> ''
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS paper_execution_decisions (
+                    decision_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    decision_at TEXT NOT NULL,
+                    tick_id TEXT NOT NULL DEFAULT '',
+                    strategy_id TEXT NOT NULL DEFAULT '',
+                    profile_id TEXT NOT NULL DEFAULT '',
+                    timeframe TEXT NOT NULL DEFAULT '',
+                    variant_id TEXT NOT NULL DEFAULT '',
+                    exact_variant_id TEXT NOT NULL DEFAULT '',
+                    symbol TEXT NOT NULL DEFAULT '',
+                    signal_seen INTEGER NOT NULL DEFAULT 0,
+                    proposal_created INTEGER NOT NULL DEFAULT 0,
+                    decision TEXT NOT NULL DEFAULT '',
+                    block_reason TEXT NOT NULL DEFAULT '',
+                    block_reason_detail TEXT NOT NULL DEFAULT '',
+                    order_id TEXT NOT NULL DEFAULT '',
+                    metadata_json TEXT NOT NULL DEFAULT '{}'
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_paper_execution_decisions_candidate_time
+                ON paper_execution_decisions (
+                    strategy_id, profile_id, timeframe, exact_variant_id, decision_at DESC
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_paper_execution_decisions_decision_reason
+                ON paper_execution_decisions (decision, block_reason, decision_at DESC)
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_paper_execution_decisions_tick_symbol
+                ON paper_execution_decisions (tick_id, symbol, decision_at DESC)
                 """
             )
             connection.execute(
@@ -5088,11 +5246,6 @@ class UsageLedger:
                 )
                 cursor.execute(
                     """
-                    DROP INDEX IF EXISTS idx_slow_enrichment_jobs_work_key
-                    """
-                )
-                cursor.execute(
-                    """
                     UPDATE slow_enrichment_jobs
                     SET work_key = source || ':' || UPPER(symbol)
                     WHERE work_key = ''
@@ -5115,7 +5268,7 @@ class UsageLedger:
                 )
                 cursor.execute(
                     """
-                    CREATE UNIQUE INDEX IF NOT EXISTS idx_slow_enrichment_jobs_work_key
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_slow_enrichment_jobs_work_key_unique
                     ON slow_enrichment_jobs (work_key)
                     """
                 )
@@ -5371,6 +5524,15 @@ class UsageLedger:
                         END,
                         execution_provider = broker_id
                     WHERE broker_id LIKE '%_live'
+                      AND (
+                          COALESCE(environment, '') <> 'live'
+                          OR COALESCE(mode, '') <> 'live'
+                          OR COALESCE(source_environment, '') <> CASE
+                              WHEN proposal_id <> '' THEN 'paper'
+                              ELSE 'live'
+                          END
+                          OR COALESCE(execution_provider, '') <> COALESCE(broker_id, '')
+                      )
                     """
                 )
                 cursor.execute(
@@ -5385,6 +5547,48 @@ class UsageLedger:
                     CREATE INDEX IF NOT EXISTS idx_paper_trade_orders_proposal_side_submitted
                     ON paper_trade_orders (proposal_id, side, submitted_at DESC)
                     WHERE proposal_id <> ''
+                    """
+                )
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS paper_execution_decisions (
+                        decision_id BIGSERIAL PRIMARY KEY,
+                        decision_at TIMESTAMPTZ NOT NULL,
+                        tick_id TEXT NOT NULL DEFAULT '',
+                        strategy_id TEXT NOT NULL DEFAULT '',
+                        profile_id TEXT NOT NULL DEFAULT '',
+                        timeframe TEXT NOT NULL DEFAULT '',
+                        variant_id TEXT NOT NULL DEFAULT '',
+                        exact_variant_id TEXT NOT NULL DEFAULT '',
+                        symbol TEXT NOT NULL DEFAULT '',
+                        signal_seen BOOLEAN NOT NULL DEFAULT FALSE,
+                        proposal_created BOOLEAN NOT NULL DEFAULT FALSE,
+                        decision TEXT NOT NULL DEFAULT '',
+                        block_reason TEXT NOT NULL DEFAULT '',
+                        block_reason_detail TEXT NOT NULL DEFAULT '',
+                        order_id TEXT NOT NULL DEFAULT '',
+                        metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb
+                    )
+                    """
+                )
+                cursor.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_paper_execution_decisions_candidate_time
+                    ON paper_execution_decisions (
+                        strategy_id, profile_id, timeframe, exact_variant_id, decision_at DESC
+                    )
+                    """
+                )
+                cursor.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_paper_execution_decisions_decision_reason
+                    ON paper_execution_decisions (decision, block_reason, decision_at DESC)
+                    """
+                )
+                cursor.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_paper_execution_decisions_tick_symbol
+                    ON paper_execution_decisions (tick_id, symbol, decision_at DESC)
                     """
                 )
                 cursor.execute(
@@ -8208,7 +8412,21 @@ class UsageLedger:
                     ELSE upper(symbol)
                 END
             WHERE symbol <> ''
-              AND (canonical_instrument_id = '' OR venue = '' OR venue_symbol = '')
+              AND (
+                  canonical_instrument_id = ''
+                  OR venue_symbol = ''
+                  OR (
+                      venue = ''
+                      AND (
+                          lower(COALESCE(source, '')) LIKE '%alpaca%'
+                          OR lower(COALESCE({broker_expr}, '')) LIKE '%alpaca%'
+                          OR lower(COALESCE(source, '')) LIKE '%binance%'
+                          OR lower(COALESCE({broker_expr}, '')) LIKE '%binance%'
+                          OR lower(COALESCE(source, '')) LIKE '%coinbase%'
+                          OR lower(COALESCE({broker_expr}, '')) LIKE '%coinbase%'
+                      )
+                  )
+              )
             """
         )
 
@@ -8250,7 +8468,21 @@ class UsageLedger:
                     ELSE upper(symbol)
                 END
             WHERE symbol <> ''
-              AND (canonical_instrument_id = '' OR venue = '' OR venue_symbol = '')
+              AND (
+                  canonical_instrument_id = ''
+                  OR venue_symbol = ''
+                  OR (
+                      venue = ''
+                      AND (
+                          lower(COALESCE(source, '')) LIKE '%alpaca%'
+                          OR lower(COALESCE({broker_expr}, '')) LIKE '%alpaca%'
+                          OR lower(COALESCE(source, '')) LIKE '%binance%'
+                          OR lower(COALESCE({broker_expr}, '')) LIKE '%binance%'
+                          OR lower(COALESCE(source, '')) LIKE '%coinbase%'
+                          OR lower(COALESCE({broker_expr}, '')) LIKE '%coinbase%'
+                      )
+                  )
+              )
             """
         )
 
@@ -8623,6 +8855,139 @@ class UsageLedger:
                             row["take_profit_price"],
                             row["stop_loss_price"],
                             row["raw_json"],
+                        )
+                        for row in rows
+                    ],
+                )
+
+    def _record_paper_execution_decisions_sqlite(
+        self,
+        *,
+        rows: list[dict[str, Any]],
+    ) -> None:
+        with self._connect_sqlite() as connection:
+            connection.executemany(
+                """
+                DELETE FROM paper_execution_decisions
+                WHERE tick_id = ?
+                  AND strategy_id = ?
+                  AND profile_id = ?
+                  AND timeframe = ?
+                  AND exact_variant_id = ?
+                  AND symbol = ?
+                  AND decision = ?
+                  AND block_reason = ?
+                  AND order_id = ?
+                """,
+                [
+                    (
+                        row["tick_id"],
+                        row["strategy_id"],
+                        row["profile_id"],
+                        row["timeframe"],
+                        row["exact_variant_id"],
+                        row["symbol"],
+                        row["decision"],
+                        row["block_reason"],
+                        row["order_id"],
+                    )
+                    for row in rows
+                ],
+            )
+            connection.executemany(
+                """
+                INSERT INTO paper_execution_decisions (
+                    decision_at, tick_id, strategy_id, profile_id, timeframe,
+                    variant_id, exact_variant_id, symbol, signal_seen,
+                    proposal_created, decision, block_reason,
+                    block_reason_detail, order_id, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        row["decision_at"],
+                        row["tick_id"],
+                        row["strategy_id"],
+                        row["profile_id"],
+                        row["timeframe"],
+                        row["variant_id"],
+                        row["exact_variant_id"],
+                        row["symbol"],
+                        1 if row["signal_seen"] else 0,
+                        1 if row["proposal_created"] else 0,
+                        row["decision"],
+                        row["block_reason"],
+                        row["block_reason_detail"],
+                        row["order_id"],
+                        row["metadata_json"],
+                    )
+                    for row in rows
+                ],
+            )
+
+    def _record_paper_execution_decisions_postgres(
+        self,
+        *,
+        rows: list[dict[str, Any]],
+    ) -> None:
+        with self._connect_postgres(scope="execution") as connection:
+            with connection.cursor() as cursor:
+                cursor.executemany(
+                    """
+                    DELETE FROM paper_execution_decisions
+                    WHERE tick_id = %s
+                      AND strategy_id = %s
+                      AND profile_id = %s
+                      AND timeframe = %s
+                      AND exact_variant_id = %s
+                      AND symbol = %s
+                      AND decision = %s
+                      AND block_reason = %s
+                      AND order_id = %s
+                    """,
+                    [
+                        (
+                            row["tick_id"],
+                            row["strategy_id"],
+                            row["profile_id"],
+                            row["timeframe"],
+                            row["exact_variant_id"],
+                            row["symbol"],
+                            row["decision"],
+                            row["block_reason"],
+                            row["order_id"],
+                        )
+                        for row in rows
+                    ],
+                )
+                cursor.executemany(
+                    """
+                    INSERT INTO paper_execution_decisions (
+                        decision_at, tick_id, strategy_id, profile_id, timeframe,
+                        variant_id, exact_variant_id, symbol, signal_seen,
+                        proposal_created, decision, block_reason,
+                        block_reason_detail, order_id, metadata_json
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb
+                    )
+                    """,
+                    [
+                        (
+                            row["decision_at"],
+                            row["tick_id"],
+                            row["strategy_id"],
+                            row["profile_id"],
+                            row["timeframe"],
+                            row["variant_id"],
+                            row["exact_variant_id"],
+                            row["symbol"],
+                            row["signal_seen"],
+                            row["proposal_created"],
+                            row["decision"],
+                            row["block_reason"],
+                            row["block_reason_detail"],
+                            row["order_id"],
+                            row["metadata_json"],
                         )
                         for row in rows
                     ],
@@ -11779,6 +12144,94 @@ class UsageLedger:
                 rows = cursor.fetchall()
         return [dict(row) for row in rows]
 
+    def _list_recent_paper_execution_decisions_sqlite(
+        self,
+        *,
+        strategy_id: str,
+        profile_id: str,
+        timeframe: str,
+        exact_variant_id: str,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        conditions: list[str] = []
+        values: list[Any] = []
+        if strategy_id:
+            conditions.append("strategy_id = ?")
+            values.append(strategy_id)
+        if profile_id:
+            conditions.append("profile_id = ?")
+            values.append(profile_id)
+        if timeframe:
+            conditions.append("timeframe = ?")
+            values.append(timeframe)
+        if exact_variant_id:
+            conditions.append("(exact_variant_id = ? OR variant_id = ?)")
+            values.extend([exact_variant_id, exact_variant_id])
+        where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        values.append(max(1, int(limit)))
+        try:
+            with self._connect_sqlite() as connection:
+                rows = connection.execute(
+                    f"""
+                    SELECT *
+                    FROM paper_execution_decisions
+                    {where_clause}
+                    ORDER BY decision_at DESC, decision_id DESC
+                    LIMIT ?
+                    """,
+                    values,
+                ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "paper_execution_decisions" in str(exc):
+                return []
+            raise
+        return [dict(row) for row in rows]
+
+    def _list_recent_paper_execution_decisions_postgres(
+        self,
+        *,
+        strategy_id: str,
+        profile_id: str,
+        timeframe: str,
+        exact_variant_id: str,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        conditions: list[str] = []
+        values: list[Any] = []
+        if strategy_id:
+            conditions.append("strategy_id = %s")
+            values.append(strategy_id)
+        if profile_id:
+            conditions.append("profile_id = %s")
+            values.append(profile_id)
+        if timeframe:
+            conditions.append("timeframe = %s")
+            values.append(timeframe)
+        if exact_variant_id:
+            conditions.append("(exact_variant_id = %s OR variant_id = %s)")
+            values.extend([exact_variant_id, exact_variant_id])
+        where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        values.append(max(1, int(limit)))
+        try:
+            with self._connect_postgres(scope="execution") as connection:
+                with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+                    cursor.execute(
+                        f"""
+                        SELECT *
+                        FROM paper_execution_decisions
+                        {where_clause}
+                        ORDER BY decision_at DESC, decision_id DESC
+                        LIMIT %s
+                        """,
+                        values,
+                    )
+                    rows = cursor.fetchall()
+        except Exception as exc:
+            if "paper_execution_decisions" in str(exc):
+                return []
+            raise
+        return [dict(row) for row in rows]
+
     def _list_recent_execution_lane_trade_orders_postgres(
         self,
         *,
@@ -13606,6 +14059,42 @@ class UsageLedger:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def _list_shadow_trade_outcomes_for_strategy_sqlite(
+        self,
+        *,
+        strategy_id: str,
+        profile_id: str,
+        since: datetime,
+        holding_window_minutes: int | None,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        conditions = [
+            "p.proposed_at > ?",
+            "p.strategy_id = ?",
+            "p.profile_id = ?",
+            "o.evaluated_at IS NOT NULL",
+        ]
+        params: list[Any] = [since.isoformat(), strategy_id, profile_id]
+        if holding_window_minutes is not None and int(holding_window_minutes) > 0:
+            conditions.append("p.holding_window_minutes = ?")
+            params.append(int(holding_window_minutes))
+        where_clause = " AND ".join(conditions)
+        with self._connect_sqlite() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT o.*, p.proposed_at, p.strategy_id, p.profile_id, p.strategy_family,
+                       p.source, p.symbol, p.asset_class, p.holding_window_minutes,
+                       p.note, p.raw_json AS proposal_raw_json
+                FROM shadow_trade_outcomes o
+                JOIN shadow_trade_proposals p ON p.proposal_id = o.proposal_id
+                WHERE {where_clause}
+                ORDER BY p.proposed_at ASC, o.checkpoint_minutes ASC, o.proposal_id ASC
+                LIMIT ?
+                """,
+                tuple(params + [int(limit)]),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def _list_shadow_trade_outcomes_by_note_prefix_postgres(
         self,
         *,
@@ -13622,6 +14111,44 @@ class UsageLedger:
                     ORDER BY p.proposed_at ASC, o.checkpoint_minutes ASC, o.proposal_id ASC
                     """,
                     (f"{note_prefix}%",),
+                )
+                rows = cursor.fetchall()
+        return [dict(row) for row in rows]
+
+    def _list_shadow_trade_outcomes_for_strategy_postgres(
+        self,
+        *,
+        strategy_id: str,
+        profile_id: str,
+        since: datetime,
+        holding_window_minutes: int | None,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        conditions = [
+            "p.proposed_at > %s",
+            "p.strategy_id = %s",
+            "p.profile_id = %s",
+            "o.evaluated_at IS NOT NULL",
+        ]
+        params: list[Any] = [since, strategy_id, profile_id]
+        if holding_window_minutes is not None and int(holding_window_minutes) > 0:
+            conditions.append("p.holding_window_minutes = %s")
+            params.append(int(holding_window_minutes))
+        where_clause = " AND ".join(conditions)
+        with self._connect_postgres(scope="core") as connection:
+            with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+                cursor.execute(
+                    f"""
+                    SELECT o.*, p.proposed_at, p.strategy_id, p.profile_id, p.strategy_family,
+                           p.source, p.symbol, p.asset_class, p.holding_window_minutes,
+                           p.note, p.raw_json AS proposal_raw_json
+                    FROM shadow_trade_outcomes o
+                    JOIN shadow_trade_proposals p ON p.proposal_id = o.proposal_id
+                    WHERE {where_clause}
+                    ORDER BY p.proposed_at ASC, o.checkpoint_minutes ASC, o.proposal_id ASC
+                    LIMIT %s
+                    """,
+                    tuple(params + [int(limit)]),
                 )
                 rows = cursor.fetchall()
         return [dict(row) for row in rows]
@@ -13871,6 +14398,61 @@ class UsageLedger:
             "stop_loss_price": stop_loss_price,
             "raw_json": self._to_json(order),
         }
+
+    def _paper_execution_decision_row(
+        self,
+        *,
+        tick_id: str,
+        captured_at: datetime,
+        decision: dict[str, Any],
+    ) -> dict[str, Any]:
+        decision_at = decision.get("timestamp") or decision.get("decision_at") or captured_at
+        if hasattr(decision_at, "isoformat"):
+            decision_at = decision_at.isoformat()
+        metadata = dict(decision.get("metadata_json") or decision.get("metadata") or {})
+        return {
+            "decision_at": str(decision_at),
+            "tick_id": str(decision.get("cycle_id") or decision.get("run_id") or tick_id),
+            "strategy_id": str(decision.get("strategy_id", "") or "").strip(),
+            "profile_id": str(decision.get("profile_id", "") or "").strip(),
+            "timeframe": str(decision.get("timeframe", "") or "").strip(),
+            "variant_id": str(decision.get("variant_id", "") or "").strip(),
+            "exact_variant_id": str(
+                decision.get("exact_variant_id") or decision.get("variant_id") or ""
+            ).strip(),
+            "symbol": str(decision.get("symbol", "") or "").strip().upper(),
+            "signal_seen": bool(decision.get("signal_seen", False)),
+            "proposal_created": bool(decision.get("proposal_created", False)),
+            "decision": str(decision.get("decision", "") or "").strip().lower(),
+            "block_reason": str(decision.get("block_reason", "") or "").strip().lower(),
+            "block_reason_detail": str(decision.get("block_reason_detail", "") or "").strip(),
+            "order_id": str(decision.get("order_id", "") or "").strip(),
+            "metadata_json": self._to_json(metadata),
+        }
+
+    def _dedupe_paper_execution_decision_rows(
+        self,
+        rows: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        deduped: list[dict[str, Any]] = []
+        seen: set[tuple[str, ...]] = set()
+        for row in rows:
+            key = (
+                row["tick_id"],
+                row["strategy_id"],
+                row["profile_id"],
+                row["timeframe"],
+                row["exact_variant_id"],
+                row["symbol"],
+                row["decision"],
+                row["block_reason"],
+                row["order_id"],
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append(row)
+        return deduped
 
     def _instrument_metadata(
         self,

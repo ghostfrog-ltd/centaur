@@ -23,6 +23,22 @@ class _StatusLedger:
 
 
 class ResearchCycleStatusReportTests(unittest.TestCase):
+    def test_god_cycle_disabled_config_is_reported(self) -> None:
+        report = ResearchCycleStatusReport(
+            config=SimpleNamespace(
+                research_god_cycle_enabled=False,
+                database_url="postgres://centaur",
+                operations_db_backend_preference="postgres",
+            ),
+            usage_ledger=_StatusLedger(tick_runs=[]),
+        )
+
+        self.assertEqual(report._autonomous_god_cycle_enabled(), "no")
+        self.assertEqual(
+            report._autonomous_god_cycle_enabled_reason(),
+            "research_god_cycle_disabled_by_config",
+        )
+
     def test_render_explains_research_disabled_when_no_real_cycle_exists(self) -> None:
         report = ResearchCycleStatusReport(
             config=object(),
@@ -62,6 +78,10 @@ class ResearchCycleStatusReportTests(unittest.TestCase):
         self.assertIn("status=not_found", rendered)
         self.assertIn("reason=research_disabled", rendered)
         self.assertIn("autonomous_learning_called=yes", rendered)
+        self.assertIn("launchd_program_arguments=", rendered)
+        self.assertIn("launchd_heartbeat_command=", rendered)
+        self.assertIn("autonomous_learning_worker_command_template=", rendered)
+        self.assertIn("safe_autonomous_mode=", rendered)
 
     def test_render_explains_storage_write_failure_when_cycle_did_not_persist(self) -> None:
         report = ResearchCycleStatusReport(
@@ -162,6 +182,10 @@ class ResearchCycleStatusReportTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            (Path(temp_dir) / "worker.lock.json").write_text(
+                '{"command": ["python", "-m", "app.framework.runtime.autonomous_learning_worker"]}',
+                encoding="utf-8",
+            )
             report = ResearchCycleStatusReport(
                 config=SimpleNamespace(autonomous_learning_worker_status_path=str(status_path)),
                 usage_ledger=_StatusLedger(
@@ -214,6 +238,26 @@ class ResearchCycleStatusReportTests(unittest.TestCase):
         self.assertIn("latest_async_worker_process_status=completed", rendered)
         self.assertIn("latest_async_worker_job_status=completed", rendered)
         self.assertIn("latest_async_worker_report_path=/tmp/research-god-cycle.md", rendered)
+        self.assertIn("latest_async_worker_current_step=completed", rendered)
+        self.assertIn("latest_async_worker_current_phase=completed", rendered)
+        self.assertIn("latest_async_worker_elapsed_seconds=", rendered)
+        self.assertIn("latest_async_worker_current_phase_elapsed_seconds=", rendered)
+        self.assertIn(
+            "latest_async_worker_current_command=python -m app.framework.runtime.autonomous_learning_worker",
+            rendered,
+        )
+        self.assertIn("latest_async_worker_current_action=-", rendered)
+        self.assertIn("latest_async_worker_last_progress_at=", rendered)
+        self.assertIn("latest_async_worker_last_log_timestamp=-", rendered)
+        self.assertIn("latest_async_worker_rows_processed=0", rendered)
+        self.assertIn("latest_async_worker_variants_processed=0", rendered)
+        self.assertIn("latest_async_worker_profiles_processed=0", rendered)
+        self.assertIn("latest_async_worker_whole_worker_runtime_cap=none", rendered)
+        self.assertIn("latest_async_worker_basic_research_cycle_budget=none", rendered)
+        self.assertIn("latest_async_worker_variant_research_budget=none", rendered)
+        self.assertIn("latest_async_worker_god_cycle_budget=", rendered)
+        self.assertIn("latest_async_worker_scheduled_research_action_type=", rendered)
+        self.assertIn("latest_async_worker_research_god_cycle_max_runtime_minutes=", rendered)
 
     def test_render_normalizes_blocked_async_worker_before_god_cycle(self) -> None:
         with TemporaryDirectory() as temp_dir:
@@ -251,6 +295,56 @@ class ResearchCycleStatusReportTests(unittest.TestCase):
         self.assertIn("latest_async_worker_report_path_reason=blocked_before_god_cycle", rendered)
         self.assertIn("latest_async_worker_top_blocker=blocked_before_god_cycle", rendered)
         self.assertIn("latest_async_worker_blockers=blocked_before_god_cycle", rendered)
+
+    def test_render_backfills_variant_overlap_and_god_cycle_runtime(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            status_path = Path(temp_dir) / "latest_status.json"
+            status_path.write_text(
+                (
+                    '{"worker_status": "completed", "status": "skipped", '
+                    '"pid": "43210", '
+                    '"started_at": "2026-06-21T23:14:48+01:00", '
+                    '"completed_at": "2026-06-21T23:17:48+01:00", '
+                    '"log_path": "/tmp/autonomous-worker.log", '
+                    '"research_cycle_status": "completed", '
+                    '"research_cycle_status_reason": "-", '
+                    '"research_cycle_skipped_reason": "variant_research_cycle_already_running", '
+                    '"research_god_cycle_status": "not_run", '
+                    '"research_god_cycle_max_runtime_minutes": 0, '
+                    '"latest_report_path": ""}'
+                ),
+                encoding="utf-8",
+            )
+            report = ResearchCycleStatusReport(
+                config=SimpleNamespace(
+                    autonomous_learning_worker_status_path=str(status_path),
+                    research_god_cycle_max_runtime_minutes=0,
+                    forced_one_shot_research_max_runtime_seconds=900,
+                    database_url="postgres://centaur",
+                    operations_db_backend_preference="postgres",
+                ),
+                usage_ledger=_StatusLedger(tick_runs=[]),
+            )
+
+            rendered = report.render()
+
+        self.assertIn(
+            "latest_async_worker_scheduled_research_action_type=research_cycle_then_variant_research_overlap_skip",
+            rendered,
+        )
+        self.assertIn("latest_async_worker_scheduled_research_variant_cycle=skipped_overlap", rendered)
+        self.assertIn("latest_async_worker_skip_reason=variant_research_cycle_already_running", rendered)
+        self.assertIn("latest_async_worker_research_god_cycle_status=not_run", rendered)
+        self.assertIn(
+            "latest_async_worker_research_god_cycle_not_run_reason=variant_research_cycle_overlap_before_god_cycle",
+            rendered,
+        )
+        self.assertIn("latest_async_worker_research_god_cycle_max_runtime_minutes=15", rendered)
+        self.assertIn("latest_async_worker_research_god_cycle_enabled_for_autonomous=yes", rendered)
+        self.assertIn(
+            "latest_async_worker_research_god_cycle_enabled_reason=enabled_with_default_runtime",
+            rendered,
+        )
 
     def test_render_shows_latest_real_cycle_when_present(self) -> None:
         report = ResearchCycleStatusReport(

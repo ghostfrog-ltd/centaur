@@ -35,6 +35,7 @@ def evaluate_strategies(
     registry = build_strategy_registry()
     signals: list[StrategySignal] = []
     rejection_events: list[dict[str, Any]] = []
+    profile_evaluations: list[dict[str, Any]] = []
     evaluation_context = {**market_context, "strategy_rejections": rejection_events}
     profile_count = 0
     for strategy in registry:
@@ -46,6 +47,7 @@ def evaluate_strategies(
         )
         profile_count += len(profiles)
         for profile in profiles:
+            rejection_start = len(rejection_events)
             if _profile_should_report_no_fresh_market_data(
                 profile=profile,
                 market_context=evaluation_context,
@@ -64,10 +66,19 @@ def evaluate_strategies(
                         },
                     }
                 )
-            signals.extend(
-                strategy.evaluate_profile(
+            profile_signals = strategy.evaluate_profile(
+                profile=profile,
+                candidates=candidates,
+                market_context=evaluation_context,
+            )
+            signals.extend(profile_signals)
+            profile_evaluations.append(
+                _profile_evaluation_diagnostic(
                     profile=profile,
                     candidates=candidates,
+                    candidates_evaluated=len(candidates),
+                    signals_emitted=len(profile_signals),
+                    rejection_events=rejection_events[rejection_start:],
                     market_context=evaluation_context,
                 )
             )
@@ -81,7 +92,10 @@ def evaluate_strategies(
         signals=reranked,
         family_count=len(registry),
         profile_count=profile_count,
-        rejection_summary=_summarize_rejections(rejection_events),
+        rejection_summary=_summarize_rejections(
+            rejection_events,
+            profile_evaluations=profile_evaluations,
+        ),
     )
 
 
@@ -171,6 +185,8 @@ def _generated_paper_profile_from_enabled_variant(
         profiles=profiles,
         definitions=definitions,
     )
+    if source_profile is None:
+        return None
     try:
         stop_loss_pct = float(
             params.get(
@@ -311,12 +327,99 @@ def _profile_should_report_no_fresh_market_data(
     return any(int(stale_exclusions.get(asset_class, 0) or 0) > 0 for asset_class in profile.asset_classes)
 
 
-def _summarize_rejections(events: list[dict[str, Any]]) -> dict[str, Any]:
+def _profile_evaluation_diagnostic(
+    *,
+    profile: StrategyProfile,
+    candidates: list[dict[str, Any]],
+    candidates_evaluated: int,
+    signals_emitted: int,
+    rejection_events: list[dict[str, Any]],
+    market_context: dict[str, Any],
+) -> dict[str, Any]:
+    reason_counts: dict[str, int] = {}
+    for event in rejection_events:
+        reason = str(event.get("reason", "") or "")
+        if not reason:
+            continue
+        reason_counts[reason] = reason_counts.get(reason, 0) + 1
+    top_rejection_reasons = [
+        {"reason": reason, "count": count}
+        for reason, count in sorted(
+            reason_counts.items(),
+            key=lambda item: (item[1], item[0]),
+            reverse=True,
+        )[:5]
+    ]
+    source = "static_profile"
+    if profile.variant_id:
+        source = "enabled_variant"
+    if bool(profile.parameters.get("generated_research_profile")):
+        source = "enabled_generated_variant"
+    market_gate = market_context.get("market_gate", {})
+    if not isinstance(market_gate, dict):
+        market_gate = {}
+    stale_exclusions = market_context.get(
+        "candidates_excluded_due_to_stale_source_by_asset_class",
+        {},
+    )
+    if not isinstance(stale_exclusions, dict):
+        stale_exclusions = {}
+    return {
+        "strategy_id": profile.strategy_id,
+        "strategy_family": profile.family,
+        "profile_id": profile.profile_id,
+        "timeframe": _timeframe_from_variant_id(profile.variant_id),
+        "variant_id": profile.variant_id,
+        "profile_source": source,
+        "source_profile_id": str(profile.parameters.get("source_profile_id", "") or ""),
+        "asset_classes": list(profile.asset_classes),
+        "runtime_candidate_asset_classes": _asset_class_counts(candidates),
+        "market_window": {
+            "reason": str(market_gate.get("reason", "") or ""),
+            "equity_ready": bool(market_gate.get("equity_scan_ready")),
+            "crypto_ready": bool(market_gate.get("crypto_scan_ready")),
+            "equity_reason": str(market_gate.get("equity_reason", "") or ""),
+            "crypto_reason": str(market_gate.get("crypto_reason", "") or ""),
+        },
+        "stale_source_exclusions_by_asset_class": {
+            str(asset_class): int(count or 0)
+            for asset_class, count in stale_exclusions.items()
+        },
+        "candidates_evaluated": int(candidates_evaluated),
+        "signals_emitted": int(signals_emitted),
+        "rejections": len(rejection_events),
+        "top_rejection_reasons": top_rejection_reasons,
+    }
+
+
+def _asset_class_counts(candidates: list[dict[str, Any]]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for candidate in candidates:
+        asset_class = str(candidate.get("asset_class", "") or "").strip().lower()
+        if not asset_class:
+            asset_class = "unknown"
+        counts[asset_class] = counts.get(asset_class, 0) + 1
+    return counts
+
+
+def _timeframe_from_variant_id(variant_id: str) -> str:
+    parts = str(variant_id or "").split(":")
+    if len(parts) >= 4 and parts[2]:
+        return parts[2]
+    return ""
+
+
+def _summarize_rejections(
+    events: list[dict[str, Any]],
+    *,
+    profile_evaluations: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     if not events:
         return {
             "total_rejections": 0,
             "by_strategy_reason": [],
             "samples": [],
+            "profile_evaluations": list(profile_evaluations or []),
         }
 
     counts: dict[tuple[str, str], int] = {}
@@ -355,6 +458,7 @@ def _summarize_rejections(events: list[dict[str, Any]]) -> dict[str, Any]:
         "total_rejections": len(events),
         "by_strategy_reason": by_strategy_reason[:25],
         "samples": samples,
+        "profile_evaluations": list(profile_evaluations or []),
     }
 
 

@@ -2244,6 +2244,9 @@ class ResearchGodCycleTests(unittest.TestCase):
         calls: list[dict[str, object]] = []
 
         class _CliRunner:
+            def __init__(self, **_kwargs) -> None:
+                pass
+
             def run(self, **kwargs):
                 calls.append(dict(kwargs))
                 return {
@@ -2297,6 +2300,54 @@ class ResearchGodCycleTests(unittest.TestCase):
         self.assertTrue(calls[0]["no_notify"])
         self.assertIn("final_verdict=No Candidate Found", stdout.getvalue())
 
+    def test_main_cli_suppresses_god_cycle_notify_when_config_disabled(self) -> None:
+        original_runner = main_module.ResearchGodCycleRunner
+        original_load_config = main_module.load_runtime_config
+        calls: list[dict[str, object]] = []
+
+        class _CliRunner:
+            def __init__(self, **_kwargs) -> None:
+                pass
+
+            def run(self, **kwargs):
+                calls.append(dict(kwargs))
+                return {
+                    "final_verdict": "No Candidate Found",
+                    "paper_candidate_found": "no",
+                    "manual_approval_needed": "no",
+                    "strategy_pool_exhausted": "no",
+                    "blocker_or_error": "no",
+                    "steps_run": 0,
+                    "stop_reason": "dry_run_planned",
+                    "best_candidate": {},
+                    "strategies_tested": [],
+                    "rejected_or_exhausted_candidates": [],
+                    "under_tested_candidates": [],
+                    "new_strategy_ideas": {},
+                    "safety_status": {},
+                    "next_action_sentence": "No Gary action required.",
+                    "safety_statement": "Research-only.",
+                }
+
+            def render(self, *, report):
+                return f"final_verdict={report['final_verdict']}"
+
+        main_module.ResearchGodCycleRunner = _CliRunner
+        main_module.load_runtime_config = lambda: SimpleNamespace(
+            research_god_cycle_notify_enabled=False
+        )
+        sys.argv = ["main.py", "--research-god-cycle", "--dry-run"]
+        stdout = StringIO()
+        try:
+            with contextlib.redirect_stdout(stdout):
+                main_module.main()
+        finally:
+            main_module.ResearchGodCycleRunner = original_runner
+            main_module.load_runtime_config = original_load_config
+
+        self.assertTrue(calls[0]["no_notify"])
+        self.assertIn("final_verdict=No Candidate Found", stdout.getvalue())
+
     def test_heartbeat_uses_same_research_god_cycle_runner(self) -> None:
         original_research_runner = autonomous_learning_module.ResearchCycleRunner
         original_variant_runner = autonomous_learning_module.VariantResearchCycleRunner
@@ -2347,6 +2398,10 @@ class ResearchGodCycleTests(unittest.TestCase):
                     "steps_run": 1,
                     "stop_reason": "no_alternative_candidate",
                     "report_artifact_path": "/tmp/research-god-cycle.md",
+                    "new_strategy_ideas": {
+                        "generated_candidates_created_count": 3,
+                        "generated_candidates_replayed_count": 2,
+                    },
                 }
 
         autonomous_learning_module.ResearchCycleRunner = _ResearchRunner
@@ -2377,6 +2432,9 @@ class ResearchGodCycleTests(unittest.TestCase):
         self.assertEqual(god_calls[0]["max_steps"], 4)
         self.assertTrue(god_calls[0]["automatic"])
         self.assertEqual(result["research_god_cycle_status"], "completed")
+        self.assertEqual(result["scheduled_research_action_type"], "research_cycle_variant_research_god_cycle")
+        self.assertEqual(result["scheduled_generated_candidates_count"], 3)
+        self.assertEqual(result["scheduled_generated_candidates_replayed_count"], 2)
         self.assertEqual(
             context.state["heartbeat"]["autonomous_learning"]["research_god_cycle_steps_run"],
             1,

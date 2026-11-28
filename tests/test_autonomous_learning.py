@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from datetime import timedelta
+import json
 from zoneinfo import ZoneInfo
 
 import app.framework.runtime.autonomous_learning as autonomous_learning_module
@@ -66,6 +67,29 @@ class AutonomousLearningTests(unittest.TestCase):
         self.assertEqual(result["research_cycle_skipped_reason"], "research_disabled")
         self.assertEqual(result["research_cycle_enabled_value_source"], ".env")
 
+    def test_autonomous_god_cycle_can_be_disabled_by_config(self) -> None:
+        context = TickContext(
+            tick_id="tick-god-cycle-disabled",
+            started_at=datetime.now().astimezone(),
+            config=SimpleNamespace(research_god_cycle_enabled=False),
+            usage_ledger=SimpleNamespace(),
+            state={},
+        )
+        result: dict[str, object] = {}
+
+        autonomous_learning_module._attach_research_god_cycle_result(
+            context=context,
+            result=result,
+        )
+
+        self.assertEqual(result["research_god_cycle_status"], "skipped")
+        self.assertEqual(
+            result["research_god_cycle_not_run_reason"],
+            "research_god_cycle_disabled_by_config",
+        )
+        self.assertEqual(result["research_god_cycle_enabled_for_autonomous"], "no")
+        self.assertEqual(result["research_god_cycle_max_runtime_minutes"], 0)
+
     def test_autonomous_learning_runs_one_safe_cycle_without_manual_intervention(self) -> None:
         calls: list[str] = []
         original_runner = autonomous_learning_module.ResearchCycleRunner
@@ -105,6 +129,8 @@ class AutonomousLearningTests(unittest.TestCase):
             def run(self):
                 calls.append("variant")
                 return {
+                    "variants_evaluated_this_run": 2,
+                    "pending_variants_marked_evaluated_this_run": ["pending-a"],
                     "promotion_happened": "no",
                     "paper_execution_has_enabled_exact_variant": "yes",
                 }
@@ -122,25 +148,40 @@ class AutonomousLearningTests(unittest.TestCase):
             }
         ]
         try:
-            context = TickContext(
-                tick_id="tick-enabled",
-                started_at=datetime.now().astimezone(),
-                config=SimpleNamespace(research_cycle_enabled=True),
-                usage_ledger=SimpleNamespace(
-                    get_strategy_promotion=lambda **_kwargs: {
-                        "strategy_id": "s1",
-                        "profile_id": "p1",
-                        "stage": "paper_candidate",
-                        "paper_approved": 0,
-                        "live_approved": 0,
+            with TemporaryDirectory() as temp_dir:
+                status_path = Path(temp_dir) / "latest_status.json"
+                started_at = datetime.now().astimezone()
+                context = TickContext(
+                    tick_id="tick-enabled",
+                    started_at=started_at,
+                    config=SimpleNamespace(
+                        research_cycle_enabled=True,
+                        research_god_cycle_max_runtime_minutes=2,
+                    ),
+                    usage_ledger=SimpleNamespace(
+                        get_strategy_promotion=lambda **_kwargs: {
+                            "strategy_id": "s1",
+                            "profile_id": "p1",
+                            "stage": "paper_candidate",
+                            "paper_approved": 0,
+                            "live_approved": 0,
+                        },
+                        get_attention_alert=lambda **_kwargs: {
+                            "attention_status": "open",
+                        },
+                    ),
+                    state={},
+                    metadata={
+                        "process_mode": "autonomous_learning_worker",
+                        "command_source": "app.framework.runtime.autonomous_learning_worker",
+                        "autonomous_worker_status_path": str(status_path),
+                        "autonomous_worker_log_path": str(Path(temp_dir) / "worker.log"),
+                        "autonomous_worker_started_at": started_at.isoformat(),
+                        "autonomous_worker_command": "python -m app.framework.runtime.autonomous_learning_worker",
                     },
-                    get_attention_alert=lambda **_kwargs: {
-                        "attention_status": "open",
-                    },
-                ),
-                state={},
-            )
-            result = run_autonomous_learning_cycle(context)
+                )
+                result = run_autonomous_learning_cycle(context)
+                worker_status = json.loads(status_path.read_text(encoding="utf-8"))
         finally:
             autonomous_learning_module.ResearchCycleRunner = original_runner
             autonomous_learning_module.VariantResearchCycleRunner = original_variant_runner
@@ -158,11 +199,28 @@ class AutonomousLearningTests(unittest.TestCase):
         self.assertTrue(result["research_cycle_started"])
         self.assertTrue(result["research_cycle_completed"])
         self.assertEqual(result["usable_decisions_count"], 1)
+        self.assertEqual(result["scheduled_research_action_type"], "research_cycle_variant_research")
+        self.assertEqual(result["scheduled_variant_evaluations_count"], 2)
+        self.assertEqual(result["scheduled_pending_variants_consumed_count"], 1)
         self.assertEqual(result["paper_candidates_created"], 1)
         heartbeat = context.state["heartbeat"]["autonomous_learning"]
         self.assertTrue(heartbeat["autonomous_learning_called"])
         self.assertEqual(heartbeat["research_cycle_id"], "researchcycle-proof")
         self.assertTrue(heartbeat["variant_research_cycle_completed"])
+        self.assertEqual(worker_status["current_step"], "run_autonomous_learning_cycle")
+        self.assertEqual(worker_status["current_phase"], "finalising")
+        self.assertEqual(
+            worker_status["current_action"],
+            "finalising:storing_final_autonomous_learning_result",
+        )
+        self.assertEqual(worker_status["rows_processed"], 1)
+        self.assertEqual(worker_status["variants_processed"], 2)
+        self.assertEqual(worker_status["profiles_processed"], 1)
+        self.assertEqual(worker_status["whole_worker_runtime_cap"], "none")
+        self.assertEqual(worker_status["basic_research_cycle_budget"], "none")
+        self.assertEqual(worker_status["god_cycle_budget"], "2m")
+        self.assertIn("last_progress_at", worker_status)
+        self.assertIn("current_phase_elapsed_seconds", worker_status)
 
     def test_autonomous_learning_skips_when_real_cycle_is_not_due(self) -> None:
         context = TickContext(
@@ -789,6 +847,14 @@ class AutonomousLearningTests(unittest.TestCase):
         self.assertEqual(result["status"], "skipped")
         self.assertFalse(result["triggered"])
         self.assertEqual(result["research_cycle_skipped_reason"], "variant_research_cycle_already_running")
+        self.assertEqual(
+            result["scheduled_research_action_type"],
+            "research_cycle_then_variant_research_overlap_skip",
+        )
+        self.assertEqual(result["scheduled_research_basic_cycle"], "completed")
+        self.assertEqual(result["scheduled_research_variant_cycle"], "skipped_overlap")
+        self.assertEqual(result["scheduled_worker_skip_reason"], "variant_research_cycle_already_running")
+        self.assertGreaterEqual(result["research_god_cycle_max_runtime_minutes"], 1)
 
     def test_autonomous_learning_persists_clean_blocked_result_before_variant_handoff(self) -> None:
         original_runner = autonomous_learning_module.ResearchCycleRunner
@@ -879,6 +945,11 @@ class AutonomousLearningTests(unittest.TestCase):
         self.assertEqual(payload["latest_report_path_reason"], "blocked_before_god_cycle")
         self.assertEqual(payload["top_blocker"], "blocked_before_god_cycle")
         self.assertEqual(payload["blockers"], ["blocked_before_god_cycle"])
+        self.assertEqual(payload["current_step"], "completed")
+        self.assertEqual(payload["current_action"], "worker_completed")
+        self.assertEqual(payload["current_command"], "run_autonomous_learning_cycle(context)")
+        self.assertGreaterEqual(payload["elapsed_seconds"], 0.0)
+        self.assertIn("last_log_timestamp", payload)
 
     def test_heartbeat_handoffs_full_autonomous_learning_worker_before_replay(self) -> None:
         original_runner = autonomous_learning_module.ResearchCycleRunner

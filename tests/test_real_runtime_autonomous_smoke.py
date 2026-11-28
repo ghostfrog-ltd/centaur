@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
@@ -297,26 +299,30 @@ class RealRuntimeAutonomousSmokeTests(unittest.TestCase):
             control_step = steps[0]
             slack_step = steps[-1]
             ledger = _SmokeLedger()
-            context = TickContext(
-                tick_id="tick-runtime-smoke",
-                started_at=datetime.now().astimezone(),
-                config=SimpleNamespace(
-                    research_cycle_enabled=True,
-                    include_backtest_evidence_in_paper_fitness=False,
-                    include_backtest_evidence_in_live_fitness=False,
-                    slack_alerts_enabled=False,
-                    slack_webhook_url="https://hooks.slack.test/services/example",
-                    slack_attention_repeat_enabled=True,
-                    slack_attention_repeat_minutes=15,
-                    slack_attention_max_repeats=0,
-                    slack_request_timeout_seconds=5,
-                ),
-                usage_ledger=ledger,
-                state={},
-                metadata={"slack_post_message": lambda _webhook, text: posted_messages.append(text)},
-            )
+            with TemporaryDirectory() as temp_dir:
+                context = TickContext(
+                    tick_id="tick-runtime-smoke",
+                    started_at=datetime.now().astimezone(),
+                    config=SimpleNamespace(
+                        research_cycle_enabled=True,
+                        include_backtest_evidence_in_paper_fitness=False,
+                        include_backtest_evidence_in_live_fitness=False,
+                        slack_alerts_enabled=False,
+                        slack_webhook_url="https://hooks.slack.test/services/example",
+                        slack_attention_repeat_enabled=True,
+                        slack_attention_repeat_minutes=15,
+                        slack_attention_max_repeats=0,
+                        slack_request_timeout_seconds=5,
+                        variant_research_cycle_singleton_dir=str(
+                            Path(temp_dir) / "variant-research-cycle.lock"
+                        ),
+                    ),
+                    usage_ledger=ledger,
+                    state={},
+                    metadata={"slack_post_message": lambda _webhook, text: posted_messages.append(text)},
+                )
 
-            control_result = control_step.runner(context)
+                control_result = control_step.runner(context)
 
             self.assertEqual(control_step.name, "control.heartbeat")
             self.assertEqual(control_result["status"], "alive")

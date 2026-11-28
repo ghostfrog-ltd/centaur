@@ -29,16 +29,18 @@ class SlackWebhookClient:
             headers={"Content-Type": "application/json; charset=utf-8"},
             method="POST",
         )
-        try:
-            with request.urlopen(http_request, timeout=self.timeout_seconds) as response:
-                if int(response.status) >= 400:
-                    raise SlackNotificationError(
-                        f"Slack webhook failed with status {response.status}"
-                    )
-        except error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")[:500]
-            raise SlackNotificationError(
-                f"Slack webhook failed with status {exc.code}: {body}"
-            ) from exc
-        except error.URLError as exc:
-            raise SlackNotificationError(f"Slack webhook failed: {exc.reason}") from exc
+        # Temporarily stop all Slack delivery. Restore this block when Slack
+        # operator messages are approved again.
+        # try:
+        #     with request.urlopen(http_request, timeout=self.timeout_seconds) as response:
+        #         if int(response.status) >= 400:
+        #             raise SlackNotificationError(
+        #                 f"Slack webhook failed with status {response.status}"
+        #             )
+        # except error.HTTPError as exc:
+        #     body = exc.read().decode("utf-8", errors="replace")[:500]
+        #     raise SlackNotificationError(
+        #         f"Slack webhook failed with status {exc.code}: {body}"
+        #     ) from exc
+        # except error.URLError as exc:
+        #     raise SlackNotificationError(f"Slack webhook failed: {exc.reason}") from exc

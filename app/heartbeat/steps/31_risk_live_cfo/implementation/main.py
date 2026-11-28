@@ -92,6 +92,18 @@ def run_implementation(context: TickContext) -> PipelineResult:
             if strategy_id
         }
         for proposal in proposals:
+            if str(proposal.get("allocation_status", "") or "") == "exact_paper_candidate":
+                rejected.append(
+                    {
+                        "symbol": str(proposal.get("symbol", "")).upper(),
+                        "broker_id": "alpaca_live",
+                        "strategy_id": str(proposal.get("strategy_id", "")),
+                        "profile_id": str(proposal.get("profile_id", "")),
+                        "variant_id": str(proposal.get("variant_id", "") or ""),
+                        "reason": "paper_only_allocation_bypass_not_live_authority",
+                    }
+                )
+                continue
             strategy_id = str(proposal.get("strategy_id", "")).lower()
             if strategy_id not in allowed_strategies:
                 rejected.append(

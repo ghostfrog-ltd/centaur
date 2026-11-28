@@ -11,6 +11,7 @@ WRAPPER_TARGET="$WRAPPER_DIR/run_control_tick.sh"
 WRAPPER_LOG="$HOME/centaur_control_wrapper.log"
 RUNTIME_DIR="$WRAPPER_DIR/runtime"
 HEARTBEAT_INTERVAL_SECONDS="${CENTAUR_HEARTBEAT_INTERVAL_SECONDS:-10}"
+DISABLE_FILE="$PROJECT_ROOT/.runtime/control_heartbeat.disabled"
 
 mkdir -p "$LAUNCH_AGENTS_DIR"
 mkdir -p "$WRAPPER_DIR"
@@ -28,6 +29,7 @@ RUNTIME_DIR="$HOME/.centaur/runtime"
 HEARTBEAT_INTERVAL_SECONDS="${CENTAUR_HEARTBEAT_INTERVAL_SECONDS:-10}"
 PROJECT_LOG="$RUNTIME_DIR/control_tick.log"
 PROJECT_ENV_FILE="$PROJECT_ROOT/.env"
+DISABLE_FILE="$PROJECT_ROOT/.runtime/control_heartbeat.disabled"
 LOCK_DIR="/tmp/ghostfrog-centaur-control.lock"
 LOCK_PID_FILE="$LOCK_DIR/pid"
 WAIT_RETRIES=30
@@ -82,6 +84,11 @@ if [ ! -r "$PROJECT_ROOT/main.py" ]; then
   exit 1
 fi
 
+if [ -f "$DISABLE_FILE" ]; then
+  echo "[$(date)] Centaur heartbeat disabled by $DISABLE_FILE; scheduler ping acknowledged, no runtime work started." >> "$LOGFILE"
+  exit 0
+fi
+
 touch "$PROJECT_LOG" || {
   echo "[$(date)] ERROR: failed to open runtime log at $PROJECT_LOG" >> "$LOGFILE"
   exit 1
@@ -129,6 +136,13 @@ EOF
 chmod +x "$WRAPPER_TARGET"
 
 cp "$PLIST_SOURCE" "$PLIST_TARGET"
+
+if [ -f "$DISABLE_FILE" ]; then
+  launchctl bootout "gui/$(id -u)" "$PLIST_TARGET" >/dev/null 2>&1 || true
+  echo "Installed launch agent files, but heartbeat remains disabled by $DISABLE_FILE"
+  echo "No launchd service was bootstrapped or kickstarted."
+  exit 0
+fi
 
 launchctl bootout "gui/$(id -u)" "$PLIST_TARGET" >/dev/null 2>&1 || true
 launchctl bootstrap "gui/$(id -u)" "$PLIST_TARGET"

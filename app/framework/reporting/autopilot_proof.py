@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -249,6 +250,7 @@ class AutopilotProofRunner:
     def run(self) -> dict[str, Any]:
         ledger = _ProofLedger()
         config = self._config()
+        self._isolate_singleton_dirs(config)
         now = datetime.now().astimezone()
         context = TickContext(
             tick_id="autopilot-proof",
@@ -463,6 +465,24 @@ class AutopilotProofRunner:
         runner_result = autonomous_learning_module.run_autonomous_learning_cycle(context)
         if runner_result.get("status") != "ok":
             raise RuntimeError(str(runner_result.get("reason", "autonomous_learning_failed")))
+
+    def _isolate_singleton_dirs(self, config: Any) -> None:
+        """Keep the synthetic proof harness out of live research-cycle locks."""
+
+        research_dir = str(getattr(config, "research_cycle_singleton_dir", "") or "").strip()
+        if not research_dir:
+            research_dir = "/tmp/ghostfrog-centaur-autopilot-proof-research-cycle.lock"
+            setattr(config, "research_cycle_singleton_dir", research_dir)
+
+        variant_dir = str(
+            getattr(config, "variant_research_cycle_singleton_dir", "") or ""
+        ).strip()
+        if not variant_dir:
+            setattr(
+                config,
+                "variant_research_cycle_singleton_dir",
+                str(Path(research_dir).with_name("variant-research-cycle.lock")),
+            )
 
     def _check_broker_gate(self, context: TickContext) -> dict[str, Any]:
         proposal = {

@@ -4,6 +4,7 @@ from collections import Counter
 from datetime import datetime
 import json
 from pathlib import Path
+import sys
 from typing import Any
 
 from app.framework.runtime.settings import PROJECT_ROOT, RuntimeConfig, load_runtime_config
@@ -31,6 +32,23 @@ class ResearchCycleStatusReport:
         if reason:
             lines.append(f"reason={reason}")
         latest_heartbeat = report.get("latest_heartbeat", {}) or {}
+        launchd = report.get("launchd_scheduled_path", {}) or {}
+        if launchd:
+            lines.extend(
+                [
+                    f"launchd_label={launchd.get('label', '-')}",
+                    f"launchd_plist_path={launchd.get('plist_path', '-')}",
+                    "launchd_program_arguments="
+                    f"{' '.join(str(item) for item in list(launchd.get('program_arguments', []) or [])) or '-'}",
+                    f"launchd_working_directory={launchd.get('working_directory', '-')}",
+                    f"launchd_wrapper_path={launchd.get('wrapper_path', '-')}",
+                    f"launchd_wrapper_source={launchd.get('wrapper_source', '-')}",
+                    f"launchd_heartbeat_command={launchd.get('heartbeat_command', '-')}",
+                    f"launchd_runtime_log_path={launchd.get('runtime_log_path', '-')}",
+                    f"autonomous_learning_worker_command_template={launchd.get('autonomous_learning_worker_command_template', '-')}",
+                    f"research_god_cycle_worker_command_template={launchd.get('research_god_cycle_worker_command_template', '-')}",
+                ]
+            )
         if latest_heartbeat:
             lines.extend(
                 [
@@ -52,6 +70,18 @@ class ResearchCycleStatusReport:
                     f"research_cycle_parent_process_mode={latest_heartbeat.get('parent_process_mode', '-') or '-'}",
                     f"research_cycle_command_source={latest_heartbeat.get('command_source', '-') or '-'}",
                     f"research_cycle_id={latest_heartbeat.get('research_cycle_id', '-') or '-'}",
+                    f"scheduled_research_action_type={latest_heartbeat.get('scheduled_research_action_type', '-') or '-'}",
+                    f"scheduled_research_basic_cycle={latest_heartbeat.get('scheduled_research_basic_cycle', '-') or '-'}",
+                    f"scheduled_research_variant_cycle={latest_heartbeat.get('scheduled_research_variant_cycle', '-') or '-'}",
+                    f"scheduled_research_autopilot={latest_heartbeat.get('scheduled_research_autopilot', '-') or '-'}",
+                    f"scheduled_research_god_cycle={latest_heartbeat.get('scheduled_research_god_cycle', '-') or '-'}",
+                    f"scheduled_variant_evaluations_count={int(latest_heartbeat.get('scheduled_variant_evaluations_count', 0) or 0)}",
+                    f"scheduled_generated_candidates_count={int(latest_heartbeat.get('scheduled_generated_candidates_count', 0) or 0)}",
+                    f"scheduled_generated_candidates_replayed_count={int(latest_heartbeat.get('scheduled_generated_candidates_replayed_count', 0) or 0)}",
+                    f"scheduled_pending_variants_consumed_count={int(latest_heartbeat.get('scheduled_pending_variants_consumed_count', 0) or 0)}",
+                    f"scheduled_worker_skip_reason={latest_heartbeat.get('scheduled_worker_skip_reason', '-') or '-'}",
+                    "scheduled_pending_variant_queue_policy="
+                    "variant-research-cycle consumes pending persisted variants before new generated-idea work",
                     f"autonomous_learning_async={latest_heartbeat.get('autonomous_learning_async', '-') or '-'}",
                     f"autonomous_learning_worker_status={latest_heartbeat.get('autonomous_learning_worker_status', '-') or '-'}",
                     f"autonomous_learning_worker_process_status={latest_heartbeat.get('autonomous_learning_worker_process_status', '-') or '-'}",
@@ -92,6 +122,10 @@ class ResearchCycleStatusReport:
                     f"research_god_cycle_worker_pid={latest_heartbeat.get('research_god_cycle_worker_pid', '-') or '-'}",
                     f"research_god_cycle_worker_log_path={latest_heartbeat.get('research_god_cycle_worker_log_path', '-') or '-'}",
                     f"research_god_cycle_max_runtime_minutes={int(latest_heartbeat.get('research_god_cycle_max_runtime_minutes', 0) or 0)}",
+                    "research_god_cycle_enabled_for_autonomous="
+                    f"{latest_heartbeat.get('research_god_cycle_enabled_for_autonomous', '-') or '-'}",
+                    "research_god_cycle_enabled_reason="
+                    f"{latest_heartbeat.get('research_god_cycle_enabled_reason', '-') or '-'}",
                     f"research_god_cycle_stop_reason={latest_heartbeat.get('research_god_cycle_stop_reason', '-') or '-'}",
                     f"research_god_cycle_report_artifact_path={latest_heartbeat.get('research_god_cycle_report_artifact_path', '-') or '-'}",
                     f"research_god_cycle_report_artifact_path_reason={latest_heartbeat.get('research_god_cycle_report_artifact_path_reason', '-') or '-'}",
@@ -118,17 +152,59 @@ class ResearchCycleStatusReport:
                     f"latest_async_worker_pid={worker_status.get('pid', '-') or '-'}",
                     f"latest_async_worker_started_at={worker_status.get('started_at', '-') or '-'}",
                     f"latest_async_worker_completed_at={worker_status.get('completed_at', worker_status.get('errored_at', '-')) or '-'}",
+                    f"latest_async_worker_current_step={worker_status.get('current_step', '-') or '-'}",
+                    f"latest_async_worker_current_phase={worker_status.get('current_phase', '-') or '-'}",
+                    "latest_async_worker_elapsed_seconds="
+                    f"{float(worker_status.get('elapsed_seconds', 0.0) or 0.0):.3f}",
+                    "latest_async_worker_current_phase_elapsed_seconds="
+                    f"{float(worker_status.get('current_phase_elapsed_seconds', 0.0) or 0.0):.3f}",
+                    f"latest_async_worker_current_command={worker_status.get('current_command', '-') or '-'}",
+                    f"latest_async_worker_current_action={worker_status.get('current_action', '-') or '-'}",
+                    f"latest_async_worker_last_progress_at={worker_status.get('last_progress_at', '-') or '-'}",
+                    f"latest_async_worker_last_log_timestamp={worker_status.get('last_log_timestamp', '-') or '-'}",
+                    f"latest_async_worker_rows_processed={int(worker_status.get('rows_processed', 0) or 0)}",
+                    f"latest_async_worker_variants_processed={int(worker_status.get('variants_processed', 0) or 0)}",
+                    f"latest_async_worker_profiles_processed={int(worker_status.get('profiles_processed', 0) or 0)}",
+                    f"latest_async_worker_whole_worker_runtime_cap={worker_status.get('whole_worker_runtime_cap', '-') or '-'}",
+                    f"latest_async_worker_basic_research_cycle_budget={worker_status.get('basic_research_cycle_budget', '-') or '-'}",
+                    f"latest_async_worker_variant_research_budget={worker_status.get('variant_research_budget', '-') or '-'}",
+                    f"latest_async_worker_god_cycle_budget={worker_status.get('god_cycle_budget', '-') or '-'}",
                     f"latest_async_worker_log_path={worker_status.get('log_path', '-') or '-'}",
                     f"latest_async_worker_research_cycle_status={worker_status.get('research_cycle_status', '-') or '-'}",
                     f"latest_async_worker_research_cycle_status_reason={worker_status.get('research_cycle_status_reason', '-') or '-'}",
+                    f"latest_async_worker_scheduled_research_action_type={worker_status.get('scheduled_research_action_type', '-') or '-'}",
+                    f"latest_async_worker_scheduled_research_basic_cycle={worker_status.get('scheduled_research_basic_cycle', '-') or '-'}",
+                    f"latest_async_worker_scheduled_research_variant_cycle={worker_status.get('scheduled_research_variant_cycle', '-') or '-'}",
+                    f"latest_async_worker_scheduled_research_autopilot={worker_status.get('scheduled_research_autopilot', '-') or '-'}",
+                    f"latest_async_worker_scheduled_research_god_cycle={worker_status.get('scheduled_research_god_cycle', '-') or '-'}",
+                    f"latest_async_worker_variant_evaluations_count={int(worker_status.get('scheduled_variant_evaluations_count', 0) or 0)}",
+                    f"latest_async_worker_generated_candidates_count={int(worker_status.get('scheduled_generated_candidates_count', 0) or 0)}",
+                    f"latest_async_worker_generated_candidates_replayed_count={int(worker_status.get('scheduled_generated_candidates_replayed_count', 0) or 0)}",
+                    f"latest_async_worker_pending_variants_consumed_count={int(worker_status.get('scheduled_pending_variants_consumed_count', 0) or 0)}",
+                    f"latest_async_worker_skip_reason={worker_status.get('scheduled_worker_skip_reason', '-') or '-'}",
                     f"latest_async_worker_research_god_cycle_status={worker_status.get('research_god_cycle_status', '-') or '-'}",
                     f"latest_async_worker_research_god_cycle_not_run_reason={worker_status.get('research_god_cycle_not_run_reason', '-') or '-'}",
+                    "latest_async_worker_research_god_cycle_enabled_for_autonomous="
+                    f"{worker_status.get('research_god_cycle_enabled_for_autonomous', '-') or '-'}",
+                    "latest_async_worker_research_god_cycle_enabled_reason="
+                    f"{worker_status.get('research_god_cycle_enabled_reason', '-') or '-'}",
+                    "latest_async_worker_research_god_cycle_max_runtime_minutes="
+                    f"{int(worker_status.get('research_god_cycle_max_runtime_minutes', 0) or 0)}",
                     f"latest_async_worker_report_path={worker_status.get('latest_report_path', '-') or '-'}",
                     f"latest_async_worker_report_path_reason={worker_status.get('latest_report_path_reason', '-') or '-'}",
                     f"latest_async_worker_top_blocker={worker_status.get('top_blocker', '-') or '-'}",
                     "latest_async_worker_blockers="
                     f"{','.join(worker_status.get('blockers', []) or []) if isinstance(worker_status.get('blockers', []), list) else worker_status.get('blockers', '-') or '-'}",
                     f"latest_known_research_god_cycle_report_path={latest_known_report_path or '-'}",
+                ]
+            )
+        safe_mode = report.get("safe_autonomous_mode_proposal", {}) or {}
+        if safe_mode:
+            lines.extend(
+                [
+                    f"safe_autonomous_mode={safe_mode.get('summary', '-')}",
+                    f"safe_autonomous_mode_command={safe_mode.get('command', '-')}",
+                    f"safe_autonomous_mode_guards={safe_mode.get('guards', '-')}",
                 ]
             )
         latest_real_cycle = report.get("latest_real_cycle", {}) or {}
@@ -192,6 +268,8 @@ class ResearchCycleStatusReport:
             "latest_real_cycle": latest_real_cycle,
             "latest_heartbeat": latest_heartbeat,
             "latest_autonomous_learning_worker": latest_worker,
+            "launchd_scheduled_path": self._launchd_scheduled_path(),
+            "safe_autonomous_mode_proposal": self._safe_autonomous_mode_proposal(),
             **real_cycle_analysis,
         }
 
@@ -216,6 +294,7 @@ class ResearchCycleStatusReport:
         return {}
 
     def _normalize_heartbeat_autonomous_learning_summary(self, summary: dict[str, Any]) -> None:
+        self._backfill_scheduled_research_summary(summary)
         worker_status = str(summary.get("autonomous_learning_worker_status", "") or "")
         if not str(summary.get("autonomous_learning_worker_process_status", "") or "").strip():
             summary["autonomous_learning_worker_process_status"] = self._worker_process_status(
@@ -267,6 +346,12 @@ class ResearchCycleStatusReport:
                     ),
                 }
             )
+        if not str(summary.get("research_god_cycle_enabled_for_autonomous", "") or "").strip():
+            summary["research_god_cycle_enabled_for_autonomous"] = self._autonomous_god_cycle_enabled()
+        if not str(summary.get("research_god_cycle_enabled_reason", "") or "").strip():
+            summary["research_god_cycle_enabled_reason"] = self._autonomous_god_cycle_enabled_reason()
+        if int(summary.get("research_god_cycle_max_runtime_minutes", 0) or 0) <= 0:
+            summary["research_god_cycle_max_runtime_minutes"] = self._effective_god_cycle_runtime_minutes()
 
     def _latest_autonomous_learning_worker_status(self) -> dict[str, Any]:
         path = self._autonomous_learning_worker_status_path()
@@ -278,6 +363,11 @@ class ResearchCycleStatusReport:
             return {}
         if not isinstance(decoded, dict):
             return {}
+        lock_payload = self._read_worker_status_json(path.parent / "worker.lock.json")
+        if not decoded.get("command") and lock_payload.get("command"):
+            decoded["command"] = lock_payload.get("command")
+        if not decoded.get("current_command") and lock_payload.get("current_command"):
+            decoded["current_command"] = lock_payload.get("current_command")
         if not str(decoded.get("log_path", "") or "").strip():
             decoded["log_path"] = str(path.parent / "worker.log")
         if not str(decoded.get("latest_known_report_path", "") or "").strip():
@@ -285,11 +375,22 @@ class ResearchCycleStatusReport:
         self._normalize_autonomous_learning_worker_status(decoded)
         return decoded
 
+    def _read_worker_status_json(self, path: Path) -> dict[str, Any]:
+        if not path.exists():
+            return {}
+        try:
+            decoded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        return decoded if isinstance(decoded, dict) else {}
+
     def _normalize_autonomous_learning_worker_status(self, status: dict[str, Any]) -> None:
+        self._backfill_scheduled_research_summary(status)
         process_status = str(status.get("worker_process_status", "") or "").strip()
         if not process_status:
             process_status = self._worker_process_status(str(status.get("worker_status", "") or ""))
         status["worker_process_status"] = process_status
+        self._backfill_worker_phase(status)
 
         legacy_status = str(status.get("status", "") or "").strip()
         research_cycle_status = str(status.get("research_cycle_status", "") or "").strip()
@@ -366,6 +467,141 @@ class ResearchCycleStatusReport:
             status["blockers"] = ["blocked_before_god_cycle"]
         if not str(status.get("top_blocker", "") or "").strip() and status.get("blockers"):
             status["top_blocker"] = list(status.get("blockers", []) or ["-"])[0]
+        if not str(status.get("research_god_cycle_enabled_for_autonomous", "") or "").strip():
+            status["research_god_cycle_enabled_for_autonomous"] = self._autonomous_god_cycle_enabled()
+        if not str(status.get("research_god_cycle_enabled_reason", "") or "").strip():
+            status["research_god_cycle_enabled_reason"] = self._autonomous_god_cycle_enabled_reason()
+        if int(status.get("research_god_cycle_max_runtime_minutes", 0) or 0) <= 0:
+            status["research_god_cycle_max_runtime_minutes"] = self._effective_god_cycle_runtime_minutes()
+
+    def _backfill_worker_phase(self, status: dict[str, Any]) -> None:
+        process_status = str(status.get("worker_process_status", "") or "").strip()
+        if not str(status.get("current_step", "") or "").strip():
+            if process_status == "running":
+                status["current_step"] = "run_autonomous_learning_cycle"
+            elif process_status == "completed":
+                status["current_step"] = "completed"
+            elif process_status == "failed":
+                status["current_step"] = "failed"
+            else:
+                status["current_step"] = "-"
+        if not str(status.get("current_phase", "") or "").strip():
+            status["current_phase"] = str(status.get("current_step", "") or "-")
+        if not str(status.get("current_phase_started_at", "") or "").strip():
+            status["current_phase_started_at"] = str(status.get("started_at", "") or "")
+        if not str(status.get("current_action", "") or "").strip():
+            status["current_action"] = str(
+                status.get("worker_job_status_reason", "")
+                or status.get("latest_report_path_reason", "")
+                or status.get("status", "")
+                or "-"
+            )
+        if not str(status.get("current_command", "") or "").strip():
+            command = status.get("command", "")
+            if isinstance(command, list):
+                status["current_command"] = " ".join(str(part) for part in command)
+            else:
+                status["current_command"] = str(command or "-")
+        if float(status.get("elapsed_seconds", 0.0) or 0.0) <= 0.0:
+            status["elapsed_seconds"] = self._worker_elapsed_seconds(status)
+        if float(status.get("current_phase_elapsed_seconds", 0.0) or 0.0) <= 0.0:
+            status["current_phase_elapsed_seconds"] = self._phase_elapsed_seconds(status)
+        if not str(status.get("last_progress_at", "") or "").strip():
+            status["last_progress_at"] = str(
+                status.get("status_updated_at", "")
+                or status.get("last_log_timestamp", "")
+                or "-"
+            )
+        if not str(status.get("last_log_timestamp", "") or "").strip():
+            status["last_log_timestamp"] = self._path_mtime_iso(
+                Path(str(status.get("log_path", "") or ""))
+            )
+        for key, value in self._status_runtime_budget_summary().items():
+            if not str(status.get(key, "") or "").strip():
+                status[key] = value
+        status["rows_processed"] = int(status.get("rows_processed", 0) or 0)
+        status["variants_processed"] = int(status.get("variants_processed", 0) or 0)
+        status["profiles_processed"] = int(status.get("profiles_processed", 0) or 0)
+
+    def _backfill_scheduled_research_summary(self, row: dict[str, Any]) -> None:
+        skipped_reason = str(
+            row.get("research_cycle_skipped_reason", "")
+            or (
+                row.get("research_cycle_status_reason", "")
+                if str(row.get("research_cycle_status_reason", "") or "") != "-"
+                else ""
+            )
+            or row.get("worker_job_status_reason", "")
+            or row.get("reason", "")
+            or ""
+        )
+        if "variant research cycle is already running" in skipped_reason.lower():
+            skipped_reason = "variant_research_cycle_already_running"
+        research_completed = bool(row.get("research_cycle_completed")) or str(
+            row.get("research_cycle_status", "") or ""
+        ) == "completed"
+        research_started = bool(row.get("research_cycle_started")) or research_completed
+        variant_completed = bool(row.get("variant_research_cycle_completed"))
+        variant_overlap = skipped_reason == "variant_research_cycle_already_running"
+        god_status = self._normalized_god_cycle_status(
+            str(row.get("research_god_cycle_status", "") or "")
+        )
+        if god_status == "-":
+            god_status = "not_run"
+        if not str(row.get("scheduled_research_action_type", "") or "").strip():
+            if skipped_reason == "not_due_yet":
+                action = "not_due_yet"
+            elif skipped_reason == "variant_research_cycle_already_running":
+                action = "research_cycle_then_variant_research_overlap_skip"
+            elif str(row.get("autonomous_learning_worker_status", "") or "") == "started":
+                action = "heartbeat_spawned_autonomous_learning_worker"
+            elif str(row.get("autonomous_learning_worker_status", "") or "") == "already_running":
+                action = "heartbeat_skipped_autonomous_learning_worker_overlap"
+            elif research_completed and variant_completed and god_status not in {"", "-", "not_run"}:
+                action = "research_cycle_variant_research_god_cycle"
+            elif research_completed and variant_completed:
+                action = "research_cycle_variant_research"
+            elif research_started:
+                action = "research_cycle_only"
+            else:
+                action = str(row.get("status", "") or "not_started")
+            row["scheduled_research_action_type"] = action
+        row.setdefault(
+            "scheduled_research_basic_cycle",
+            "completed" if research_completed else ("started" if research_started else "not_run"),
+        )
+        row.setdefault(
+            "scheduled_research_variant_cycle",
+            "skipped_overlap" if variant_overlap else ("completed" if variant_completed else "not_run"),
+        )
+        row.setdefault(
+            "scheduled_research_god_cycle",
+            god_status or "not_run",
+        )
+        row.setdefault(
+            "scheduled_research_autopilot",
+            "via_research_god_cycle"
+            if str(row.get("scheduled_research_god_cycle", "") or "") in {"completed", "running", "blocked", "failed"}
+            else "not_run",
+        )
+        row.setdefault("scheduled_variant_evaluations_count", 0)
+        row.setdefault("scheduled_generated_candidates_count", 0)
+        row.setdefault("scheduled_generated_candidates_replayed_count", 0)
+        row.setdefault("scheduled_pending_variants_consumed_count", 0)
+        if not str(row.get("scheduled_worker_skip_reason", "") or "").strip():
+            row["scheduled_worker_skip_reason"] = skipped_reason if "already_running" in skipped_reason or "overlap" in skipped_reason else ""
+        if (
+            str(row.get("scheduled_worker_skip_reason", "") or "")
+            == "variant_research_cycle_already_running"
+            and str(row.get("research_god_cycle_status", "") or "") in {"", "-", "not_run", "skipped"}
+            and str(row.get("research_god_cycle_not_run_reason", "") or "") in {
+                "",
+                "-",
+                "research_god_cycle_not_started",
+                "research_god_cycle_not_run",
+            }
+        ):
+            row["research_god_cycle_not_run_reason"] = "variant_research_cycle_overlap_before_god_cycle"
 
     def _worker_process_status(self, worker_status: str) -> str:
         normalized = str(worker_status or "").strip().lower()
@@ -430,6 +666,65 @@ class ResearchCycleStatusReport:
             return "research_god_cycle_failed_before_report"
         return "research_god_cycle_report_not_found"
 
+    def _worker_elapsed_seconds(self, status: dict[str, Any]) -> float:
+        started_at = str(status.get("started_at", "") or "").strip()
+        if not started_at:
+            return 0.0
+        try:
+            started = datetime.fromisoformat(started_at)
+        except ValueError:
+            return 0.0
+        completed_at = str(
+            status.get("completed_at", "") or status.get("errored_at", "") or ""
+        ).strip()
+        if completed_at:
+            try:
+                now = datetime.fromisoformat(completed_at)
+            except ValueError:
+                now = datetime.now().astimezone()
+        else:
+            now = datetime.now().astimezone()
+        return round(max(0.0, (now - started).total_seconds()), 3)
+
+    def _phase_elapsed_seconds(self, status: dict[str, Any]) -> float:
+        phase_started_at = str(
+            status.get("current_phase_started_at", "") or status.get("started_at", "") or ""
+        ).strip()
+        if not phase_started_at:
+            return 0.0
+        try:
+            started = datetime.fromisoformat(phase_started_at)
+        except ValueError:
+            return 0.0
+        ended_at = str(
+            status.get("completed_at", "") or status.get("errored_at", "") or ""
+        ).strip()
+        if ended_at:
+            try:
+                ended = datetime.fromisoformat(ended_at)
+            except ValueError:
+                ended = datetime.now().astimezone()
+        else:
+            ended = datetime.now().astimezone()
+        return round(max(0.0, (ended - started).total_seconds()), 3)
+
+    def _path_mtime_iso(self, path: Path) -> str:
+        try:
+            return datetime.fromtimestamp(path.stat().st_mtime).astimezone().isoformat()
+        except OSError:
+            return "-"
+
+    def _status_runtime_budget_summary(self) -> dict[str, str]:
+        forced_seconds = int(
+            getattr(self.config, "forced_one_shot_research_max_runtime_seconds", 0) or 0
+        )
+        return {
+            "whole_worker_runtime_cap": "none",
+            "basic_research_cycle_budget": "none",
+            "variant_research_budget": f"{forced_seconds}s" if forced_seconds > 0 else "none",
+            "god_cycle_budget": f"{self._effective_god_cycle_runtime_minutes()}m",
+        }
+
     def _autonomous_learning_worker_status_path(self) -> Path:
         configured = str(
             getattr(self.config, "autonomous_learning_worker_status_path", "") or ""
@@ -437,6 +732,87 @@ class ResearchCycleStatusReport:
         if configured:
             return Path(configured)
         return PROJECT_ROOT / ".runtime" / "autonomous_learning_worker" / "latest_status.json"
+
+    def _launchd_scheduled_path(self) -> dict[str, Any]:
+        home = Path.home()
+        wrapper_path = home / ".centaur" / "run_control_tick.sh"
+        plist_path = home / "Library" / "LaunchAgents" / "com.ghostfrog.centaur.control.plist"
+        runtime_log_path = home / ".centaur" / "runtime" / "control_tick.log"
+        preferred_python = PROJECT_ROOT / ".venv-mac" / "bin" / "python"
+        python_display = str(preferred_python if preferred_python.exists() else sys.executable)
+        return {
+            "label": "com.ghostfrog.centaur.control",
+            "plist_path": str(plist_path),
+            "program_arguments": [str(wrapper_path)],
+            "working_directory": str(PROJECT_ROOT),
+            "wrapper_path": str(wrapper_path),
+            "wrapper_source": str(PROJECT_ROOT / "scripts" / "install_launch_agent.sh"),
+            "heartbeat_command": (
+                f"{python_display} {PROJECT_ROOT / 'main.py'} "
+                "--heartbeat-service --interval-seconds ${CENTAUR_HEARTBEAT_INTERVAL_SECONDS:-10}"
+            ),
+            "runtime_log_path": str(runtime_log_path),
+            "autonomous_learning_worker_command_template": (
+                f"{python_display} -m app.framework.runtime.autonomous_learning_worker "
+                f"--lock-path {PROJECT_ROOT / '.runtime' / 'autonomous_learning_worker' / 'worker.lock.json'} "
+                f"--status-path {PROJECT_ROOT / '.runtime' / 'autonomous_learning_worker' / 'latest_status.json'} "
+                "--parent-tick-id <heartbeat_tick_id> --cycle-origin launchd_scheduled"
+            ),
+            "research_god_cycle_worker_command_template": (
+                f"{python_display} -m app.framework.runtime.research_god_cycle_worker "
+                "--max-steps <bounded> --max-runtime-minutes <bounded> "
+                "--idea-batch-size <bounded> --max-generated-ideas <bounded>"
+            ),
+        }
+
+    def _safe_autonomous_mode_proposal(self) -> dict[str, str]:
+        runtime_minutes = max(1, self._effective_god_cycle_runtime_minutes())
+        return {
+            "summary": (
+                "research-only once per hour; consume pending variants before generated ideas; "
+                "avoid overlap; write operator report; no paper/live/alerts/promotion changes"
+            ),
+            "command": (
+                ".venv-mac/bin/python main.py --research-god-cycle "
+                "--max-steps 50 "
+                f"--max-runtime-minutes {runtime_minutes} "
+                "--no-notify"
+            ),
+            "guards": (
+                "RESEARCH_CYCLE_MIN_INTERVAL_MINUTES>=60, variant/god worker pid locks, "
+                "paper_trading_allowed=no, live_trading_allowed=no, manual promotion unchanged"
+            ),
+        }
+
+    def _effective_god_cycle_runtime_minutes(self) -> int:
+        configured = int(getattr(self.config, "research_god_cycle_max_runtime_minutes", 0) or 0)
+        if configured > 0:
+            return configured
+        forced_seconds = int(getattr(self.config, "forced_one_shot_research_max_runtime_seconds", 0) or 0)
+        if forced_seconds > 0:
+            return max(1, forced_seconds // 60)
+        return 30
+
+    def _autonomous_god_cycle_enabled(self) -> str:
+        if not bool(getattr(self.config, "research_god_cycle_enabled", True)):
+            return "no"
+        database_url = str(getattr(self.config, "database_url", "") or "").strip()
+        backend = str(getattr(self.config, "operations_db_backend_preference", "") or "").strip()
+        if database_url and backend == "postgres":
+            return "yes"
+        return "no"
+
+    def _autonomous_god_cycle_enabled_reason(self) -> str:
+        if not bool(getattr(self.config, "research_god_cycle_enabled", True)):
+            return "research_god_cycle_disabled_by_config"
+        if self._autonomous_god_cycle_enabled() == "yes":
+            configured = int(getattr(self.config, "research_god_cycle_max_runtime_minutes", 0) or 0)
+            return (
+                "enabled_from_research_god_cycle_max_runtime_minutes"
+                if configured > 0
+                else "enabled_with_default_runtime"
+            )
+        return "postgres_operations_store_required_for_automatic_god_cycle"
 
     def _latest_known_research_god_cycle_report_path(self) -> str:
         report_dir = PROJECT_ROOT / "storage" / "reports" / "research_god_cycle"

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 import unittest
 
+import main as main_module
 from app.framework.runtime.models import TickContext
 from app.framework.strategies.base import StrategyProfile
 from app.framework.strategies.registry import evaluate_strategies
@@ -16,6 +17,8 @@ from app.framework.reporting.variant_research_cycle import (
 from app.framework.reporting.strategy_variant_research import StrategyVariantResearchService
 from app.framework.runtime.settings import load_runtime_config
 from app.heartbeat import support as support_module
+
+_ = main_module
 
 
 class _FakeAdapter:
@@ -117,6 +120,29 @@ class _Ledger:
 
     def summarize_historical_bar_coverage(self, **_kwargs):
         return []
+
+
+def _generated_snapback_variant(variant_id: str) -> dict[str, object]:
+    return {
+        "variant_id": variant_id,
+        "base_strategy_id": "mean_reversion.snapback",
+        "profile_id": "snapback_generated_equity_6ac8a2d355",
+        "timeframe": "1Hour",
+        "enabled": True,
+        "params_json": {
+            "__research_candidate_metadata__": {
+                "source_profile_id": "snapback",
+                "label": "Generated Snapback Equity",
+            },
+            "holding_window_minutes": 60,
+            "stop_loss_pct": 0.01,
+            "target_multiple": 2.0,
+            "max_movement_pct": -0.98,
+            "min_discovery_score": 1.0,
+            "min_trade_count": 1,
+            "min_signal_score": 0.5,
+        },
+    }
 
 
 class _ResearchService:
@@ -470,6 +496,132 @@ class VariantEnabledPaperTradingTests(unittest.TestCase):
         finally:
             support_module.evaluate_strategies.__globals__["build_strategy_registry"] = original_registry
 
+    def test_enabled_generated_paper_variant_emits_exact_identity_signal(self) -> None:
+        variant_id = "mean_reversion.snapback:snapback_generated_equity_6ac8a2d355:1Hour:7bb2d5e1c655"
+        batch = evaluate_strategies(
+            tick_id="tick-1",
+            candidates=[
+                {
+                    "source": "alpaca_equity_data",
+                    "symbol": "AAPL",
+                    "asset_class": "equity",
+                    "canonical_instrument_id": "AAPL-US-EQUITY",
+                    "close_price": 100.0,
+                    "movement_pct": -1.2,
+                    "discovery_score": 5.0,
+                    "trade_count": 100,
+                    "volume": 10_000,
+                }
+            ],
+            config=load_runtime_config(),
+            usage_ledger=_Ledger(definitions=[_generated_snapback_variant(variant_id)]),
+            market_context={"execution_lane": "paper"},
+        )
+
+        exact_signals = [
+            signal for signal in batch.signals if signal.variant_id == variant_id
+        ]
+        self.assertEqual(len(exact_signals), 1)
+        signal = exact_signals[0]
+        self.assertEqual(signal.strategy_id, "mean_reversion.snapback")
+        self.assertEqual(signal.profile_id, "snapback_generated_equity_6ac8a2d355")
+        self.assertEqual(signal.holding_window_minutes, 60)
+        payload = signal.as_dict(tick_id="tick-1")
+        self.assertEqual(payload["timeframe"], "1Hour")
+        self.assertEqual(payload["variant_id"], variant_id)
+
+    def test_enabled_generated_paper_variant_reports_evaluated_but_no_signal(self) -> None:
+        variant_id = "mean_reversion.snapback:snapback_generated_equity_6ac8a2d355:1Hour:7bb2d5e1c655"
+        batch = evaluate_strategies(
+            tick_id="tick-1",
+            candidates=[
+                {
+                    "source": "alpaca_equity_data",
+                    "symbol": "AAPL",
+                    "asset_class": "equity",
+                    "canonical_instrument_id": "AAPL-US-EQUITY",
+                    "close_price": 100.0,
+                    "movement_pct": -0.2,
+                    "discovery_score": 5.0,
+                    "trade_count": 100,
+                    "volume": 10_000,
+                }
+            ],
+            config=load_runtime_config(),
+            usage_ledger=_Ledger(definitions=[_generated_snapback_variant(variant_id)]),
+            market_context={"execution_lane": "paper"},
+        )
+
+        diagnostics = batch.rejection_summary.get("profile_evaluations", [])
+        exact = [
+            item
+            for item in diagnostics
+            if item.get("variant_id") == variant_id
+        ]
+        self.assertEqual(len(exact), 1)
+        self.assertEqual(exact[0]["profile_id"], "snapback_generated_equity_6ac8a2d355")
+        self.assertEqual(exact[0]["profile_source"], "enabled_generated_variant")
+        self.assertEqual(exact[0]["candidates_evaluated"], 1)
+        self.assertEqual(exact[0]["signals_emitted"], 0)
+        self.assertEqual(
+            exact[0]["top_rejection_reasons"][0]["reason"],
+            "movement_above_snapback_max",
+        )
+
+    def test_enabled_generated_paper_variant_reports_crypto_only_runtime_batch(self) -> None:
+        variant_id = "mean_reversion.snapback:snapback_generated_equity_6ac8a2d355:1Hour:7bb2d5e1c655"
+        batch = evaluate_strategies(
+            tick_id="tick-1",
+            candidates=[
+                {
+                    "source": "alpaca_crypto_data",
+                    "symbol": "BTC/USD",
+                    "asset_class": "crypto",
+                    "canonical_instrument_id": "BTC-USD-CRYPTO",
+                    "close_price": 100.0,
+                    "movement_pct": -1.2,
+                    "discovery_score": 5.0,
+                    "trade_count": 100,
+                    "volume": 10_000,
+                },
+                {
+                    "source": "alpaca_crypto_data",
+                    "symbol": "ETH/USD",
+                    "asset_class": "crypto",
+                    "canonical_instrument_id": "ETH-USD-CRYPTO",
+                    "close_price": 50.0,
+                    "movement_pct": -0.8,
+                    "discovery_score": 5.0,
+                    "trade_count": 100,
+                    "volume": 10_000,
+                },
+            ],
+            config=load_runtime_config(),
+            usage_ledger=_Ledger(definitions=[_generated_snapback_variant(variant_id)]),
+            market_context={
+                "execution_lane": "paper",
+                "market_gate": {
+                    "reason": "crypto_only_window",
+                    "equity_scan_ready": False,
+                    "crypto_scan_ready": True,
+                },
+            },
+        )
+
+        diagnostics = batch.rejection_summary.get("profile_evaluations", [])
+        exact = [item for item in diagnostics if item.get("variant_id") == variant_id]
+        self.assertEqual(len(exact), 1)
+        self.assertEqual(exact[0]["asset_classes"], ["equity"])
+        self.assertEqual(exact[0]["runtime_candidate_asset_classes"], {"crypto": 2})
+        self.assertEqual(exact[0]["market_window"]["reason"], "crypto_only_window")
+        self.assertFalse(exact[0]["market_window"]["equity_ready"])
+        self.assertTrue(exact[0]["market_window"]["crypto_ready"])
+        self.assertEqual(exact[0]["signals_emitted"], 0)
+        self.assertEqual(
+            exact[0]["top_rejection_reasons"][0]["reason"],
+            "asset_class_not_allowed",
+        )
+
     def test_paper_signal_does_not_use_family_level_variant_override(self) -> None:
         captured_profiles = []
         profile = StrategyProfile(
@@ -527,6 +679,31 @@ class VariantEnabledPaperTradingTests(unittest.TestCase):
 
 
 class VariantResearchCycleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._lock_temp_dir = TemporaryDirectory()
+        self.variant_research_cycle_singleton_dir = str(
+            Path(self._lock_temp_dir.name) / "variant-research-cycle.lock"
+        )
+
+    def tearDown(self) -> None:
+        self._lock_temp_dir.cleanup()
+
+    def _config(self):
+        return SimpleNamespace(
+            variant_research_cycle_singleton_dir=self.variant_research_cycle_singleton_dir
+        )
+
+    def _runtime_config(self):
+        config = load_runtime_config()
+
+        class _ConfigProxy:
+            variant_research_cycle_singleton_dir = self.variant_research_cycle_singleton_dir
+
+            def __getattr__(self, name):
+                return getattr(config, name)
+
+        return _ConfigProxy()
+
     def test_research_can_promote_better_disabled_variant(self) -> None:
         ledger = _Ledger(
             definitions=[
@@ -582,7 +759,7 @@ class VariantResearchCycleTests(unittest.TestCase):
         )
 
         runner = VariantResearchCycleRunner(
-            config=SimpleNamespace(),
+            config=self._config(),
             usage_ledger=ledger,
             research_service=_ResearchService(),
         )
@@ -642,7 +819,7 @@ class VariantResearchCycleTests(unittest.TestCase):
 
         service = _TrackingResearchService()
         runner = VariantResearchCycleRunner(
-            config=SimpleNamespace(),
+            config=self._config(),
             usage_ledger=ledger,
             research_service=service,
         )
@@ -681,7 +858,7 @@ class VariantResearchCycleTests(unittest.TestCase):
                 }
             ],
         )
-        config = load_runtime_config()
+        config = self._runtime_config()
         service = StrategyVariantResearchService(
             config=config,
             usage_ledger=ledger,
@@ -730,7 +907,7 @@ class VariantResearchCycleTests(unittest.TestCase):
                 }
             ],
         )
-        config = load_runtime_config()
+        config = self._runtime_config()
         service = StrategyVariantResearchService(
             config=config,
             usage_ledger=ledger,
@@ -800,7 +977,7 @@ class VariantResearchCycleTests(unittest.TestCase):
             ],
         )
         runner = VariantResearchCycleRunner(
-            config=SimpleNamespace(),
+            config=self._config(),
             usage_ledger=ledger,
             research_service=_ResearchService(),
         )
@@ -878,12 +1055,12 @@ class VariantResearchCycleTests(unittest.TestCase):
             ],
         )
         service = StrategyVariantResearchService(
-            config=load_runtime_config(),
+            config=self._runtime_config(),
             usage_ledger=ledger,
         )
         service.run_research = lambda **_kwargs: {"variants_evaluated": 2}  # type: ignore[method-assign]
         runner = VariantResearchCycleRunner(
-            config=load_runtime_config(),
+            config=self._runtime_config(),
             usage_ledger=ledger,
             research_service=service,
         )
@@ -950,7 +1127,7 @@ class VariantResearchCycleTests(unittest.TestCase):
                 },
             ],
         )
-        config = load_runtime_config()
+        config = self._runtime_config()
         service = StrategyVariantResearchService(
             config=config,
             usage_ledger=ledger,
@@ -1018,7 +1195,7 @@ class VariantResearchCycleTests(unittest.TestCase):
                 },
             ],
         )
-        config = load_runtime_config()
+        config = self._runtime_config()
         service = StrategyVariantResearchService(
             config=config,
             usage_ledger=ledger,
@@ -1053,7 +1230,7 @@ class VariantResearchCycleTests(unittest.TestCase):
             evaluations=[],
         )
         runner = VariantResearchCycleRunner(
-            config=SimpleNamespace(),
+            config=self._config(),
             usage_ledger=ledger,
             research_service=_ResearchService(),
         )
@@ -1077,7 +1254,89 @@ class VariantResearchCycleTests(unittest.TestCase):
         self.assertIn("best_failed_variant_failure_reasons=", rendered)
         self.assertIn("next_variants_selected_or_created=", rendered)
         self.assertIn("next_automatic_research_action=", rendered)
+        self.assertIn("pending_variants_found=", rendered)
+        self.assertIn("pending_variants_selected=", rendered)
+        self.assertIn("pending_variants_queued_for_this_run=", rendered)
+        self.assertIn("pending_variants_selected_for_this_run=", rendered)
+        self.assertIn("pending_variants_skipped=", rendered)
+        self.assertIn("pending_variants_queued_but_not_evaluated=", rendered)
+        self.assertIn("pending_variants_remaining_after_run=", rendered)
+        self.assertIn("estimated_remaining_pending_count=", rendered)
+        self.assertIn("variants_evaluated_this_run=", rendered)
+        self.assertIn("variants_marked_evaluated_this_run=", rendered)
+        self.assertIn("pending_variants_marked_evaluated_this_run=", rendered)
+        self.assertIn("pending_variant_blocker=", rendered)
+        self.assertIn("pending_operator_hint=", rendered)
         self.assertIn("paper_execution_has_enabled_exact_variant_available=", rendered)
+
+    def test_pending_remaining_after_run_ignores_terminal_definition_status(self) -> None:
+        ledger = _Ledger(
+            definitions=[
+                {
+                    "variant_id": "generated.mean_reversion.snapback.snapback_generated_equity_78b30e3303.1Hour.v1",
+                    "base_strategy_id": "mean_reversion.snapback",
+                    "profile_id": "snapback_generated_equity_78b30e3303",
+                    "timeframe": "1Hour",
+                    "params_json": {},
+                    "enabled": False,
+                    "evaluation_status": "evaluated",
+                    "latest_evaluation_at": datetime.now().astimezone(),
+                },
+                {
+                    "variant_id": "pending-child",
+                    "base_strategy_id": "mean_reversion.snapback",
+                    "profile_id": "snapback_generated_equity_78b30e3303",
+                    "timeframe": "1Hour",
+                    "params_json": {},
+                    "enabled": False,
+                    "evaluation_status": "pending",
+                    "latest_evaluation_at": None,
+                },
+            ],
+            evaluations=[],
+        )
+        runner = VariantResearchCycleRunner(
+            config=self._config(),
+            usage_ledger=ledger,
+            research_service=_ResearchService(),
+        )
+
+        summary = runner._evaluate_identity(
+            identity={
+                "base_strategy_id": "mean_reversion.snapback",
+                "profile_id": "snapback_generated_equity_78b30e3303",
+                "timeframe": "1Hour",
+            },
+            research={
+                "variant_selection_diagnostics": {
+                    "pending_variants_found": [
+                        {"variant_id": "pending-child", "selection_reason": "persisted_variant_pending_evaluation"}
+                    ],
+                    "pending_variants_queued_for_this_run": [
+                        {"variant_id": "pending-child", "selection_reason": "persisted_variant_queued_for_this_run"}
+                    ],
+                    "pending_variants_selected_for_this_run": [],
+                    "pending_variants_skipped": [
+                        {"variant_id": "pending-child", "skip_reason": "runtime_budget_exhausted"}
+                    ],
+                    "pending_variants_queued_but_not_evaluated": [
+                        {"variant_id": "pending-child", "skip_reason": "runtime_budget_exhausted"}
+                    ],
+                    "variants_marked_evaluated_this_run": [],
+                    "pending_variants_marked_evaluated_this_run": [],
+                },
+                "evaluated_variant_results": [],
+                "variants_evaluated": 0,
+            },
+        )
+
+        self.assertEqual(
+            [item["variant_id"] for item in summary["pending_variants_remaining_after_run"]],
+            ["pending-child"],
+        )
+        self.assertEqual(summary["estimated_remaining_pending_count"], 1)
+        self.assertIn("--max-runtime-seconds 900 --max-variants 5", summary["pending_operator_hint"])
+        self.assertIn("--base-strategy mean_reversion.snapback", summary["pending_operator_hint"])
 
     def test_variant_cycle_skips_when_another_process_holds_lock(self) -> None:
         with TemporaryDirectory() as temp_dir:

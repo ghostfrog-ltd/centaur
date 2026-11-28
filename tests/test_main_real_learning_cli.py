@@ -434,6 +434,136 @@ class MainRealLearningCliTests(unittest.TestCase):
         self.assertEqual(report["strategy_evidence_stuck"], "yes")
         self.assertIn("running normally and the next research cycle is not overdue", report["why_no_trades_happening"])
 
+    def test_operator_summary_separates_paper_research_gap_and_runtime_blocker(self) -> None:
+        import app.framework.reporting.operator_summary as operator_summary_module
+        import app.framework.reporting.paper_candidate_decision_report as paper_decision_module
+
+        original_status = operator_summary_module.SelfImprovementStatusReport
+        original_decision = paper_decision_module.PaperCandidateDecisionReport
+        now = datetime.now().astimezone()
+        latest_cycle = now - timedelta(minutes=30)
+        latest_tick = now - timedelta(seconds=30)
+
+        class _StatusReport:
+            def __init__(self, **_kwargs) -> None:
+                pass
+
+            def build_report(self) -> dict[str, object]:
+                return {
+                    "status": "ok",
+                    "self_improvement_status": "stuck",
+                    "learning": {
+                        "latest_persisted_cycle_time": latest_cycle.isoformat(),
+                        "latest_persisted_cycle_origin": "launchd_scheduled",
+                        "real_research_cycles_in_lookback": 5,
+                    },
+                    "evidence_quality": {"evidence_quality_status": "flat"},
+                    "freshness_diagnostics": {
+                        "fresh_historical_bars_detected": "no",
+                        "provider_error_count": 0,
+                    },
+                    "stuck_analysis": {
+                        "system_stuck": False,
+                        "strategy_evidence_stuck": True,
+                        "replay_window_advancing": "no",
+                        "dominant_blocker": "win_rate_below_threshold",
+                    },
+                    "closest_to_promotion": [],
+                    "promotion_candidates": {
+                        "best_positive_edge_research_candidate": {
+                            "strategy_id": "momentum.volatility_breakout",
+                            "profile_id": "volatility_breakout",
+                            "best_checkpoint": "1Hour",
+                            "current_net_return": "+62.98%",
+                            "current_win_rate": "+25.37%",
+                            "promotion_score_gap": "35% away",
+                            "promotion_warning": "win_rate_below_gate",
+                        },
+                        "closest_candidate_by_promotion_score_gap": {
+                            "strategy_id": "momentum.volatility_breakout",
+                            "profile_id": "volatility_breakout",
+                            "best_checkpoint": "1Hour",
+                            "promotion_score_gap": "35% away",
+                            "promotion_warning": "win_rate_below_gate",
+                        },
+                    },
+                }
+
+        class _PaperDecisionReport:
+            def __init__(self, **_kwargs) -> None:
+                pass
+
+            def build_report(self) -> dict[str, object]:
+                return {
+                    "strategy_id": "mean_reversion.snapback",
+                    "profile_id": "snapback_generated_equity_6ac8a2d355",
+                    "timeframe": "1Hour",
+                    "current_paper_candidate": "variant-6ac8a2d355",
+                    "paper_trading_allowed": "yes",
+                    "paper_candidate_status": "approved",
+                    "enabled_exact_variant_id": "variant-6ac8a2d355",
+                    "paper_runtime_uses_candidate_contract": "yes",
+                    "paper_block_reason": "monitor_exact_paper_candidate",
+                }
+
+        class _Ledger:
+            def get_latest_tick_run(self) -> dict[str, object]:
+                return {
+                    "started_at": latest_tick.isoformat(),
+                    "state_snapshot_json": {
+                        "market_gate": {"reason": "crypto_only_window"},
+                        "raw_signals": {"signals_generated": 4},
+                        "shadow_trade_proposals": {"proposals_created": 0},
+                        "risk_cfo": {"reason": "no_shadow_proposals"},
+                        "execution": {"orders_submitted": 0},
+                    },
+                }
+
+        operator_summary_module.SelfImprovementStatusReport = _StatusReport
+        paper_decision_module.PaperCandidateDecisionReport = _PaperDecisionReport
+        try:
+            summary = operator_summary_module.OperatorSummaryReport(
+                config=SimpleNamespace(
+                    research_cycle_min_interval_minutes=60,
+                    control_tick_interval_seconds=60,
+                ),
+                usage_ledger=_Ledger(),
+            )
+            summary._crypto_pullback_forward_validation_watch = lambda: {
+                "status": "ok",
+                "branch_count_under_forward_watch": 4,
+                "newest_freeze_timestamp": "2026-06-21T20:49:42+00:00",
+                "new_forward_decisions_since_freeze": 3,
+                "best_forward_verdict": "degrading",
+                "any_branch_confirming": "no",
+                "any_branch_degrading": "yes",
+                "any_branch_failed": "no",
+                "paper_approval_reminder": "no_branch_paper_approved; monitoring_only",
+            }
+            report = summary.build_report()
+            slack = summary.render_slack()
+        finally:
+            operator_summary_module.SelfImprovementStatusReport = original_status
+            paper_decision_module.PaperCandidateDecisionReport = original_decision
+
+        self.assertEqual(
+            report["current_paper_armed_candidate"]["paper_trading_allowed"],
+            "yes",
+        )
+        self.assertEqual(report["runtime_order_blocker"]["primary_stage"], "no_shadow_proposals")
+        self.assertEqual(
+            report["crypto_pullback_forward_validation_watch"]["branch_count_under_forward_watch"],
+            4,
+        )
+        self.assertIn("*Runtime order blocker:* stage=no_shadow_proposals", slack)
+        self.assertIn("*Crypto pullback forward watch:* branches=4", slack)
+        self.assertIn("best_verdict=degrading", slack)
+        self.assertIn("no_branch_paper_approved; monitoring_only", slack)
+        self.assertIn("Best positive-edge research", slack)
+        self.assertIn("promotion_score_gap=35% away", slack)
+        self.assertNotIn("Closest to promotion", slack)
+        self.assertNotIn(" distance=", slack)
+
 
 if __name__ == "__main__":
     unittest.main()

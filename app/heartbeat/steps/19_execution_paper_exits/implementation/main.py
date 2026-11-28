@@ -344,6 +344,7 @@ def run_implementation(context: TickContext) -> PipelineResult:
                     ),
                     "exit_reason": exit_request["exit_reason"],
                     "exit_quality_audit": exit_request.get("exit_quality_audit"),
+                    "exit_trigger_evidence": exit_request.get("exit_trigger_evidence"),
                     "linked_order_id": exit_request.get("linked_order_id", ""),
                     "unmanaged_flatten": exit_request.get("unmanaged_flatten", False),
                     "refreshed_exit_order_id": exit_request.get(

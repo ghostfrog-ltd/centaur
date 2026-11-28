@@ -617,6 +617,70 @@ class SelfImprovementStatusReportTests(unittest.TestCase):
         self.assertIn("no_real_evidence_yet", ranked[1]["failed_gates"])
         self.assertEqual(ranked[1]["action"], "collect_real_replay_evidence")
 
+    def test_exhausted_negative_edge_candidate_is_warned_not_closest(self) -> None:
+        rows = [
+            _cycle(
+                started_at=self.now,
+                cycle_origin="launchd_scheduled",
+                decisions=[
+                    _decision(
+                        "momentum.balanced",
+                        "balanced",
+                        net_return=-0.925692,
+                        win_rate=0.156757,
+                        proposals_created=243,
+                        blockers=["negative_replay_edge", "win_rate_below_threshold"],
+                        timeframe="1Hour",
+                    ),
+                    _decision(
+                        "momentum.volatility_breakout",
+                        "volatility_breakout",
+                        net_return=0.629787,
+                        win_rate=0.253656,
+                        proposals_created=243,
+                        blockers=["win_rate_below_threshold"],
+                        timeframe="1Hour",
+                    ),
+                ],
+            )
+        ]
+        promotions = [
+            {
+                "strategy_id": "momentum.balanced",
+                "profile_id": "balanced",
+                "stage": "exhausted",
+            },
+            {
+                "strategy_id": "momentum.volatility_breakout",
+                "profile_id": "volatility_breakout",
+                "stage": "active_research",
+            },
+        ]
+
+        report = SelfImprovementStatusReport(
+            config=self.config,
+            usage_ledger=_Ledger(rows, promotions=promotions),
+        ).build_report()
+
+        sections = report["promotion_candidates"]
+        closest = sections["closest_candidate_by_promotion_score_gap"]
+        best_positive = sections["best_positive_edge_research_candidate"]
+        warnings = sections["excluded_exhausted_or_negative_edge_candidates"]
+
+        self.assertEqual(closest["strategy_id"], "momentum.volatility_breakout")
+        self.assertEqual(best_positive["strategy_id"], "momentum.volatility_breakout")
+        self.assertNotEqual(closest["strategy_id"], "momentum.balanced")
+        self.assertTrue(
+            any(
+                item["strategy_id"] == "momentum.balanced"
+                and "exhausted_candidate_not_promotion_ready" in item["warning"]
+                and "negative_replay_edge" in item["warning"]
+                for item in warnings
+            )
+        )
+        self.assertIn("away", closest["promotion_score_gap"])
+        self.assertIn("promotion_readiness_score", closest)
+
     def test_report_uses_only_real_allowed_origins_and_excludes_synthetic(self) -> None:
         rows = [
             _cycle(

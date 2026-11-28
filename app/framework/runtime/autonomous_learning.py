@@ -41,6 +41,12 @@ def run_autonomous_learning_cycle(context: Any) -> dict[str, Any]:
     """
 
     diagnostics = _base_diagnostics(context=context)
+    _update_autonomous_worker_progress(
+        context=context,
+        phase_name="initialise",
+        action="checking_research_cycle_configuration",
+        current_command="run_autonomous_learning_cycle(context)",
+    )
     diagnostics["autonomous_learning_called"] = True
     diagnostics["research_cycle_enabled"] = bool(
         getattr(context.config, "research_cycle_enabled", False)
@@ -65,8 +71,15 @@ def run_autonomous_learning_cycle(context: Any) -> dict[str, Any]:
         getattr(context, "metadata", {}).get("command_source", "") or "unknown"
     )
     diagnostics["cycle_origin"] = _cycle_origin(context=context)
+    diagnostics.update(_autonomous_research_mode_diagnostics(context=context))
     if not diagnostics["research_cycle_enabled"]:
         diagnostics["research_cycle_skipped_reason"] = "research_disabled"
+        _update_autonomous_worker_progress(
+            context=context,
+            phase_name="finalising",
+            action="research_cycle_disabled",
+            current_command="_store_runtime_snapshot(context, result)",
+        )
         result = {
             "status": "disabled",
             "triggered": False,
@@ -80,6 +93,12 @@ def run_autonomous_learning_cycle(context: Any) -> dict[str, Any]:
         _store_runtime_snapshot(context=context, result=result)
         return result
 
+    _update_autonomous_worker_progress(
+        context=context,
+        phase_name="due_check",
+        action="checking_research_cycle_due_state",
+        current_command="_research_cycle_due_state(context)",
+    )
     due_state = _research_cycle_due_state(context=context)
     diagnostics["research_cycle_due"] = bool(due_state.get("due"))
     diagnostics["research_cycle_skipped_reason"] = str(due_state.get("reason", "") or "")
@@ -88,6 +107,12 @@ def run_autonomous_learning_cycle(context: Any) -> dict[str, Any]:
         due_state.get("min_interval_minutes", 0) or 0
     )
     if not diagnostics["research_cycle_due"]:
+        _update_autonomous_worker_progress(
+            context=context,
+            phase_name="finalising",
+            action="research_cycle_not_due",
+            current_command="_store_runtime_snapshot(context, result)",
+        )
         result = {
             "status": "skipped",
             "triggered": False,
@@ -102,6 +127,12 @@ def run_autonomous_learning_cycle(context: Any) -> dict[str, Any]:
         return result
 
     if _should_handoff_autonomous_learning(context=context):
+        _update_autonomous_worker_progress(
+            context=context,
+            phase_name="worker_handoff",
+            action="starting_or_skipping_detached_autonomous_learning_worker",
+            current_command="start_autonomous_learning_worker_if_idle(...)",
+        )
         worker = start_autonomous_learning_worker_if_idle(
             parent_tick_id=str(getattr(context, "tick_id", "") or ""),
             cycle_origin=str(diagnostics.get("cycle_origin", "") or "manual_cli"),
@@ -142,10 +173,22 @@ def run_autonomous_learning_cycle(context: Any) -> dict[str, Any]:
 
     try:
         diagnostics["research_cycle_started"] = True
+        _update_autonomous_worker_progress(
+            context=context,
+            phase_name="basic_research_cycle",
+            action="running_historical_windows_coverage_replay_and_research_decisions",
+            current_command="ResearchCycleRunner.run()",
+        )
         report = _build_research_cycle_runner(context=context).run()
     except ResearchCycleAlreadyRunningError as exc:
         diagnostics["research_cycle_started"] = False
         diagnostics["research_cycle_skipped_reason"] = "research_cycle_already_running"
+        _update_autonomous_worker_progress(
+            context=context,
+            phase_name="finalising",
+            action="basic_research_cycle_already_running",
+            current_command="_store_runtime_snapshot(context, result)",
+        )
         diagnostics.update(
             _normalize_lock_owner_metadata(getattr(exc, "owner_metadata", {}) or {})
         )
@@ -162,6 +205,12 @@ def run_autonomous_learning_cycle(context: Any) -> dict[str, Any]:
         _store_runtime_snapshot(context=context, result=result)
         return result
     except Exception as exc:
+        _update_autonomous_worker_progress(
+            context=context,
+            phase_name="finalising",
+            action="basic_research_cycle_failed_or_blocked",
+            current_command="_persist_blocked_autonomous_runtime_result(...)",
+        )
         now = getattr(context, "started_at", None)
         if not isinstance(now, datetime):
             now = datetime.now().astimezone()
@@ -225,6 +274,14 @@ def run_autonomous_learning_cycle(context: Any) -> dict[str, Any]:
 
     research_state = dict((report.state_snapshot or {}).get("research_cycle", {}) or {})
     decision_rows = list(research_state.get("decisions", []) or [])
+    _update_autonomous_worker_progress(
+        context=context,
+        phase_name="basic_research_cycle",
+        action="completed_basic_research_cycle",
+        current_command="ResearchCycleRunner.run()",
+        rows_processed=len(decision_rows),
+        profiles_processed=int(research_state.get("strategy_profiles_evaluated", 0) or len(decision_rows)),
+    )
     diagnostics.update(_research_cycle_blocker_summary(research_state))
     diagnostics["research_cycle_completed"] = True
     diagnostics["research_cycle_source"] = str(
@@ -249,9 +306,23 @@ def run_autonomous_learning_cycle(context: Any) -> dict[str, Any]:
         ): item
         for item in decision_rows
     }
+    _update_autonomous_worker_progress(
+        context=context,
+        phase_name="portfolio_planner",
+        action="selecting_initial_variant_research_target",
+        current_command="StrategyPortfolioResearchPlannerReport.build_report()",
+        rows_processed=len(decision_rows),
+    )
     initial_variant_target = _initial_variant_research_target(context=context)
     target_status = str(initial_variant_target.get("status", "") or "")
     if target_status == "no_actionable_research_candidate":
+        _update_autonomous_worker_progress(
+            context=context,
+            phase_name="god_cycle",
+            action="attaching_god_cycle_after_no_actionable_variant_target",
+            current_command="_attach_research_god_cycle_result(context, result)",
+            rows_processed=len(decision_rows),
+        )
         result = {
             "status": "ok",
             "triggered": True,
@@ -275,10 +346,24 @@ def run_autonomous_learning_cycle(context: Any) -> dict[str, Any]:
             **initial_variant_target,
         }
         _attach_research_god_cycle_result(context=context, result=result)
+        _update_autonomous_worker_progress(
+            context=context,
+            phase_name="finalising",
+            action="storing_no_actionable_research_candidate_result",
+            current_command="_store_runtime_snapshot(context, result)",
+            rows_processed=len(decision_rows),
+        )
         _store_runtime_snapshot(context=context, result=result)
         return result
     try:
         if target_status == "selected":
+            _update_autonomous_worker_progress(
+                context=context,
+                phase_name="variant_research_cycle",
+                action="running_selected_variant_research_target",
+                current_command="_run_variant_research_cycle(context, selected_target)",
+                rows_processed=len(decision_rows),
+            )
             variant_cycle_report = _run_variant_research_cycle(
                 context=context,
                 base_strategy_id=str(initial_variant_target.get("base_strategy_id", "") or ""),
@@ -286,12 +371,26 @@ def run_autonomous_learning_cycle(context: Any) -> dict[str, Any]:
                 timeframe=str(initial_variant_target.get("timeframe", "") or ""),
             )
         else:
+            _update_autonomous_worker_progress(
+                context=context,
+                phase_name="variant_research_cycle",
+                action="running_global_variant_research_cycle",
+                current_command="_run_variant_research_cycle(context)",
+                rows_processed=len(decision_rows),
+            )
             variant_cycle_report = _run_variant_research_cycle(
                 context=context,
             )
     except VariantResearchCycleAlreadyRunningError as exc:
         diagnostics["variant_research_cycle_completed"] = False
         diagnostics["research_cycle_skipped_reason"] = "variant_research_cycle_already_running"
+        _update_autonomous_worker_progress(
+            context=context,
+            phase_name="finalising",
+            action="variant_research_cycle_already_running",
+            current_command="_store_runtime_snapshot(context, result)",
+            rows_processed=len(decision_rows),
+        )
         result = {
             "status": "skipped",
             "triggered": False,
@@ -306,6 +405,13 @@ def run_autonomous_learning_cycle(context: Any) -> dict[str, Any]:
         return result
     except Exception as exc:
         diagnostics["variant_research_cycle_completed"] = False
+        _update_autonomous_worker_progress(
+            context=context,
+            phase_name="finalising",
+            action="variant_research_cycle_failed_or_blocked",
+            current_command="_persist_blocked_autonomous_runtime_result(...)",
+            rows_processed=len(decision_rows),
+        )
         now = getattr(context, "started_at", None)
         if not isinstance(now, datetime):
             now = datetime.now().astimezone()
@@ -337,6 +443,15 @@ def run_autonomous_learning_cycle(context: Any) -> dict[str, Any]:
         _store_runtime_snapshot(context=context, result=result)
         return result
     diagnostics["variant_research_cycle_completed"] = True
+    variant_summary = _variant_research_activity_summary(variant_cycle_report)
+    _update_autonomous_worker_progress(
+        context=context,
+        phase_name="variant_research_cycle",
+        action="completed_variant_research_cycle",
+        current_command="_run_variant_research_cycle(...)",
+        rows_processed=len(decision_rows),
+        variants_processed=variant_summary["variant_evaluations_count"],
+    )
     if target_status == "selected":
         diagnostics["variant_research_next_identity_selected"] = (
             f"{str(initial_variant_target.get('base_strategy_id', '') or '')}/"
@@ -349,6 +464,14 @@ def run_autonomous_learning_cycle(context: Any) -> dict[str, Any]:
     )
     diagnostics["variant_research_cycle_paper_execution_has_enabled_exact_variant"] = str(
         variant_cycle_report.get("paper_execution_has_enabled_exact_variant_available", "no") or "no"
+    )
+    _update_autonomous_worker_progress(
+        context=context,
+        phase_name="variant_research_follow_up",
+        action="checking_follow_up_research_identity",
+        current_command="_run_variant_research_autonomy_follow_up(...)",
+        rows_processed=len(decision_rows),
+        variants_processed=variant_summary["variant_evaluations_count"],
     )
     autonomous_follow_up = _run_variant_research_autonomy_follow_up(
         context=context,
@@ -411,6 +534,14 @@ def run_autonomous_learning_cycle(context: Any) -> dict[str, Any]:
         "optional_post_handoff_reason": "",
         **diagnostics,
     }
+    _update_autonomous_worker_progress(
+        context=context,
+        phase_name="post_handoff_status",
+        action="storing_intermediate_handoff_result",
+        current_command="_store_runtime_snapshot(context, handoff_result)",
+        rows_processed=len(decision_rows),
+        variants_processed=variant_summary["variant_evaluations_count"],
+    )
     _store_runtime_snapshot(context=context, result=handoff_result)
     profile_catalog: list[dict[str, Any]] = []
     strategy_profiles: list[dict[str, Any]] = []
@@ -420,7 +551,24 @@ def run_autonomous_learning_cycle(context: Any) -> dict[str, Any]:
     slack_attention_alerts_created = 0
     optional_post_handoff_error = ""
     try:
+        _update_autonomous_worker_progress(
+            context=context,
+            phase_name="profile_status_reporting",
+            action="discovering_strategy_profiles",
+            current_command="_discover_strategy_profiles(config=context.config)",
+            rows_processed=len(decision_rows),
+            variants_processed=variant_summary["variant_evaluations_count"],
+        )
         profile_catalog = _discover_strategy_profiles(config=context.config)
+        _update_autonomous_worker_progress(
+            context=context,
+            phase_name="profile_status_reporting",
+            action="building_profile_promotion_and_alert_status",
+            current_command="profile_catalog loop",
+            rows_processed=len(decision_rows),
+            variants_processed=variant_summary["variant_evaluations_count"],
+            profiles_processed=len(profile_catalog),
+        )
         for profile_row in profile_catalog:
             strategy_id = str(profile_row.get("strategy_id", ""))
             profile_id = str(profile_row.get("profile_id", ""))
@@ -539,7 +687,25 @@ def run_autonomous_learning_cycle(context: Any) -> dict[str, Any]:
         slack_attention_alerts_created,
     )
     result["attention_alerts_resolved"] = 1 if decision_rows else 0
+    _update_autonomous_worker_progress(
+        context=context,
+        phase_name="god_cycle",
+        action="attaching_or_running_research_god_cycle",
+        current_command="_attach_research_god_cycle_result(context, result)",
+        rows_processed=len(decision_rows),
+        variants_processed=variant_summary["variant_evaluations_count"],
+        profiles_processed=len(strategy_profiles),
+    )
     _attach_research_god_cycle_result(context=context, result=result)
+    _update_autonomous_worker_progress(
+        context=context,
+        phase_name="finalising",
+        action="storing_final_autonomous_learning_result",
+        current_command="_store_runtime_snapshot(context, result)",
+        rows_processed=len(decision_rows),
+        variants_processed=variant_summary["variant_evaluations_count"],
+        profiles_processed=len(strategy_profiles),
+    )
     _store_runtime_snapshot(context=context, result=result)
     return result
 
@@ -577,6 +743,18 @@ def _base_diagnostics(*, context: Any) -> dict[str, Any]:
         "research_god_cycle_worker_pid": "",
         "research_god_cycle_worker_log_path": "",
         "research_god_cycle_max_runtime_minutes": 0,
+        "research_god_cycle_enabled_for_autonomous": "unknown",
+        "research_god_cycle_enabled_reason": "",
+        "scheduled_research_action_type": "not_started",
+        "scheduled_research_basic_cycle": "not_run",
+        "scheduled_research_variant_cycle": "not_run",
+        "scheduled_research_autopilot": "not_run",
+        "scheduled_research_god_cycle": "not_run",
+        "scheduled_variant_evaluations_count": 0,
+        "scheduled_generated_candidates_count": 0,
+        "scheduled_generated_candidates_replayed_count": 0,
+        "scheduled_pending_variants_consumed_count": 0,
+        "scheduled_worker_skip_reason": "",
         "paper_candidates_created": 0,
         "paper_removal_candidates_created": 0,
         "attention_alerts_resolved": 0,
@@ -624,6 +802,116 @@ def _base_diagnostics(*, context: Any) -> dict[str, Any]:
         "lock_owner_reached_variant_research_handoff": "no",
         "lock_owner_making_progress": "unknown",
         "lock_owner_persisted_result_hint": "",
+    }
+
+
+def _update_autonomous_worker_progress(
+    *,
+    context: Any,
+    phase_name: str,
+    action: str,
+    current_command: str,
+    rows_processed: int | None = None,
+    variants_processed: int | None = None,
+    profiles_processed: int | None = None,
+) -> None:
+    """Best-effort status update for detached research-only workers.
+
+    This writes only operator diagnostics into the worker status file. It never
+    changes research decisions, paper/live gates, alerts, broker routes, or
+    promotion state.
+    """
+
+    metadata = getattr(context, "metadata", {}) if context is not None else {}
+    status_path_text = str(metadata.get("autonomous_worker_status_path", "") or "").strip()
+    if not status_path_text:
+        return
+    status_path = Path(status_path_text)
+    now = datetime.now().astimezone()
+    phase_state = context.state.setdefault("_autonomous_worker_phase_progress", {})
+    phase_started_by_name = phase_state.setdefault("phase_started_at", {})
+    if not isinstance(phase_started_by_name, dict):
+        phase_started_by_name = {}
+        phase_state["phase_started_at"] = phase_started_by_name
+    phase_started_at = str(phase_started_by_name.get(phase_name, "") or "")
+    if not phase_started_at:
+        phase_started_at = now.isoformat()
+        phase_started_by_name[phase_name] = phase_started_at
+    phase_started_dt = _coerce_datetime(phase_started_at) or now
+
+    existing = _read_worker_status_payload(status_path)
+    worker_started_at = (
+        _coerce_datetime(str(existing.get("started_at", "") or ""))
+        or _coerce_datetime(str(metadata.get("autonomous_worker_started_at", "") or ""))
+        or getattr(context, "started_at", None)
+        or now
+    )
+    if not isinstance(worker_started_at, datetime):
+        worker_started_at = now
+    command = str(current_command or metadata.get("autonomous_worker_command", "") or "")
+    payload = {
+        **existing,
+        "status": "running",
+        "worker_status": "running",
+        "worker_process_status": "running",
+        "worker_job_status": str(existing.get("worker_job_status", "") or "noop"),
+        "worker_job_status_reason": "worker_process_running",
+        "pid": int(existing.get("pid", 0) or os.getpid()),
+        "started_at": worker_started_at.isoformat(),
+        "log_path": str(
+            existing.get("log_path", "")
+            or metadata.get("autonomous_worker_log_path", "")
+            or status_path.parent / "worker.log"
+        ),
+        "latest_report_path": _status_path_value(existing.get("latest_report_path", "-")),
+        "latest_report_path_reason": str(
+            existing.get("latest_report_path_reason", "") or "worker_process_running"
+        ),
+        "current_step": "run_autonomous_learning_cycle",
+        "current_phase": phase_name,
+        "current_phase_started_at": phase_started_at,
+        "current_phase_elapsed_seconds": round(max(0.0, (now - phase_started_dt).total_seconds()), 3),
+        "current_action": f"{phase_name}:{action}",
+        "current_command": command,
+        "elapsed_seconds": round(max(0.0, (now - worker_started_at).total_seconds()), 3),
+        "last_progress_at": now.isoformat(),
+        "status_updated_at": now.isoformat(),
+        "safety_statement": "Research-only autonomous-learning worker; paper/live gates remain unchanged.",
+        **_autonomous_worker_runtime_budget_summary(context=context),
+    }
+    if rows_processed is not None:
+        payload["rows_processed"] = int(rows_processed)
+    if variants_processed is not None:
+        payload["variants_processed"] = int(variants_processed)
+    if profiles_processed is not None:
+        payload["profiles_processed"] = int(profiles_processed)
+    try:
+        _write_json(status_path, payload)
+    except OSError:
+        return
+
+
+def _read_worker_status_payload(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        decoded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return decoded if isinstance(decoded, dict) else {}
+
+
+def _autonomous_worker_runtime_budget_summary(*, context: Any) -> dict[str, Any]:
+    variant_kwargs = _variant_research_run_kwargs(context=context)
+    variant_seconds = int(variant_kwargs.get("max_runtime_seconds", 0) or 0)
+    _max_steps, god_minutes, _idea_batch_size, _max_generated_ideas = (
+        _research_god_cycle_runtime_options(context=context)
+    )
+    return {
+        "whole_worker_runtime_cap": "none",
+        "basic_research_cycle_budget": "none",
+        "variant_research_budget": f"{variant_seconds}s" if variant_seconds > 0 else "none",
+        "god_cycle_budget": f"{god_minutes}m",
     }
 
 
@@ -958,6 +1246,28 @@ def _attach_research_god_cycle_result(*, context: Any, result: dict[str, Any]) -
 
     real_god_cycle_runner = ResearchGodCycleRunner.__module__ == "app.framework.reporting.research_god_cycle"
     config = getattr(context, "config", None)
+    if real_god_cycle_runner and not _research_god_cycle_enabled(config=config):
+        god_cycle = {
+            "research_god_cycle_status": "skipped",
+            "final_verdict": "Skipped",
+            "steps_run": 0,
+            "stop_reason": "research_god_cycle_disabled_by_config",
+            "report_artifact_path": "-",
+            "paper_trading_allowed": "no",
+            "safety_statement": "Research-only God Cycle is disabled by config; paper/live gates remain unchanged.",
+        }
+        result["research_god_cycle"] = god_cycle
+        result["research_god_cycle_status"] = "skipped"
+        result["research_god_cycle_not_run_reason"] = "research_god_cycle_disabled_by_config"
+        result["research_god_cycle_final_verdict"] = "Skipped"
+        result["research_god_cycle_steps_run"] = 0
+        result["research_god_cycle_stop_reason"] = "research_god_cycle_disabled_by_config"
+        result["research_god_cycle_report_artifact_path"] = "-"
+        result["research_god_cycle_report_artifact_path_reason"] = "research_god_cycle_disabled_by_config"
+        result["research_god_cycle_max_runtime_minutes"] = 0
+        result["research_god_cycle_enabled_for_autonomous"] = "no"
+        result["research_god_cycle_enabled_reason"] = "research_god_cycle_disabled_by_config"
+        return
     if real_god_cycle_runner and not _automatic_god_cycle_operations_store_available(config=config):
         god_cycle = {
             "research_god_cycle_status": "skipped",
@@ -1068,6 +1378,10 @@ def _automatic_god_cycle_operations_store_available(*, config: Any) -> bool:
     )
 
 
+def _research_god_cycle_enabled(*, config: Any) -> bool:
+    return bool(getattr(config, "research_god_cycle_enabled", True))
+
+
 def _research_god_cycle_runtime_options(*, context: Any) -> tuple[int, int, int, int]:
     config = context.config
     max_steps = int(
@@ -1090,6 +1404,45 @@ def _research_god_cycle_runtime_options(*, context: Any) -> tuple[int, int, int,
         max(1, idea_batch_size),
         max(1, max_generated_ideas),
     )
+
+
+def _autonomous_research_mode_diagnostics(*, context: Any) -> dict[str, Any]:
+    _max_steps, max_runtime_minutes, _idea_batch_size, _max_generated_ideas = (
+        _research_god_cycle_runtime_options(context=context)
+    )
+    real_god_cycle_runner = (
+        ResearchGodCycleRunner.__module__
+        == "app.framework.reporting.research_god_cycle"
+    )
+    operations_store_available = _automatic_god_cycle_operations_store_available(
+        config=getattr(context, "config", None)
+    )
+    raw_runtime = int(
+        getattr(context.config, "research_god_cycle_max_runtime_minutes", 0) or 0
+    )
+    forced_seconds = int(
+        getattr(context.config, "forced_one_shot_research_max_runtime_seconds", 0) or 0
+    )
+    if real_god_cycle_runner and not _research_god_cycle_enabled(config=getattr(context, "config", None)):
+        enabled = "no"
+        reason = "research_god_cycle_disabled_by_config"
+    elif real_god_cycle_runner and not operations_store_available:
+        enabled = "no"
+        reason = "postgres_operations_store_required_for_automatic_god_cycle"
+    elif raw_runtime <= 0 and forced_seconds <= 0:
+        enabled = "yes"
+        reason = "enabled_with_default_runtime"
+    elif raw_runtime <= 0:
+        enabled = "yes"
+        reason = "enabled_from_forced_one_shot_runtime"
+    else:
+        enabled = "yes"
+        reason = "enabled_from_research_god_cycle_max_runtime_minutes"
+    return {
+        "research_god_cycle_enabled_for_autonomous": enabled,
+        "research_god_cycle_enabled_reason": reason,
+        "research_god_cycle_max_runtime_minutes": max_runtime_minutes,
+    }
 
 
 class ResearchGodCycleWorkerPaths:
@@ -1371,6 +1724,7 @@ def _coerce_datetime(value: Any) -> datetime | None:
 
 
 def _store_runtime_snapshot(*, context: Any, result: dict[str, Any]) -> None:
+    result.update(_scheduled_research_summary(result))
     context.state["autonomous_learning"] = result
     heartbeat = dict(context.state.get("heartbeat", {}) or {})
     heartbeat["autonomous_learning"] = {
@@ -1442,6 +1796,18 @@ def _store_runtime_snapshot(*, context: Any, result: dict[str, Any]) -> None:
             "research_god_cycle_worker_pid",
             "research_god_cycle_worker_log_path",
             "research_god_cycle_max_runtime_minutes",
+            "research_god_cycle_enabled_for_autonomous",
+            "research_god_cycle_enabled_reason",
+            "scheduled_research_action_type",
+            "scheduled_research_basic_cycle",
+            "scheduled_research_variant_cycle",
+            "scheduled_research_autopilot",
+            "scheduled_research_god_cycle",
+            "scheduled_variant_evaluations_count",
+            "scheduled_generated_candidates_count",
+            "scheduled_generated_candidates_replayed_count",
+            "scheduled_pending_variants_consumed_count",
+            "scheduled_worker_skip_reason",
             "top_blocker",
             "blockers",
             "lock_owner_pid",
@@ -1460,6 +1826,117 @@ def _store_runtime_snapshot(*, context: Any, result: dict[str, Any]) -> None:
         )
     }
     context.state["heartbeat"] = heartbeat
+
+
+def _scheduled_research_summary(result: dict[str, Any]) -> dict[str, Any]:
+    research_completed = bool(result.get("research_cycle_completed"))
+    research_started = bool(result.get("research_cycle_started"))
+    skipped_reason = str(result.get("research_cycle_skipped_reason", "") or "")
+    worker_async = str(result.get("autonomous_learning_async", "") or "") == "yes"
+    worker_status = str(result.get("autonomous_learning_worker_status", "") or "")
+    variant_report = dict(result.get("variant_research_cycle", {}) or {})
+    variant_summary = _variant_research_activity_summary(variant_report)
+    variant_completed = bool(result.get("variant_research_cycle_completed"))
+    if variant_summary["variant_evaluations_count"] > 0:
+        variant_completed = True
+    god_cycle = dict(result.get("research_god_cycle", {}) or {})
+    god_status = str(result.get("research_god_cycle_status", "") or "").strip()
+    if not god_status and god_cycle:
+        god_status = str(god_cycle.get("research_god_cycle_status", "") or "").strip()
+    normalized_god = _scheduled_god_cycle_status(god_status)
+    generated_created, generated_replayed = _generated_candidate_counts(god_cycle)
+    if str(result.get("status", "") or "") == "disabled":
+        action_type = "research_disabled"
+    elif worker_async and worker_status == "started":
+        action_type = "heartbeat_spawned_autonomous_learning_worker"
+    elif worker_async and worker_status == "already_running":
+        action_type = "heartbeat_skipped_autonomous_learning_worker_overlap"
+    elif skipped_reason == "not_due_yet":
+        action_type = "not_due_yet"
+    elif skipped_reason == "variant_research_cycle_already_running":
+        action_type = "research_cycle_then_variant_research_overlap_skip"
+    elif research_completed and variant_completed and normalized_god not in {"", "-", "not_run"}:
+        action_type = "research_cycle_variant_research_god_cycle"
+    elif research_completed and variant_completed:
+        action_type = "research_cycle_variant_research"
+    elif research_completed or research_started:
+        action_type = "research_cycle_only"
+    else:
+        action_type = str(result.get("reason", "") or "not_started")
+    if skipped_reason == "variant_research_cycle_already_running":
+        variant_cycle = "skipped_overlap"
+    elif variant_completed:
+        variant_cycle = "completed"
+    elif variant_report:
+        variant_cycle = "attempted"
+    else:
+        variant_cycle = "not_run"
+    if normalized_god in {"completed", "running", "blocked", "failed"}:
+        autopilot = "via_research_god_cycle"
+    else:
+        autopilot = "not_run"
+    worker_skip_reason = ""
+    if skipped_reason in {
+        "variant_research_cycle_already_running",
+        "autonomous_learning_worker_already_running",
+        "research_cycle_already_running",
+    }:
+        worker_skip_reason = skipped_reason
+    return {
+        "scheduled_research_action_type": action_type,
+        "scheduled_research_basic_cycle": "completed"
+        if research_completed
+        else ("started" if research_started else "not_run"),
+        "scheduled_research_variant_cycle": variant_cycle,
+        "scheduled_research_autopilot": autopilot,
+        "scheduled_research_god_cycle": normalized_god or "not_run",
+        "scheduled_variant_evaluations_count": variant_summary["variant_evaluations_count"],
+        "scheduled_pending_variants_consumed_count": variant_summary["pending_variants_consumed_count"],
+        "scheduled_generated_candidates_count": generated_created,
+        "scheduled_generated_candidates_replayed_count": generated_replayed,
+        "scheduled_worker_skip_reason": worker_skip_reason,
+    }
+
+
+def _scheduled_god_cycle_status(status: str) -> str:
+    normalized = str(status or "").strip().lower()
+    if normalized in {"started", "started_async", "running", "already_running"}:
+        return "running"
+    if normalized in {"skipped", "not_run", ""}:
+        return "not_run"
+    if normalized in {"completed", "blocked", "failed"}:
+        return normalized
+    if normalized == "error":
+        return "failed"
+    return normalized or "not_run"
+
+
+def _variant_research_activity_summary(report: dict[str, Any]) -> dict[str, int]:
+    evaluations = int(report.get("variants_evaluated_this_run", 0) or 0)
+    if evaluations <= 0:
+        evaluations = len(list(report.get("evaluated_variant_ids", []) or []))
+    pending_consumed = len(list(report.get("pending_variants_marked_evaluated_this_run", []) or []))
+    follow_up = dict(report.get("autonomous_research_follow_up", {}) or {})
+    follow_up_report = dict(follow_up.get("follow_up_variant_research_cycle", {}) or {})
+    if follow_up_report:
+        follow_up_summary = _variant_research_activity_summary(follow_up_report)
+        evaluations += follow_up_summary["variant_evaluations_count"]
+        pending_consumed += follow_up_summary["pending_variants_consumed_count"]
+    return {
+        "variant_evaluations_count": max(0, evaluations),
+        "pending_variants_consumed_count": max(0, pending_consumed),
+    }
+
+
+def _generated_candidate_counts(god_cycle: dict[str, Any]) -> tuple[int, int]:
+    ideas = dict(god_cycle.get("new_strategy_ideas", {}) or {})
+    created = int(
+        ideas.get("generated_candidates_created_count", 0)
+        or ideas.get("ideas_queued_count", 0)
+        or 0
+    )
+    replayed = int(ideas.get("generated_candidates_replayed_count", 0) or 0)
+    return max(0, created), max(0, replayed)
 
 
 def _force_research_cycle_requested(*, context: Any) -> bool:

@@ -105,6 +105,16 @@ class VariantResearchCycleRunner:
                 key=lambda item: float(item.get("best_challenger_net_return", float("-inf")) or float("-inf")),
                 default={},
             )
+            pending_blockers = [
+                str(item.get("pending_variant_blocker", "") or "")
+                for item in summaries
+                if str(item.get("pending_variant_blocker", "") or "")
+            ]
+            operator_hints = [
+                str(item.get("pending_operator_hint", "") or "")
+                for item in summaries
+                if str(item.get("pending_operator_hint", "") or "")
+            ]
             paper_ready = any(bool(item.get("paper_execution_available")) for item in summaries)
             strongest_gate = max(
                 summaries,
@@ -140,6 +150,58 @@ class VariantResearchCycleRunner:
                     for item in summaries
                     for result in list(item.get("evaluated_variant_results", []) or [])
                 ],
+                "pending_variants_found": [
+                    variant
+                    for item in summaries
+                    for variant in list(item.get("pending_variants_found", []) or [])
+                ],
+                "pending_variants_selected": [
+                    variant
+                    for item in summaries
+                    for variant in list(item.get("pending_variants_selected", []) or [])
+                ],
+                "pending_variants_queued_for_this_run": [
+                    variant
+                    for item in summaries
+                    for variant in list(item.get("pending_variants_queued_for_this_run", []) or [])
+                ],
+                "pending_variants_selected_for_this_run": [
+                    variant
+                    for item in summaries
+                    for variant in list(item.get("pending_variants_selected_for_this_run", []) or [])
+                ],
+                "pending_variants_skipped": [
+                    variant
+                    for item in summaries
+                    for variant in list(item.get("pending_variants_skipped", []) or [])
+                ],
+                "pending_variants_queued_but_not_evaluated": [
+                    variant
+                    for item in summaries
+                    for variant in list(item.get("pending_variants_queued_but_not_evaluated", []) or [])
+                ],
+                "pending_variants_remaining_after_run": [
+                    variant
+                    for item in summaries
+                    for variant in list(item.get("pending_variants_remaining_after_run", []) or [])
+                ],
+                "estimated_remaining_pending_count": sum(
+                    int(item.get("estimated_remaining_pending_count", 0) or 0)
+                    for item in summaries
+                ),
+                "variants_marked_evaluated_this_run": [
+                    variant_id
+                    for item in summaries
+                    for variant_id in list(item.get("variants_marked_evaluated_this_run", []) or [])
+                ],
+                "pending_variants_marked_evaluated_this_run": [
+                    variant_id
+                    for item in summaries
+                    for variant_id in list(item.get("pending_variants_marked_evaluated_this_run", []) or [])
+                ],
+                "pending_variant_blockers": pending_blockers,
+                "pending_variant_blocker": ";".join(pending_blockers),
+                "pending_operator_hint": operator_hints[0] if operator_hints else "",
                 "best_failed_variant_this_run": strongest_disabled.get("best_failed_variant_this_run", ""),
                 "best_failed_variant_this_run_failure_reasons": strongest_disabled.get("best_failed_variant_this_run_failure_reasons", []),
                 "next_variants_selected_or_created": strongest_disabled.get("next_variants_selected_or_created", []),
@@ -148,9 +210,13 @@ class VariantResearchCycleRunner:
                 "promotion_reason": promotion_reason,
                 "if_no_promotion_why_not": "" if promoted else promotion_reason,
                 "next_automatic_research_action": (
-                    promoted[0].get("next_automatic_research_action", "rerun_variant_research_cycle")
-                    if promoted
-                    else strongest_disabled.get("next_automatic_research_action", "rerun_variant_research_cycle")
+                    "resolve_pending_persisted_variant_blocker"
+                    if pending_blockers
+                    else (
+                        promoted[0].get("next_automatic_research_action", "rerun_variant_research_cycle")
+                        if promoted
+                        else strongest_disabled.get("next_automatic_research_action", "rerun_variant_research_cycle")
+                    )
                 ),
                 "paper_execution_has_enabled_exact_variant_available": "yes" if paper_ready else "no",
                 "paper_execution_has_enabled_exact_variant": "yes" if paper_ready else "no",
@@ -184,6 +250,29 @@ class VariantResearchCycleRunner:
             f"next_automatic_research_action={report.get('next_automatic_research_action', '-') or '-'}",
             "next_variants_selected_or_created="
             f"{self._render_next_variants(report.get('next_variants_selected_or_created', []))}",
+            "pending_variants_found="
+            f"{self._render_next_variants(report.get('pending_variants_found', []))}",
+            "pending_variants_selected="
+            f"{self._render_next_variants(report.get('pending_variants_selected', []))}",
+            "pending_variants_queued_for_this_run="
+            f"{self._render_next_variants(report.get('pending_variants_queued_for_this_run', []))}",
+            "pending_variants_selected_for_this_run="
+            f"{self._render_next_variants(report.get('pending_variants_selected_for_this_run', []))}",
+            "pending_variants_skipped="
+            f"{self._render_skipped_variants(report.get('pending_variants_skipped', []))}",
+            "pending_variants_queued_but_not_evaluated="
+            f"{self._render_skipped_variants(report.get('pending_variants_queued_but_not_evaluated', []))}",
+            "pending_variants_remaining_after_run="
+            f"{self._render_next_variants(report.get('pending_variants_remaining_after_run', []))}",
+            f"estimated_remaining_pending_count={int(report.get('estimated_remaining_pending_count', 0) or 0)}",
+            "variants_evaluated_this_run="
+            f"{','.join(str(item) for item in list(report.get('evaluated_variant_ids', []) or [])) or '-'}",
+            "variants_marked_evaluated_this_run="
+            f"{','.join(str(item) for item in list(report.get('variants_marked_evaluated_this_run', []) or [])) or '-'}",
+            "pending_variants_marked_evaluated_this_run="
+            f"{','.join(str(item) for item in list(report.get('pending_variants_marked_evaluated_this_run', []) or [])) or '-'}",
+            f"pending_variant_blocker={report.get('pending_variant_blocker', '-') or '-'}",
+            f"pending_operator_hint={report.get('pending_operator_hint', '-') or '-'}",
             "paper_execution_has_enabled_exact_variant_available="
             f"{report.get('paper_execution_has_enabled_exact_variant_available', 'no') or 'no'}",
             f"runtime_duration_seconds={float(report.get('runtime_duration_seconds', 0.0) or 0.0):.3f}",
@@ -322,6 +411,48 @@ class VariantResearchCycleRunner:
             for item in evaluated_results
             if str(item.get("variant_id", "") or "")
         ]
+        selection_diagnostics = dict(research.get("variant_selection_diagnostics", {}) or {})
+        pending_found = list(selection_diagnostics.get("pending_variants_found", []) or [])
+        pending_selected = list(selection_diagnostics.get("pending_variants_selected", []) or [])
+        pending_queued = list(selection_diagnostics.get("pending_variants_queued_for_this_run", []) or [])
+        pending_selected_for_this_run = list(
+            selection_diagnostics.get("pending_variants_selected_for_this_run", []) or []
+        )
+        pending_skipped = list(selection_diagnostics.get("pending_variants_skipped", []) or [])
+        pending_queued_but_not_evaluated = list(
+            selection_diagnostics.get("pending_variants_queued_but_not_evaluated", []) or []
+        )
+        variants_marked = list(selection_diagnostics.get("variants_marked_evaluated_this_run", []) or [])
+        pending_marked = list(selection_diagnostics.get("pending_variants_marked_evaluated_this_run", []) or [])
+        pending_remaining_after_run = []
+        for row in definitions:
+            variant_id = str(row.get("variant_id", "") or "")
+            if not variant_id or variant_id in latest_by_variant:
+                continue
+            if self._definition_has_terminal_evaluation_status(row):
+                continue
+            pending_remaining_after_run.append(
+                {
+                    "variant_id": variant_id,
+                    "generation_reason": str(row.get("generation_reason", "") or ""),
+                    "enabled": bool(row.get("enabled")),
+                    "params_json": dict(row.get("params_json", {}) or {}),
+                    "created": False,
+                    "selection_reason": "persisted_variant_pending_after_run",
+                }
+            )
+        pending_operator_hint = ""
+        if pending_remaining_after_run or pending_queued_but_not_evaluated:
+            pending_operator_hint = (
+                ".venv-mac/bin/python main.py --variant-research-cycle "
+                f"--base-strategy {identity['base_strategy_id']} "
+                f"--profile-id {identity['profile_id']} "
+                f"--timeframe {identity['timeframe']} "
+                "--max-runtime-seconds 900 --max-variants 5"
+            )
+        pending_blocker = str(selection_diagnostics.get("blocker", "") or "")
+        if pending_found and pending_remaining_after_run and not pending_marked and not pending_blocker:
+            pending_blocker = "pending_variants_remain_after_run_without_marked_evaluation"
         baseline_variant_id = str(research.get("baseline_variant_id", "") or "")
         evaluated_challengers = [
             item for item in evaluated_results
@@ -363,6 +494,19 @@ class VariantResearchCycleRunner:
             "variants_evaluated_this_run": len(evaluated_results),
             "evaluated_variant_ids": evaluated_ids,
             "evaluated_variant_results": evaluated_results,
+            "pending_variants_found": pending_found,
+            "pending_variants_selected": pending_selected,
+            "pending_variants_queued_for_this_run": pending_queued,
+            "pending_variants_selected_for_this_run": pending_selected_for_this_run,
+            "pending_variants_skipped": pending_skipped,
+            "pending_variants_queued_but_not_evaluated": pending_queued_but_not_evaluated,
+            "pending_variants_remaining_after_run": pending_remaining_after_run,
+            "estimated_remaining_pending_count": len(pending_remaining_after_run),
+            "variants_marked_evaluated_this_run": variants_marked,
+            "pending_variants_marked_evaluated_this_run": pending_marked,
+            "pending_variant_blocker": pending_blocker,
+            "pending_operator_hint": pending_operator_hint,
+            "variant_selection_diagnostics": selection_diagnostics,
             "best_failed_variant_this_run": best_failed_this_run,
             "best_failed_variant_this_run_failure_reasons": best_failed_this_run_failure_reasons,
             "best_failed_variant_score": float(
@@ -388,6 +532,21 @@ class VariantResearchCycleRunner:
             "data_rows_used": int(research.get("bars_read", 0) or 0),
             "paper_execution_available": bool(enabled_definition),
         }
+
+    def _definition_has_terminal_evaluation_status(self, row: dict[str, Any]) -> bool:
+        status = str(row.get("evaluation_status", "") or "").strip()
+        if status in {
+            "evaluated",
+            "evaluated_no_samples",
+            "paper_candidate_requires_manual_approval",
+            "rejected",
+            "rejected_generated_idea",
+            "runtime_blocked",
+            "failed_replay_prep",
+        }:
+            return True
+        latest_evaluation_at = row.get("latest_evaluation_at")
+        return bool(latest_evaluation_at and status not in {"", "pending", "queued_for_research", "needs_full_history_replay"})
 
     def _should_promote(
         self,
@@ -602,4 +761,16 @@ class VariantResearchCycleRunner:
             if not variant_id:
                 continue
             items.append(f"{variant_id}:{reason or 'selected'}")
+        return ",".join(items) or "-"
+
+    def _render_skipped_variants(self, rows: Any) -> str:
+        items = []
+        for row in list(rows or []):
+            if not isinstance(row, dict):
+                continue
+            variant_id = str(row.get("variant_id", "") or "")
+            reason = str(row.get("skip_reason", "") or row.get("selection_reason", "") or "")
+            if not variant_id:
+                continue
+            items.append(f"{variant_id}:{reason or 'skipped'}")
         return ",".join(items) or "-"

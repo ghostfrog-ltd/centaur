@@ -11,6 +11,7 @@ class FitnessEngineAllocationTests(unittest.TestCase):
             "strategy_id": "mean_reversion.snapback",
             "strategy_family": "mean_reversion",
             "profile_id": "snapback",
+            "variant_id": "variant-approved",
             "symbol": "AAPL",
             "asset_class": "equity",
             "holding_window_code": "1h",
@@ -45,6 +46,47 @@ class FitnessEngineAllocationTests(unittest.TestCase):
         self.assertEqual(signals[0]["allocation_status"], "score_to_trade")
         self.assertEqual(stats["high_score_overrides"], 1)
         self.assertEqual(stats["suppressed"], 0)
+
+    def test_exact_approved_paper_candidate_bypasses_generic_suppression(self) -> None:
+        signals, stats = allocate_strategy_signals(
+            signals=[self._signal(score=40.0)],
+            fitness_summaries=[self._fitness_summary()],
+            min_checkpoints=2,
+            favor_threshold=3.0,
+            suppress_threshold=-8.9,
+            suppression_bypass_identities=[
+                {
+                    "strategy_id": "mean_reversion.snapback",
+                    "profile_id": "snapback",
+                    "variant_id": "variant-approved",
+                }
+            ],
+        )
+
+        self.assertEqual(len(signals), 1)
+        self.assertEqual(signals[0]["allocation_status"], "exact_paper_candidate")
+        self.assertEqual(stats["exact_paper_candidate_bypasses"], 1)
+        self.assertEqual(stats["suppressed"], 0)
+
+    def test_generic_suppression_still_applies_to_non_matching_variant(self) -> None:
+        signals, stats = allocate_strategy_signals(
+            signals=[self._signal(score=40.0)],
+            fitness_summaries=[self._fitness_summary()],
+            min_checkpoints=2,
+            favor_threshold=3.0,
+            suppress_threshold=-8.9,
+            suppression_bypass_identities=[
+                {
+                    "strategy_id": "mean_reversion.snapback",
+                    "profile_id": "snapback",
+                    "variant_id": "different-variant",
+                }
+            ],
+        )
+
+        self.assertEqual(signals, [])
+        self.assertEqual(stats["exact_paper_candidate_bypasses"], 0)
+        self.assertEqual(stats["suppressed"], 1)
 
     def test_score_below_trade_dial_remains_suppressed_by_poor_fitness(self) -> None:
         signals, stats = allocate_strategy_signals(

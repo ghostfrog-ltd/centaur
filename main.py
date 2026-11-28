@@ -66,6 +66,13 @@ from app.framework.reporting.status import StatusReporter
 from app.framework.reporting.strategy_health_report import StrategyHealthReport
 from app.framework.reporting.strategy_variant_research import (
     StrategyVariantDiagnosticsReport,
+    StrategyVariantDrawdownRegimeAttributionReport,
+    StrategyVariantForwardValidationWatchReport,
+    StrategyVariantLossFilterSweepReport,
+    StrategyVariantLossAttributionReport,
+    StrategyVariantPullbackSeverityCandidatePersistenceReport,
+    StrategyVariantPullbackSeverityRegimeFilterBranchReport,
+    StrategyVariantRobustnessValidationReport,
     StrategyVariantResearchReport,
     StrategyVariantResearchService,
 )
@@ -76,7 +83,10 @@ from app.framework.reporting.strategy_portfolio_research_planner import (
 )
 from app.framework.reporting.strategy_research_planner import StrategyResearchPlannerReport
 from app.framework.reporting.symbol_replay_evidence_plan import SymbolReplayEvidencePlanReport
-from app.framework.reporting.symbol_subset_stability import SymbolSubsetStabilityReport
+from app.framework.reporting.symbol_subset_stability import (
+    MISSING_SYMBOL_MESSAGE,
+    SymbolSubsetStabilityReport,
+)
 from app.framework.reporting.threshold_advisor import ThresholdAdvisor
 from app.framework.reporting.trading212_instruments import Trading212InstrumentReport
 from app.framework.reporting.evidence_quality_report import EvidenceQualityReport
@@ -84,6 +94,10 @@ from app.framework.reporting.outcome_recording_status import OutcomeRecordingSta
 from app.framework.reporting.paper_candidate_decision_report import (
     PaperCandidateDecisionReport,
 )
+from app.framework.reporting.paper_execution_decision_report import (
+    PaperExecutionDecisionReport,
+)
+from app.framework.reporting.paper_expectancy_guard import PaperExpectancyGuardReport
 from app.framework.reporting.promotion_blocker_report import PromotionBlockerReport
 from app.framework.reporting.replay_dataset_preparation import ReplayDatasetPreparationReport
 from app.framework.reporting.specific_replay_cache_precompute import (
@@ -150,6 +164,11 @@ def parse_args() -> argparse.Namespace:
         "--backfill-or-resample-crypto-15min-bars",
         action="store_true",
         help="Research-only: backfill native crypto 15Min bars and persist dataset readiness without changing paper/live state.",
+    )
+    parser.add_argument(
+        "--backfill-crypto-historical-bars",
+        action="store_true",
+        help="Research-only: chunked Alpaca crypto historical bars backfill for configured symbols/timeframes without changing paper/live state.",
     )
     parser.add_argument(
         "--import-crypto-15min-bars",
@@ -354,6 +373,41 @@ def parse_args() -> argparse.Namespace:
         help="Show a read-only diagnostic report proving whether variant params affect replay decisions and results.",
     )
     parser.add_argument(
+        "--strategy-variant-loss-attribution",
+        action="store_true",
+        help="Show a read-only loss attribution report for strategy variant replay decisions.",
+    )
+    parser.add_argument(
+        "--strategy-variant-loss-filter-sweep",
+        action="store_true",
+        help="Show a read-only loss-informed filter sweep over persisted strategy variant replay decisions.",
+    )
+    parser.add_argument(
+        "--strategy-variant-drawdown-regime-attribution",
+        action="store_true",
+        help="Show a read-only regime attribution report for strategy variant drawdown.",
+    )
+    parser.add_argument(
+        "--strategy-variant-pullback-severity-regime-filter-branch",
+        action="store_true",
+        help="Show a read-only pullback severity regime-filter branch report for a strategy variant.",
+    )
+    parser.add_argument(
+        "--persist-pullback-severity-filtered-research-candidate",
+        action="store_true",
+        help="Persist the pullback severity filtered branch as a disabled research-only exact variant candidate.",
+    )
+    parser.add_argument(
+        "--strategy-variant-robustness-validation",
+        action="store_true",
+        help="Show a read-only robustness validation report for loss-informed strategy variant filters.",
+    )
+    parser.add_argument(
+        "--strategy-variant-forward-validation-watch",
+        action="store_true",
+        help="Show a read-only forward shadow validation watch for frozen strategy variant filters.",
+    )
+    parser.add_argument(
         "--strategy-loss-diagnosis",
         action="store_true",
         help="Show a read-only loss diagnosis report for a strategy baseline.",
@@ -367,6 +421,11 @@ def parse_args() -> argparse.Namespace:
         "--wider-period",
         action="store_true",
         help="Only with --symbol-subset-stability-report: replay the requested symbol across the wider stored historical bar period, research-only.",
+    )
+    parser.add_argument(
+        "--all-symbols",
+        action="store_true",
+        help="Only with --symbol-subset-stability-report: run stability across all eligible symbols, research-only.",
     )
     parser.add_argument(
         "--collect-symbol-replay-evidence",
@@ -389,9 +448,19 @@ def parse_args() -> argparse.Namespace:
         help="Show a read-only decision report for whether any strategy is currently allowed to paper trade.",
     )
     parser.add_argument(
+        "--paper-execution-decision-report",
+        action="store_true",
+        help="Show a read-only ledger report explaining paper runtime decisions for the current approved exact candidate.",
+    )
+    parser.add_argument(
         "--candidate-paper-readiness",
         action="store_true",
         help="Show a read-only exact-variant paper readiness report before manual paper approval.",
+    )
+    parser.add_argument(
+        "--paper-expectancy-guard-report",
+        action="store_true",
+        help="Show a read-only managed-paper expectancy and safety-guard report for one exact candidate.",
     )
     parser.add_argument(
         "--promotion-blocker-report",
@@ -830,6 +899,12 @@ def parse_args() -> argparse.Namespace:
         help="Maximum research-only branch generations for --research-profile-branch.",
     )
     parser.add_argument(
+        "--base-variant-id",
+        type=str,
+        default="",
+        help="Optional exact variant id or digest suffix to anchor --research-profile-branch to a persisted parent.",
+    )
+    parser.add_argument(
         "--children-per-generation",
         type=int,
         default=10,
@@ -1040,10 +1115,60 @@ def _parse_int_csv(value: str) -> list[int]:
     return items
 
 
+def _default_profile_id_for_strategy(strategy_id: str) -> str:
+    normalized = str(strategy_id or "").strip()
+    profile_by_strategy = {
+        "mean_reversion.snapback": "snapback",
+        "crypto_momentum.trend": "trend",
+        "momentum.volatility_breakout": "volatility_breakout",
+        "crypto_pullback": "downside_reversal_watch",
+    }
+    if normalized in profile_by_strategy:
+        return profile_by_strategy[normalized]
+    if normalized.startswith("crypto_pullback."):
+        return normalized.rsplit(".", 1)[-1]
+    if normalized.startswith("crypto_research."):
+        return normalized.rsplit(".", 1)[-1]
+    return "snapback"
+
+
+def _resolve_profile_arg(*, requested_profile_id: str, strategy_id: str) -> str:
+    return str(requested_profile_id or "").strip() or _default_profile_id_for_strategy(strategy_id)
+
+
+def _heartbeat_runtime_disabled_reason() -> str:
+    return "disabled_by=operator_python_guard_2026-08-17"
+    project_root = os.path.dirname(os.path.abspath(__file__))
+    disable_file = os.path.join(project_root, ".runtime", "control_heartbeat.disabled")
+    if os.path.exists(disable_file):
+        return f"disabled_by={disable_file}"
+    raw_env = str(os.getenv("CENTAUR_HEARTBEAT_DISABLED", "") or "").strip().lower()
+    if raw_env in {"1", "true", "yes", "on"}:
+        return "disabled_by=CENTAUR_HEARTBEAT_DISABLED"
+    return ""
+
+
+def _is_heartbeat_runtime_command(args: argparse.Namespace) -> bool:
+    return (
+        len(sys.argv) == 1
+        or bool(args.loop)
+        or bool(args.heartbeat_service)
+        or bool(args.heartbeat_autonomous_learning_once)
+    )
+
+
 def main() -> None:
     args = parse_args()
     if args.base_strategy:
         args.strategy_id = args.base_strategy
+    heartbeat_disabled_reason = _heartbeat_runtime_disabled_reason()
+    if heartbeat_disabled_reason and _is_heartbeat_runtime_command(args):
+        print(
+            "Centaur heartbeat runtime disabled; scheduler ping acknowledged, "
+            f"no runtime work started | {heartbeat_disabled_reason}",
+            flush=True,
+        )
+        return
     if args.status:
         StatusReporter().print()
         return
@@ -1150,77 +1275,92 @@ def main() -> None:
 
     if args.run_strategy_variant_research:
         service = StrategyVariantResearchService()
-        profile_id = args.profile_id or "snapback"
-        result = service.run_research(
-            base_strategy_id=args.strategy_id,
-            profile_id=profile_id,
-            timeframe=args.timeframe or "15Min",
-            max_symbols=args.max_symbols or None,
-            max_variants=args.max_variants or None,
-            max_replay_days=args.max_replay_days or None,
-            max_runtime_seconds=args.max_runtime_seconds or None,
-            smoke_mode=bool(args.smoke_mode),
-            existing_data_only=bool(args.existing_data_only),
-            skip_coverage_scan=bool(args.skip_coverage_scan),
+        profile_id = _resolve_profile_arg(
+            requested_profile_id=args.profile_id,
+            strategy_id=args.strategy_id,
         )
-        if args.json:
-            print(json.dumps(result, default=str, indent=2), flush=True)
-        else:
-            print(
-                "Strategy Variant Research Run\n"
-                f"candidate_id={result.get('candidate_id', '') or '-'}"
-                f" | lifecycle_status={result.get('lifecycle_status', '') or '-'}\n"
-                f"base_strategy={result.get('base_strategy_id', '-')}"
-                f" | profile={result.get('profile_id', '-')}"
-                f" | timeframe={result.get('timeframe', '-')}\n"
-                f"baseline_variant_id={result.get('baseline_variant_id', '-')}"
-                f" | variants_generated={int(result.get('variants_generated', 0) or 0)}"
-                f" | variants_total_including_baseline={int(result.get('variants_total_including_baseline', 0) or 0)}\n"
-                f"evaluations_persisted={len(list(result.get('evaluations', []) or []))}"
-                f" | variants_evaluated={int(result.get('variants_evaluated', 0) or 0)}\n"
-                f"symbols_processed={int(result.get('symbols_processed', 0) or 0)}"
-                f" | bars_read={int(result.get('bars_read', 0) or 0)}"
-                f" | baseline_sample_size={int(result.get('baseline_sample_size', 0) or 0)}\n"
-                f"coverage_symbols_seen={int(result.get('coverage_symbols_seen', 0) or 0)}"
-                f" | eligible_symbols_after_filters={int(result.get('eligible_symbols_after_filters', 0) or 0)}"
-                f" | symbols_processed_for_strategy={int(result.get('symbols_processed_for_strategy', 0) or 0)}\n"
-                f"zero_sample_reason={result.get('zero_sample_reason', '') or '-'}"
-                f" | history_coverage_reason={result.get('history_coverage_reason', '') or '-'}\n"
-                f"best_variant_id={result.get('best_variant_id', '-')}"
-                f" | best_variant_sample_size={int(result.get('best_variant_sample_size', 0) or 0)}"
-                f" | best_variant_net_return_after_costs={float(result.get('best_variant_net_return_after_costs', 0.0) or 0.0)}"
-                f" | best_variant_win_rate={float(result.get('best_variant_win_rate', 0.0) or 0.0)}"
-                f" | best_variant_drawdown={result.get('best_variant_drawdown', '') if result.get('best_variant_drawdown') is not None else '-'}\n"
-                f"runtime_status={result.get('runtime_status', 'completed')}"
-                f" | runtime_blocker={result.get('runtime_blocker', '') or '-'}\n"
-                f"full_history_replay_requested={result.get('full_history_replay_requested', '') or '-'}"
-                f" | full_available_history_used={result.get('full_available_history_used', '') or '-'}"
-                f" | coverage_status={result.get('coverage_status', '') or '-'}\n"
-                f"coverage_unproven_reason={result.get('coverage_unproven_reason', '') or '-'}\n"
-                f"zero_outcome_reason={result.get('zero_outcome_reason', '') or '-'}\n"
-                f"required_features={','.join(str(item.get('feature', '') or '') for item in (result.get('feature_parity_check', {}) or {}).get('required_features', []) if str(item.get('feature', '') or '')) or '-'}\n"
-                f"available_features={','.join((result.get('feature_parity_check', {}) or {}).get('available_features', []) or []) or '-'}"
-                f" | missing_features={','.join((result.get('feature_parity_check', {}) or {}).get('missing_features', []) or []) or '-'}"
-                f" | missing_features_caused_zero_setups={(result.get('feature_parity_check', {}) or {}).get('missing_features_caused_zero_setups', '-')}\n"
-                f"signal_funnel=bars_loaded:{(result.get('signal_funnel', {}) or {}).get('bars_loaded', 0)}"
-                f",feature_rows_available:{(result.get('signal_funnel', {}) or {}).get('feature_rows_available', 0)}"
-                f",initial_wick_liquidation_condition:{(result.get('signal_funnel', {}) or {}).get('initial_wick_liquidation_condition', 0)}"
-                f",reclaim_condition:{(result.get('signal_funnel', {}) or {}).get('reclaim_condition', 0)}"
-                f",volume_vwap_atr_filters:{(result.get('signal_funnel', {}) or {}).get('volume_vwap_atr_filters', 0)}"
-                f",final_replay_candidates:{(result.get('signal_funnel', {}) or {}).get('final_replay_candidates', 0)}"
-                f",first_zero_stage:{(result.get('signal_funnel', {}) or {}).get('first_zero_stage', '-') or '-'}\n"
-                f"initial_condition_distribution={json.dumps((result.get('signal_funnel', {}) or {}).get('initial_condition_distribution', {}), sort_keys=True, default=str)}\n"
-                f"filter_stage_follow_on_research={json.dumps(result.get('filter_stage_follow_on_research', {}) or {}, sort_keys=True, default=str)}\n"
-                f"next_required_action={result.get('next_required_action', '') or '-'}\n"
-                f"next_recommended_command={result.get('next_recommended_command', '') or '.venv-mac/bin/python main.py --strategy-portfolio-research-planner'}\n"
-                "Research-only. No paper or live approval has been changed.",
-                flush=True,
+        timeframes = _parse_csv_argument(args.timeframes) or (args.timeframe or "15Min",)
+        replay_days = args.max_replay_days or (args.days if args.days > 0 else 0)
+        results = [
+            service.run_research(
+                base_strategy_id=args.strategy_id,
+                profile_id=profile_id,
+                timeframe=timeframe,
+                max_symbols=args.max_symbols or None,
+                max_variants=args.max_variants or None,
+                max_replay_days=replay_days or None,
+                max_runtime_seconds=args.max_runtime_seconds or None,
+                smoke_mode=bool(args.smoke_mode),
+                existing_data_only=bool(args.existing_data_only),
+                skip_coverage_scan=bool(args.skip_coverage_scan),
             )
+            for timeframe in timeframes
+        ]
+        if args.json:
+            payload = results[0] if len(results) == 1 else results
+            print(json.dumps(payload, default=str, indent=2), flush=True)
+        else:
+            for index, result in enumerate(results):
+                if index:
+                    print("", flush=True)
+                print(
+                    "Strategy Variant Research Run\n"
+                    f"candidate_id={result.get('candidate_id', '') or '-'}"
+                    f" | lifecycle_status={result.get('lifecycle_status', '') or '-'}\n"
+                    f"base_strategy={result.get('base_strategy_id', '-')}"
+                    f" | profile={result.get('profile_id', '-')}"
+                    f" | timeframe={result.get('timeframe', '-')}\n"
+                    f"baseline_variant_id={result.get('baseline_variant_id', '-')}"
+                    f" | variants_generated={int(result.get('variants_generated', 0) or 0)}"
+                    f" | variants_total_including_baseline={int(result.get('variants_total_including_baseline', 0) or 0)}\n"
+                    f"evaluations_persisted={len(list(result.get('evaluations', []) or []))}"
+                    f" | variants_evaluated={int(result.get('variants_evaluated', 0) or 0)}\n"
+                    f"symbols_processed={int(result.get('symbols_processed', 0) or 0)}"
+                    f" | bars_read={int(result.get('bars_read', 0) or 0)}"
+                    f" | baseline_sample_size={int(result.get('baseline_sample_size', 0) or 0)}\n"
+                    f"coverage_symbols_seen={int(result.get('coverage_symbols_seen', 0) or 0)}"
+                    f" | eligible_symbols_after_filters={int(result.get('eligible_symbols_after_filters', 0) or 0)}"
+                    f" | symbols_processed_for_strategy={int(result.get('symbols_processed_for_strategy', 0) or 0)}\n"
+                    f"zero_sample_reason={result.get('zero_sample_reason', '') or '-'}"
+                    f" | history_coverage_reason={result.get('history_coverage_reason', '') or '-'}\n"
+                    f"best_variant_id={result.get('best_variant_id', '-')}"
+                    f" | best_variant_sample_size={int(result.get('best_variant_sample_size', 0) or 0)}"
+                    f" | best_variant_net_return_after_costs={float(result.get('best_variant_net_return_after_costs', 0.0) or 0.0)}"
+                    f" | best_variant_win_rate={float(result.get('best_variant_win_rate', 0.0) or 0.0)}"
+                    f" | best_variant_drawdown={result.get('best_variant_drawdown', '') if result.get('best_variant_drawdown') is not None else '-'}\n"
+                    f"runtime_status={result.get('runtime_status', 'completed')}"
+                    f" | runtime_blocker={result.get('runtime_blocker', '') or '-'}\n"
+                    f"full_history_replay_requested={result.get('full_history_replay_requested', '') or '-'}"
+                    f" | full_available_history_used={result.get('full_available_history_used', '') or '-'}"
+                    f" | coverage_status={result.get('coverage_status', '') or '-'}\n"
+                    f"coverage_unproven_reason={result.get('coverage_unproven_reason', '') or '-'}\n"
+                    f"zero_outcome_reason={result.get('zero_outcome_reason', '') or '-'}\n"
+                    f"required_features={','.join(str(item.get('feature', '') or '') for item in (result.get('feature_parity_check', {}) or {}).get('required_features', []) if str(item.get('feature', '') or '')) or '-'}\n"
+                    f"available_features={','.join((result.get('feature_parity_check', {}) or {}).get('available_features', []) or []) or '-'}"
+                    f" | missing_features={','.join((result.get('feature_parity_check', {}) or {}).get('missing_features', []) or []) or '-'}"
+                    f" | missing_features_caused_zero_setups={(result.get('feature_parity_check', {}) or {}).get('missing_features_caused_zero_setups', '-')}\n"
+                    f"signal_funnel=bars_loaded:{(result.get('signal_funnel', {}) or {}).get('bars_loaded', 0)}"
+                    f",feature_rows_available:{(result.get('signal_funnel', {}) or {}).get('feature_rows_available', 0)}"
+                    f",initial_wick_liquidation_condition:{(result.get('signal_funnel', {}) or {}).get('initial_wick_liquidation_condition', 0)}"
+                    f",reclaim_condition:{(result.get('signal_funnel', {}) or {}).get('reclaim_condition', 0)}"
+                    f",volume_vwap_atr_filters:{(result.get('signal_funnel', {}) or {}).get('volume_vwap_atr_filters', 0)}"
+                    f",final_replay_candidates:{(result.get('signal_funnel', {}) or {}).get('final_replay_candidates', 0)}"
+                    f",first_zero_stage:{(result.get('signal_funnel', {}) or {}).get('first_zero_stage', '-') or '-'}\n"
+                    f"initial_condition_distribution={json.dumps((result.get('signal_funnel', {}) or {}).get('initial_condition_distribution', {}), sort_keys=True, default=str)}\n"
+                    f"filter_stage_follow_on_research={json.dumps(result.get('filter_stage_follow_on_research', {}) or {}, sort_keys=True, default=str)}\n"
+                    f"next_required_action={result.get('next_required_action', '') or '-'}\n"
+                    f"next_recommended_command={result.get('next_recommended_command', '') or '.venv-mac/bin/python main.py --strategy-portfolio-research-planner'}\n"
+                    "Research-only. No paper or live approval has been changed.",
+                    flush=True,
+                )
         return
 
     if args.strategy_variant_research_report:
         reporter = StrategyVariantResearchReport()
-        profile_id = args.profile_id or "snapback"
+        profile_id = _resolve_profile_arg(
+            requested_profile_id=args.profile_id,
+            strategy_id=args.strategy_id,
+        )
         if args.json:
             print(
                 json.dumps(
@@ -1247,7 +1387,10 @@ def main() -> None:
 
     if args.strategy_variant_diagnostics:
         reporter = StrategyVariantDiagnosticsReport()
-        profile_id = args.profile_id or "snapback"
+        profile_id = _resolve_profile_arg(
+            requested_profile_id=args.profile_id,
+            strategy_id=args.strategy_id,
+        )
         if args.json:
             print(
                 json.dumps(
@@ -1272,9 +1415,216 @@ def main() -> None:
             )
         return
 
+    if args.strategy_variant_loss_attribution:
+        reporter = StrategyVariantLossAttributionReport()
+        profile_id = _resolve_profile_arg(
+            requested_profile_id=args.profile_id,
+            strategy_id=args.strategy_id,
+        )
+        if args.json:
+            print(
+                json.dumps(
+                    reporter.build_report(
+                        base_strategy_id=args.strategy_id,
+                        profile_id=profile_id,
+                        timeframe=args.timeframe or "1Hour",
+                    ),
+                    default=str,
+                    indent=2,
+                ),
+                flush=True,
+            )
+        else:
+            print(
+                reporter.render(
+                    base_strategy_id=args.strategy_id,
+                    profile_id=profile_id,
+                    timeframe=args.timeframe or "1Hour",
+                ),
+                flush=True,
+            )
+        return
+
+    if args.strategy_variant_loss_filter_sweep:
+        reporter = StrategyVariantLossFilterSweepReport()
+        profile_id = _resolve_profile_arg(
+            requested_profile_id=args.profile_id,
+            strategy_id=args.strategy_id,
+        )
+        if args.json:
+            print(
+                json.dumps(
+                    reporter.build_report(
+                        base_strategy_id=args.strategy_id,
+                        profile_id=profile_id,
+                        timeframe=args.timeframe or "1Hour",
+                    ),
+                    default=str,
+                    indent=2,
+                ),
+                flush=True,
+            )
+        else:
+            print(
+                reporter.render(
+                    base_strategy_id=args.strategy_id,
+                    profile_id=profile_id,
+                    timeframe=args.timeframe or "1Hour",
+                ),
+                flush=True,
+            )
+        return
+
+    if args.strategy_variant_drawdown_regime_attribution:
+        reporter = StrategyVariantDrawdownRegimeAttributionReport()
+        profile_id = _resolve_profile_arg(
+            requested_profile_id=args.profile_id,
+            strategy_id=args.strategy_id,
+        )
+        report_kwargs = {
+            "base_strategy_id": args.strategy_id,
+            "profile_id": profile_id,
+            "timeframe": args.timeframe or "1Hour",
+            "variant_id": args.variant_id or "14996a7d95f1",
+        }
+        if args.json:
+            print(
+                json.dumps(
+                    reporter.build_report(**report_kwargs),
+                    default=str,
+                    indent=2,
+                ),
+                flush=True,
+            )
+        else:
+            print(
+                reporter.render(**report_kwargs),
+                flush=True,
+            )
+        return
+
+    if args.strategy_variant_pullback_severity_regime_filter_branch:
+        reporter = StrategyVariantPullbackSeverityRegimeFilterBranchReport()
+        profile_id = _resolve_profile_arg(
+            requested_profile_id=args.profile_id,
+            strategy_id=args.strategy_id,
+        )
+        report_kwargs = {
+            "base_strategy_id": args.strategy_id,
+            "profile_id": profile_id,
+            "timeframe": args.timeframe or "1Hour",
+            "variant_id": args.variant_id or "14996a7d95f1",
+        }
+        if args.json:
+            print(
+                json.dumps(
+                    reporter.build_report(**report_kwargs),
+                    default=str,
+                    indent=2,
+                ),
+                flush=True,
+            )
+        else:
+            print(
+                reporter.render(**report_kwargs),
+                flush=True,
+            )
+        return
+
+    if args.persist_pullback_severity_filtered_research_candidate:
+        reporter = StrategyVariantPullbackSeverityCandidatePersistenceReport()
+        profile_id = _resolve_profile_arg(
+            requested_profile_id=args.profile_id,
+            strategy_id=args.strategy_id,
+        )
+        report_kwargs = {
+            "base_strategy_id": args.strategy_id,
+            "profile_id": profile_id,
+            "timeframe": args.timeframe or "1Hour",
+            "base_variant_id": args.variant_id or "14996a7d95f1",
+        }
+        if args.json:
+            print(
+                json.dumps(
+                    reporter.build_report(**report_kwargs),
+                    default=str,
+                    indent=2,
+                ),
+                flush=True,
+            )
+        else:
+            print(
+                reporter.render(**report_kwargs),
+                flush=True,
+            )
+        return
+
+    if args.strategy_variant_robustness_validation:
+        reporter = StrategyVariantRobustnessValidationReport()
+        profile_id = _resolve_profile_arg(
+            requested_profile_id=args.profile_id,
+            strategy_id=args.strategy_id,
+        )
+        if args.json:
+            print(
+                json.dumps(
+                    reporter.build_report(
+                        base_strategy_id=args.strategy_id,
+                        profile_id=profile_id,
+                        timeframe=args.timeframe or "1Hour",
+                    ),
+                    default=str,
+                    indent=2,
+                ),
+                flush=True,
+            )
+        else:
+            print(
+                reporter.render(
+                    base_strategy_id=args.strategy_id,
+                    profile_id=profile_id,
+                    timeframe=args.timeframe or "1Hour",
+                ),
+                flush=True,
+            )
+        return
+
+    if args.strategy_variant_forward_validation_watch:
+        reporter = StrategyVariantForwardValidationWatchReport()
+        profile_id = _resolve_profile_arg(
+            requested_profile_id=args.profile_id,
+            strategy_id=args.strategy_id,
+        )
+        if args.json:
+            print(
+                json.dumps(
+                    reporter.build_report(
+                        base_strategy_id=args.strategy_id,
+                        profile_id=profile_id,
+                        timeframe=args.timeframe or "1Hour",
+                    ),
+                    default=str,
+                    indent=2,
+                ),
+                flush=True,
+            )
+        else:
+            print(
+                reporter.render(
+                    base_strategy_id=args.strategy_id,
+                    profile_id=profile_id,
+                    timeframe=args.timeframe or "1Hour",
+                ),
+                flush=True,
+            )
+        return
+
     if args.strategy_loss_diagnosis:
         reporter = StrategyLossDiagnosisReport()
-        profile_id = args.profile_id or "snapback"
+        profile_id = _resolve_profile_arg(
+            requested_profile_id=args.profile_id,
+            strategy_id=args.strategy_id,
+        )
         if args.json:
             print(
                 json.dumps(
@@ -1303,7 +1653,10 @@ def main() -> None:
 
     if args.paper_candidate_audit:
         reporter = PaperCandidateAuditReport()
-        profile_id = args.profile_id or "snapback"
+        profile_id = _resolve_profile_arg(
+            requested_profile_id=args.profile_id,
+            strategy_id=args.strategy_id,
+        )
         if args.json:
             print(
                 json.dumps(
@@ -1332,7 +1685,10 @@ def main() -> None:
 
     if args.candidate_slot_replay_report:
         reporter = CandidateSlotReplayReport()
-        profile_id = args.profile_id or "snapback"
+        profile_id = _resolve_profile_arg(
+            requested_profile_id=args.profile_id,
+            strategy_id=args.strategy_id,
+        )
         try:
             report_kwargs = {
                 "base_strategy_id": args.strategy_id,
@@ -1385,9 +1741,30 @@ def main() -> None:
             print(reporter.render(**report_kwargs), flush=True)
         return
 
+    if args.paper_expectancy_guard_report:
+        reporter = PaperExpectancyGuardReport()
+        report_kwargs = {
+            "strategy_id": args.strategy_id,
+            "profile_id": args.profile_id,
+            "timeframe": args.timeframe or "",
+            "variant_id": args.variant_id,
+        }
+        if args.json:
+            print(json.dumps(reporter.build_report(**report_kwargs), default=str, indent=2), flush=True)
+        else:
+            print(reporter.render(**report_kwargs), flush=True)
+        return
+
     if args.paper_candidate_decision_report:
         _print_operator_report(
             reporter_factory=PaperCandidateDecisionReport,
+            args=args,
+        )
+        return
+
+    if args.paper_execution_decision_report:
+        _print_operator_report(
+            reporter_factory=PaperExecutionDecisionReport,
             args=args,
         )
         return
@@ -1423,8 +1800,12 @@ def main() -> None:
         runner = ResearchProfileBranchRunner()
         options = ResearchProfileBranchOptions(
             base_strategy_id=args.strategy_id,
-            profile_id=args.profile_id or "snapback",
+            profile_id=_resolve_profile_arg(
+                requested_profile_id=args.profile_id,
+                strategy_id=args.strategy_id,
+            ),
             timeframe=args.timeframe or "15Min",
+            base_variant_id=args.base_variant_id or "",
             max_generations=args.max_generations or 50,
             children_per_generation=args.children_per_generation if args.children_per_generation is not None else 10,
             patience_generations=args.patience_generations or 3,
@@ -1448,41 +1829,73 @@ def main() -> None:
         return
 
     if args.symbol_subset_stability_report:
-        reporter = SymbolSubsetStabilityReport()
-        profile_id = args.profile_id or "snapback"
-        if args.json:
+        profile_id = _resolve_profile_arg(
+            requested_profile_id=args.profile_id,
+            strategy_id=args.strategy_id,
+        )
+        if str(args.symbol or "").strip() and bool(args.all_symbols):
             print(
-                json.dumps(
-                    reporter.build_report(
+                "Symbol Subset Stability Report Refused\n"
+                "reason=Use either --symbol or --all-symbols for symbol subset stability, not both.\n"
+                "research_only=yes | paper_trading_allowed=no | live_trading_allowed=no",
+                flush=True,
+            )
+            return
+        if not str(args.symbol or "").strip() and not bool(args.all_symbols):
+            print(
+                "Symbol Subset Stability Report Refused\n"
+                f"reason={MISSING_SYMBOL_MESSAGE}\n"
+                "research_only=yes | paper_trading_allowed=no | live_trading_allowed=no",
+                flush=True,
+            )
+            return
+        reporter = SymbolSubsetStabilityReport()
+        try:
+            if args.json:
+                print(
+                    json.dumps(
+                        reporter.build_report(
+                            base_strategy_id=args.strategy_id,
+                            profile_id=profile_id,
+                            timeframe=args.timeframe or "15Min",
+                            variant_id=args.variant_id,
+                            symbol=args.symbol,
+                            all_symbols=bool(args.all_symbols),
+                            wider_period=bool(args.wider_period),
+                        ),
+                        default=str,
+                        indent=2,
+                    ),
+                    flush=True,
+                )
+            else:
+                print(
+                    reporter.render(
                         base_strategy_id=args.strategy_id,
                         profile_id=profile_id,
                         timeframe=args.timeframe or "15Min",
                         variant_id=args.variant_id,
                         symbol=args.symbol,
+                        all_symbols=bool(args.all_symbols),
                         wider_period=bool(args.wider_period),
                     ),
-                    default=str,
-                    indent=2,
-                ),
-                flush=True,
-            )
-        else:
+                    flush=True,
+                )
+        except ValueError as exc:
             print(
-                reporter.render(
-                    base_strategy_id=args.strategy_id,
-                    profile_id=profile_id,
-                    timeframe=args.timeframe or "15Min",
-                    variant_id=args.variant_id,
-                    symbol=args.symbol,
-                    wider_period=bool(args.wider_period),
-                ),
+                "Symbol Subset Stability Report Refused\n"
+                f"reason={str(exc)}\n"
+                "research_only=yes | paper_trading_allowed=no | live_trading_allowed=no",
                 flush=True,
             )
         return
 
     if args.collect_symbol_replay_evidence:
         reporter = SymbolReplayEvidencePlanReport()
-        profile_id = args.profile_id or "snapback"
+        profile_id = _resolve_profile_arg(
+            requested_profile_id=args.profile_id,
+            strategy_id=args.strategy_id,
+        )
         auto_execute = True if not args.dry_run else False
         if args.json:
             print(
@@ -1516,7 +1929,10 @@ def main() -> None:
 
     if args.strategy_research_planner:
         reporter = StrategyResearchPlannerReport()
-        profile_id = args.profile_id or "snapback"
+        profile_id = _resolve_profile_arg(
+            requested_profile_id=args.profile_id,
+            strategy_id=args.strategy_id,
+        )
         if args.json:
             print(
                 json.dumps(
@@ -1596,12 +2012,17 @@ def main() -> None:
         return
 
     if args.research_god_cycle:
-        runner = ResearchGodCycleRunner()
+        config = load_runtime_config()
+        runner = ResearchGodCycleRunner(config=config)
+        no_notify = bool(args.no_notify) or (
+            not bool(getattr(config, "research_god_cycle_notify_enabled", True))
+            and not bool(args.notify_test)
+        )
         report = runner.run(
             max_steps=args.max_steps or 50,
             max_runtime_minutes=args.max_runtime_minutes or 60,
             dry_run=bool(args.dry_run),
-            no_notify=bool(args.no_notify),
+            no_notify=no_notify,
             notify_test=bool(args.notify_test),
             idea_batch_size=args.idea_batch_size or 5,
             max_generated_ideas=args.max_generated_ideas or 25,
@@ -1906,6 +2327,18 @@ def main() -> None:
         )
         return
 
+    if args.backfill_crypto_historical_bars:
+        runner = HistoricalBackfillRunner()
+        crypto_symbols = _parse_csv_argument(args.crypto_symbols or args.symbols)
+        runner.run_crypto_historical_bars_backfill(
+            years=args.years if args.years > 0 else 3,
+            timeframes=_parse_csv_argument(args.timeframes)
+            or (args.timeframe or "1Hour", "15Min"),
+            crypto_symbols=crypto_symbols,
+            dry_run=bool(args.dry_run),
+        )
+        return
+
     if args.import_crypto_15min_bars:
         if not args.path.strip():
             raise ValueError("--import-crypto-15min-bars requires --path")
@@ -2159,6 +2592,17 @@ def _parse_datetime_argument(value: str) -> datetime | None:
 
 
 def _run_heartbeat_autonomous_learning_once(*, force_research_cycle: bool = False) -> str:
+    heartbeat_disabled_reason = _heartbeat_runtime_disabled_reason()
+    if heartbeat_disabled_reason:
+        return "\n".join(
+            [
+                "Heartbeat Autonomous Learning Once",
+                "status=disabled",
+                f"forced_research_cycle={'yes' if force_research_cycle else 'no'}",
+                "persisted_tick_run=no",
+                f"reason={heartbeat_disabled_reason}",
+            ]
+        )
     config = load_runtime_config()
     ledger = UsageLedger(
         config=config,

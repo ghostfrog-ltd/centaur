@@ -112,6 +112,7 @@ class StrategySignal:
             "strategy_family": self.strategy_family,
             "profile_id": self.profile_id,
             "variant_id": self.variant_id,
+            "timeframe": _timeframe_from_variant_id(self.variant_id),
             "source": self.source,
             "symbol": self.symbol,
             "asset_class": self.asset_class,
@@ -148,6 +149,13 @@ class StrategySignal:
         if self.instrument_ref is not None:
             payload["instrument_ref"] = self.instrument_ref.as_dict()
         return payload
+
+
+def _timeframe_from_variant_id(variant_id: str) -> str:
+    parts = str(variant_id or "").split(":")
+    if len(parts) >= 4 and parts[2]:
+        return parts[2]
+    return ""
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from app.framework.reporting.candidate_paper_readiness import CandidatePaperReadinessReport
+from app.framework.reporting.paper_expectancy_guard import PaperExpectancyGuardReport
 from app.framework.reporting.strategy_portfolio_research_planner import (
     StrategyPortfolioResearchPlannerReport,
 )
@@ -36,12 +38,34 @@ class PaperCandidateDecisionReport:
         )
 
     def build_report(self) -> dict[str, Any]:
-        planner_report = self.portfolio_planner.build_report()
-        ranked = list(planner_report.get("ranked_strategies", []) or [])
-        known_best = self._find_strategy(
-            ranked=ranked,
-            summary=planner_report.get("current_known_best_candidate"),
-        )
+        direct_candidate = self._direct_exact_paper_candidate()
+        if direct_candidate:
+            planner_report = {
+                "ranked_strategies": [direct_candidate],
+                "current_known_best_candidate": {
+                    "base_strategy_id": direct_candidate.get("base_strategy_id", ""),
+                    "profile_id": direct_candidate.get("profile_id", ""),
+                    "timeframe": direct_candidate.get("timeframe", ""),
+                },
+                "portfolio_research_status": "active_exact_paper_candidate",
+                "research_universe_status": "active_exact_paper_candidate",
+                "next_portfolio_action": "monitor_exact_paper_candidate",
+                "next_required_operator_action": "monitor_exact_paper_candidate",
+                "terminal_research_state": "",
+                "no_actionable_reason": "",
+                "next_safe_operator_action": "monitor_exact_paper_candidate",
+                "next_check_command": ".venv-mac/bin/python main.py --paper-expectancy-guard-report",
+                "proposed_next_command": "",
+            }
+            ranked = [direct_candidate]
+            known_best = dict(direct_candidate)
+        else:
+            planner_report = self.portfolio_planner.build_report()
+            ranked = list(planner_report.get("ranked_strategies", []) or [])
+            known_best = self._find_strategy(
+                ranked=ranked,
+                summary=planner_report.get("current_known_best_candidate"),
+            )
         exact_variant = self._exact_variant_context(known_best=known_best)
         status = self._paper_candidate_status(
             known_best=known_best,
@@ -103,6 +127,8 @@ class PaperCandidateDecisionReport:
             "strategy_id": str(known_best.get("base_strategy_id", "") or ""),
             "profile_id": str(known_best.get("profile_id", "") or ""),
             "timeframe": str(known_best.get("timeframe", "") or ""),
+            "paper_execution_enabled": "yes" if bool(getattr(self.config, "paper_execution_enabled", False)) else "no",
+            "paper_kill_switch": "true" if bool(getattr(self.config, "paper_execution_kill_switch", True)) else "false",
             "selected_variant_id": str(exact_variant.get("selected_variant_id", "") or ""),
             "enabled_variant_id": str(exact_variant.get("enabled_variant_id", "") or ""),
             "enabled_exact_variant_id": str(exact_variant.get("enabled_variant_id", "") or ""),
@@ -125,13 +151,51 @@ class PaperCandidateDecisionReport:
                 exact_variant.get("paper_approval_readiness", "blocked_exact_variant_not_resolved") or ""
             ),
             "paper_trading_allowed": "yes" if paper_trading_allowed else "no",
+            "current_candidate_new_entries_allowed": "yes" if paper_trading_allowed else "no",
+            "paper_expectancy_guard_mode": str(
+                exact_variant.get("paper_expectancy_guard_mode", "report_only") or "report_only"
+            ),
+            "paper_expectancy_guard_status": str(
+                exact_variant.get("paper_expectancy_guard_status", "") or ""
+            ),
+            "paper_expectancy_guard_blocked": str(
+                exact_variant.get("paper_expectancy_guard_blocked", "no") or "no"
+            ),
+            "paper_expectancy_guard_reason": str(
+                exact_variant.get("paper_expectancy_guard_reason", "") or ""
+            ),
+            "paper_expectancy_guard_trade_count": int(
+                exact_variant.get("paper_expectancy_guard_trade_count", 0) or 0
+            ),
+            "pre_fix_expectancy_negative": str(
+                exact_variant.get("pre_fix_expectancy_negative", "no") or "no"
+            ),
+            "post_fix_sample_pending": str(
+                exact_variant.get("post_fix_sample_pending", "yes") or "yes"
+            ),
+            "post_fix_trade_count": int(
+                exact_variant.get("post_fix_trade_count", 0) or 0
+            ),
+            "post_fix_expectancy_usd": exact_variant.get("post_fix_expectancy_usd"),
+            "pre_fix_trade_count": int(
+                exact_variant.get("pre_fix_trade_count", 0) or 0
+            ),
+            "pre_fix_expectancy_usd": exact_variant.get("pre_fix_expectancy_usd"),
             "paper_orders_placed": 0,
             "live_orders_placed": 0,
             "live_trading_allowed": "no",
-            "paper_block_reason": self._paper_block_reason(known_best, status),
+            "paper_block_reason": self._paper_block_reason(
+                known_best,
+                status,
+                exact_variant=exact_variant,
+            ),
             "failed_audit_reason": self._failed_audit_reason(known_best),
             "blocked_candidate": self._identity_string(known_best) if status == "blocked" else "",
-            "blocked_reason": self._paper_block_reason(known_best, status),
+            "blocked_reason": self._paper_block_reason(
+                known_best,
+                status,
+                exact_variant=exact_variant,
+            ),
             "latest_followup_verdict": self._latest_followup_verdict(latest_evidence, wide),
             "branch_outcome": branch_outcome,
             "rotation_required": "yes" if rotation.get("rotation_required") else "no",
@@ -165,7 +229,11 @@ class PaperCandidateDecisionReport:
             "permanent_stop_condition": self._permanent_stop_condition(known_best),
             "branch_under_review": str(known_best.get("stopped_branch_name", "") or ""),
             "stopped_branch": str(planner_report.get("stopped_branch", "") or ""),
-            "stopped_reason": self._stopped_reason(known_best, planner_report),
+            "stopped_reason": self._stopped_reason(
+                known_best,
+                planner_report,
+                exact_variant=exact_variant,
+            ),
             "current_sample_size": int(known_best.get("latest_sample_size", 0) or 0),
             "current_net_return_after_costs": float(known_best.get("latest_net_return_after_costs", 0.0) or 0.0),
             "wide_sample_size": int(planner_report.get("wide_sample_size", 0) or 0),
@@ -197,6 +265,8 @@ class PaperCandidateDecisionReport:
             f"strategy_id={report.get('strategy_id', '') or ''}",
             f"profile_id={report.get('profile_id', '') or ''}",
             f"timeframe={report.get('timeframe', '') or ''}",
+            f"paper_execution_enabled={report.get('paper_execution_enabled', 'no') or 'no'}",
+            f"paper_kill_switch={report.get('paper_kill_switch', 'true') or 'true'}",
             f"enabled_variant_id={report.get('enabled_variant_id', '') or ''}",
             f"enabled_exact_variant_id={report.get('enabled_exact_variant_id', '') or ''}",
             f"current_paper_candidate={report.get('current_paper_candidate', '') or ''}",
@@ -207,6 +277,15 @@ class PaperCandidateDecisionReport:
             f"fallbacks_used=[{','.join(str(item) for item in report.get('fallbacks_used', []) or [])}]",
             f"paper_approval_readiness={report.get('paper_approval_readiness', '') or ''}",
             f"paper_trading_allowed={report.get('paper_trading_allowed', '') or ''}",
+            f"current_candidate_new_entries_allowed={report.get('current_candidate_new_entries_allowed', 'no') or 'no'}",
+            f"paper_expectancy_guard_mode={report.get('paper_expectancy_guard_mode', 'report_only') or 'report_only'}",
+            f"paper_expectancy_guard_status={report.get('paper_expectancy_guard_status', '') or ''}",
+            f"paper_expectancy_guard_blocked={report.get('paper_expectancy_guard_blocked', 'no') or 'no'}",
+            f"paper_expectancy_guard_reason={report.get('paper_expectancy_guard_reason', '') or ''}",
+            f"pre_fix_expectancy_negative={report.get('pre_fix_expectancy_negative', 'no') or 'no'}",
+            f"post_fix_sample_pending={report.get('post_fix_sample_pending', 'yes') or 'yes'}",
+            f"post_fix_trade_count={report.get('post_fix_trade_count', 0)}",
+            f"post_fix_expectancy_usd={report.get('post_fix_expectancy_usd', '') if report.get('post_fix_expectancy_usd', None) is not None else ''}",
             f"paper_orders_placed={report.get('paper_orders_placed', '')}",
             f"live_trading_allowed={report.get('live_trading_allowed', '') or ''}",
             f"live_orders_placed={report.get('live_orders_placed', '')}",
@@ -279,14 +358,28 @@ class PaperCandidateDecisionReport:
             return False
         return (
             str(exact_variant.get("paper_trading_allowed", "") or "") == "yes"
+            and str(exact_variant.get("paper_expectancy_guard_blocked", "no") or "no")
+            != "yes"
             and str(exact_variant.get("enabled_exact_variant_exists", "") or "") == "yes"
             and str(exact_variant.get("paper_runtime_uses_candidate_contract", "") or "") == "yes"
             and str(exact_variant.get("paper_approval_readiness", "") or "") == "approved"
         )
 
-    def _paper_block_reason(self, known_best: dict[str, Any], status: str) -> str:
+    def _paper_block_reason(
+        self,
+        known_best: dict[str, Any],
+        status: str,
+        *,
+        exact_variant: dict[str, Any],
+    ) -> str:
         if status != "blocked":
             return ""
+        expectancy_reason = str(
+            exact_variant.get("paper_expectancy_guard_reason", "")
+            or ""
+        ).strip()
+        if expectancy_reason:
+            return expectancy_reason
         audit_verdict = str(((known_best.get("audit_report", {}) or {}).get("audit_verdict", "")) or "")
         if audit_verdict == "paper_candidate_reject_due_to_concentration":
             return "concentration_fragility"
@@ -412,6 +505,20 @@ class PaperCandidateDecisionReport:
         readiness_status = str(readiness.get("paper_approval_readiness", "") or "")
         if paper_allowed:
             readiness_status = "approved"
+        expectancy_report = PaperExpectancyGuardReport(
+            config=self.config,
+            usage_ledger=self.usage_ledger,
+        ).build_report(
+            strategy_id=strategy_id,
+            profile_id=profile_id,
+            timeframe=timeframe,
+            variant_id=variant_id,
+        )
+        expectancy_blocked = (
+            str(expectancy_report.get("guard_blocked", "no") or "no") == "yes"
+        )
+        if expectancy_blocked:
+            paper_allowed = False
         runtime_uses_contract = (
             str(readiness.get("paper_would_execute_exact_same_rules", "") or "") == "yes"
             and str(readiness.get("paper_contract_loaded", "") or "") == "yes"
@@ -431,6 +538,33 @@ class PaperCandidateDecisionReport:
             "fallbacks_used": resolution["fallbacks_used"],
             "paper_approval_readiness": readiness_status,
             "paper_trading_allowed": "yes" if paper_allowed else "no",
+            "paper_expectancy_guard_mode": str(
+                expectancy_report.get("paper_expectancy_guard_mode", "report_only") or "report_only"
+            ),
+            "paper_expectancy_guard_status": str(
+                expectancy_report.get("guard_status", "") or ""
+            ),
+            "paper_expectancy_guard_blocked": "yes" if expectancy_blocked else "no",
+            "paper_expectancy_guard_reason": ",".join(
+                str(item) for item in expectancy_report.get("guard_reasons", []) or []
+            ),
+            "paper_expectancy_guard_trade_count": int(
+                expectancy_report.get("completed_trade_count", 0) or 0
+            ),
+            "pre_fix_expectancy_negative": str(
+                expectancy_report.get("pre_fix_expectancy_negative", "no") or "no"
+            ),
+            "post_fix_sample_pending": str(
+                expectancy_report.get("post_fix_sample_pending", "yes") or "yes"
+            ),
+            "post_fix_trade_count": int(
+                expectancy_report.get("post_fix_completed_trade_count", 0) or 0
+            ),
+            "post_fix_expectancy_usd": expectancy_report.get("post_fix_realised_expectancy_usd"),
+            "pre_fix_trade_count": int(
+                expectancy_report.get("pre_fix_completed_trade_count", 0) or 0
+            ),
+            "pre_fix_expectancy_usd": expectancy_report.get("pre_fix_realised_expectancy_usd"),
         }
 
     def _exit_contract_resolution_context(
@@ -484,6 +618,41 @@ class PaperCandidateDecisionReport:
             timeframe=timeframe,
         )
         return [dict(row) for row in list(rows or [])]
+
+    def _direct_exact_paper_candidate(self) -> dict[str, Any]:
+        promotions = list(
+            getattr(self.usage_ledger, "list_strategy_promotions", lambda: [])() or []
+        )
+        approved = [dict(item) for item in promotions if bool(item.get("paper_approved"))]
+        approved.sort(
+            key=lambda item: _sort_time_key(item.get("updated_at")),
+            reverse=True,
+        )
+        for promotion in approved:
+            strategy_id = str(promotion.get("strategy_id", "") or "").strip()
+            profile_id = str(promotion.get("profile_id", "") or "").strip()
+            definitions = self._variant_definitions(
+                strategy_id=strategy_id,
+                profile_id=profile_id,
+                timeframe="",
+            )
+            enabled = [dict(item) for item in definitions if bool(item.get("enabled"))]
+            enabled.sort(
+                key=lambda item: _sort_time_key(item.get("created_at")),
+                reverse=True,
+            )
+            if not enabled:
+                continue
+            selected = enabled[0]
+            return {
+                "base_strategy_id": strategy_id,
+                "profile_id": profile_id,
+                "timeframe": str(selected.get("timeframe", "") or "").strip(),
+                "selected_variant_id": str(selected.get("variant_id", "") or "").strip(),
+                "variant_id": str(selected.get("variant_id", "") or "").strip(),
+                "research_status": "paper_candidate_requires_manual_approval",
+            }
+        return {}
 
     def _recommended_next_command(
         self,
@@ -558,8 +727,18 @@ class PaperCandidateDecisionReport:
             return "wider replay remains negative, unstable, or concentrated after required out-of-sample validation"
         return "candidate remains below paper-candidate quality requirements after required validation"
 
-    def _stopped_reason(self, known_best: dict[str, Any], planner_report: dict[str, Any]) -> str:
-        audit_reason = self._paper_block_reason(known_best, "blocked")
+    def _stopped_reason(
+        self,
+        known_best: dict[str, Any],
+        planner_report: dict[str, Any],
+        *,
+        exact_variant: dict[str, Any],
+    ) -> str:
+        audit_reason = self._paper_block_reason(
+            known_best,
+            "blocked",
+            exact_variant=exact_variant,
+        )
         if audit_reason:
             return audit_reason
         return str(planner_report.get("stopped_reason", "") or "")
@@ -843,3 +1022,14 @@ class PaperCandidateDecisionReport:
         if execution_status == "executed_research_only":
             return "unknown"
         return "still_concentrated"
+
+
+def _sort_time_key(value: Any) -> tuple[int, str]:
+    if isinstance(value, datetime):
+        return (1, value.isoformat())
+    if value in (None, ""):
+        return (0, "")
+    try:
+        return (1, datetime.fromisoformat(str(value).replace("Z", "+00:00")).isoformat())
+    except ValueError:
+        return (0, str(value))

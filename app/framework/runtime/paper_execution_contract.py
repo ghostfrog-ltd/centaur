@@ -39,14 +39,25 @@ def find_variant_definition(
     lister = getattr(usage_ledger, "list_strategy_variant_definitions", None)
     if not callable(lister):
         return {}
+    normalized_variant_id = str(variant_id or "").strip()
     rows = lister(
         base_strategy_id=str(strategy_id or "").strip(),
         profile_id=str(profile_id or "").strip(),
         timeframe=str(timeframe or "").strip(),
     )
     for row in list(rows or []):
-        if str(row.get("variant_id", "") or "").strip() == str(variant_id or "").strip():
+        row_variant_id = str(row.get("variant_id", "") or "").strip()
+        if row_variant_id == normalized_variant_id:
             return dict(row)
+    if normalized_variant_id:
+        suffix_matches = [
+            dict(row)
+            for row in list(rows or [])
+            if str(row.get("variant_id", "") or "").strip().split(":")[-1]
+            == normalized_variant_id
+        ]
+        if len(suffix_matches) == 1:
+            return suffix_matches[0]
     return {}
 
 

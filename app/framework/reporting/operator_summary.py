@@ -39,11 +39,22 @@ class OperatorSummaryReport:
         quality = dict(report.get("evidence_quality", {}) or {})
         freshness = dict(report.get("freshness_diagnostics", {}) or {})
         stuck = dict(report.get("stuck_analysis", {}) or {})
-        closest = list(report.get("closest_to_promotion", []) or [])
-        closest_item = closest[0] if closest else {}
+        promotion_candidates = dict(report.get("promotion_candidates", {}) or {})
+        closest_item = dict(
+            promotion_candidates.get("closest_candidate_by_promotion_score_gap", {}) or {}
+        )
+        best_positive = dict(
+            promotion_candidates.get("best_positive_edge_research_candidate", {}) or {}
+        )
+        legacy_closest = list(report.get("closest_to_promotion", []) or [])
+        if not promotion_candidates and not closest_item and legacy_closest:
+            closest_item = dict(legacy_closest[0])
         now = datetime.now().astimezone()
         latest_cycle_dt = self._parse_dt(report.get("learning", {}).get("latest_persisted_cycle_time"))
         latest_tick = self._latest_tick_run()
+        runtime_order_blocker = self._runtime_order_blocker(latest_tick)
+        paper_candidate_runtime = self._paper_candidate_runtime_report()
+        forward_watch = self._crypto_pullback_forward_validation_watch()
         latest_tick_dt = self._parse_dt((latest_tick or {}).get("started_at"))
         latest_tick_age = self._format_timedelta(now - latest_tick_dt) if latest_tick_dt else "unknown"
         heartbeat_running = self._heartbeat_running(now=now, latest_tick_dt=latest_tick_dt)
@@ -102,6 +113,7 @@ class OperatorSummaryReport:
             latest_cycle_fresh=latest_cycle_fresh,
             next_expected_cycle_dt=next_expected_cycle_dt,
             strategy_evidence_stuck=strategy_evidence_stuck,
+            runtime_order_blocker=runtime_order_blocker,
         )
 
         return {
@@ -130,14 +142,24 @@ class OperatorSummaryReport:
             "replay_windows_advancing": replay_windows_advancing,
             "strategy_evidence_improving": "yes" if strategy_evidence_improving else "no",
             "strategy_evidence_stuck": strategy_evidence_stuck,
+            "current_paper_armed_candidate": paper_candidate_runtime,
+            "crypto_pullback_forward_validation_watch": forward_watch,
+            "best_positive_edge_research_candidate": self._operator_candidate(best_positive),
+            "closest_candidate_by_promotion_score_gap": {
+                "strategy_id": closest_item.get("strategy_id", "-"),
+                "profile_id": closest_item.get("profile_id", "-"),
+                "checkpoint": closest_item.get("best_checkpoint", "-"),
+                "promotion_readiness_score": closest_item.get("promotion_readiness_score", "-"),
+                "promotion_score_gap": closest_item.get("promotion_score_gap", "-"),
+                "warning": closest_item.get("promotion_warning", "-"),
+            },
             "closest_to_promotion": {
                 "strategy_id": closest_item.get("strategy_id", "-"),
                 "profile_id": closest_item.get("profile_id", "-"),
                 "checkpoint": closest_item.get("best_checkpoint", "-"),
-                "distance_to_paper_candidate": closest_item.get(
-                    "distance_to_paper_candidate", "-"
-                ),
+                "distance_to_paper_candidate": closest_item.get("distance_to_paper_candidate", "-"),
             },
+            "runtime_order_blocker": runtime_order_blocker,
             "why_no_trades_happening": why_no_trades,
             "broker_orders_created": int(learning.get("broker_orders_created", 0) or 0),
             "live_orders_created": int(learning.get("live_orders_created", 0) or 0),
@@ -174,6 +196,140 @@ class OperatorSummaryReport:
         except Exception:
             return None
         return row if isinstance(row, dict) else None
+
+    def _paper_candidate_runtime_report(self) -> dict[str, Any]:
+        try:
+            from app.framework.reporting.paper_candidate_decision_report import (
+                PaperCandidateDecisionReport,
+            )
+
+            report = PaperCandidateDecisionReport(
+                config=self.config,
+                usage_ledger=self.usage_ledger,
+            ).build_report()
+        except Exception as exc:
+            return {
+                "status": "unknown",
+                "candidate": "-",
+                "paper_trading_allowed": "unknown",
+                "paper_candidate_status": "unknown",
+                "reason": f"paper_candidate_decision_unavailable:{type(exc).__name__}",
+            }
+        candidate = str(report.get("current_paper_candidate", "") or "").strip()
+        identity = "/".join(
+            part
+            for part in [
+                str(report.get("strategy_id", "") or "").strip(),
+                str(report.get("profile_id", "") or "").strip(),
+                str(report.get("timeframe", "") or "").strip(),
+                candidate,
+            ]
+            if part
+        )
+        return {
+            "status": "known",
+            "candidate": identity or "-",
+            "paper_trading_allowed": str(report.get("paper_trading_allowed", "no") or "no"),
+            "paper_candidate_status": str(report.get("paper_candidate_status", "") or "-"),
+            "enabled_exact_variant_id": str(report.get("enabled_exact_variant_id", "") or ""),
+            "paper_runtime_uses_candidate_contract": str(
+                report.get("paper_runtime_uses_candidate_contract", "no") or "no"
+            ),
+            "reason": str(
+                report.get("paper_block_reason", "")
+                or report.get("blocked_reason", "")
+                or report.get("next_required_operator_action", "")
+                or "-"
+            ),
+        }
+
+    def _crypto_pullback_forward_validation_watch(self) -> dict[str, Any]:
+        try:
+            from app.framework.reporting.crypto_pullback_forward_watch_status import (
+                CryptoPullbackForwardWatchStatus,
+            )
+
+            return CryptoPullbackForwardWatchStatus(
+                config=self.config,
+                usage_ledger=self.usage_ledger,
+            ).build_summary()
+        except Exception as exc:
+            return {
+                "status": "unavailable",
+                "reason": f"{type(exc).__name__}:{exc}",
+                "branch_count_under_forward_watch": 0,
+                "newest_freeze_timestamp": "-",
+                "new_forward_decisions_since_freeze": 0,
+                "best_forward_verdict": "too_early",
+                "any_branch_confirming": "no",
+                "any_branch_degrading": "no",
+                "any_branch_failed": "no",
+                "paper_approval_reminder": "no_branch_paper_approved; monitoring_only",
+            }
+
+    def _runtime_order_blocker(self, latest_tick: dict[str, Any] | None) -> dict[str, Any]:
+        snapshot = (latest_tick or {}).get("state_snapshot_json", {})
+        if not isinstance(snapshot, dict):
+            return {
+                "primary_stage": "unknown",
+                "market_reason": "unknown",
+                "cfo_reason": "unknown",
+                "proposals_created": 0,
+                "approved_trades": 0,
+                "rejected_trades": 0,
+                "orders_submitted": 0,
+            }
+        market_gate = self._as_dict(snapshot.get("market_gate"))
+        shadow_proposals = self._as_dict(snapshot.get("shadow_trade_proposals"))
+        risk_cfo = self._as_dict(snapshot.get("risk_cfo"))
+        execution = self._as_dict(snapshot.get("execution"))
+        raw_signals = int(self._as_dict(snapshot.get("raw_signals")).get("signals_generated", 0) or 0)
+        proposals_created = int(shadow_proposals.get("proposals_created", 0) or 0)
+        approved_trades = int(risk_cfo.get("approved_trades", 0) or 0)
+        rejected_trades = int(risk_cfo.get("rejected_trades", 0) or 0)
+        if raw_signals <= 0:
+            primary_stage = "no_raw_signals"
+        elif proposals_created <= 0:
+            primary_stage = "no_shadow_proposals"
+        elif approved_trades <= 0 and rejected_trades > 0:
+            primary_stage = "proposal_rejected"
+        elif approved_trades > 0:
+            primary_stage = "trade_approved"
+        else:
+            primary_stage = "hold"
+        return {
+            "primary_stage": primary_stage,
+            "market_reason": str(market_gate.get("reason", "") or "unknown"),
+            "cfo_reason": str(risk_cfo.get("reason", "") or "unknown"),
+            "proposals_created": proposals_created,
+            "approved_trades": approved_trades,
+            "rejected_trades": rejected_trades,
+            "orders_submitted": int(execution.get("orders_submitted", 0) or 0),
+        }
+
+    def _as_dict(self, value: Any) -> dict[str, Any]:
+        return value if isinstance(value, dict) else {}
+
+    def _operator_candidate(self, item: dict[str, Any]) -> dict[str, Any]:
+        if not item:
+            return {
+                "strategy_id": "-",
+                "profile_id": "-",
+                "checkpoint": "-",
+                "net_return": "-",
+                "win_rate": "-",
+                "promotion_score_gap": "-",
+                "warning": "-",
+            }
+        return {
+            "strategy_id": item.get("strategy_id", "-"),
+            "profile_id": item.get("profile_id", "-"),
+            "checkpoint": item.get("best_checkpoint", "-"),
+            "net_return": item.get("current_net_return", "-"),
+            "win_rate": item.get("current_win_rate", "-"),
+            "promotion_score_gap": item.get("promotion_score_gap", "-"),
+            "warning": item.get("promotion_warning", "-"),
+        }
 
     def _parse_dt(self, value: Any) -> datetime | None:
         if isinstance(value, datetime):
@@ -258,6 +414,7 @@ class OperatorSummaryReport:
         latest_cycle_fresh: str,
         next_expected_cycle_dt: datetime | None,
         strategy_evidence_stuck: str,
+        runtime_order_blocker: dict[str, Any],
     ) -> str:
         stuck = dict(report.get("stuck_analysis", {}) or {})
         dominant_blocker = str(stuck.get("dominant_blocker", "-") or "-")
@@ -277,14 +434,21 @@ class OperatorSummaryReport:
                 "Current data is stale between scheduled research cycles, and strategy evidence remains stuck because no profile is promotion eligible."
             )
         if heartbeat_running == "yes" and latest_cycle_fresh == "yes" and strategy_evidence_stuck == "yes":
+            stage = str(runtime_order_blocker.get("primary_stage", "unknown") or "unknown")
+            cfo_reason = str(runtime_order_blocker.get("cfo_reason", "unknown") or "unknown")
+            market_reason = str(runtime_order_blocker.get("market_reason", "unknown") or "unknown")
             return (
                 "Centaur's heartbeat is running, but no newer research cycle is due yet. "
-                "Strategy evidence remains stuck because no profile is promotion eligible."
+                "Strategy evidence remains stuck because no profile is promotion eligible. "
+                f"Runtime order blocker: stage={stage}, cfo={cfo_reason}, market={market_reason}."
             )
         if system_healthy:
+            stage = str(runtime_order_blocker.get("primary_stage", "unknown") or "unknown")
+            cfo_reason = str(runtime_order_blocker.get("cfo_reason", "unknown") or "unknown")
             return (
                 "Centaur is operating correctly and collecting fresh replay evidence, "
-                "but strategy evidence is not improving."
+                "but strategy evidence is not improving. "
+                f"Runtime order blocker: stage={stage}, cfo={cfo_reason}."
             )
         if next_expected_cycle_dt is not None:
             return (
@@ -332,6 +496,31 @@ class OperatorSummaryReport:
                 "checkpoint": "-",
                 "distance_to_paper_candidate": "-",
             },
+            "current_paper_armed_candidate": {
+                "status": "unknown",
+                "candidate": "-",
+                "paper_trading_allowed": "unknown",
+                "paper_candidate_status": "unknown",
+                "reason": "operator_summary_degraded",
+            },
+            "best_positive_edge_research_candidate": self._operator_candidate({}),
+            "closest_candidate_by_promotion_score_gap": {
+                "strategy_id": "-",
+                "profile_id": "-",
+                "checkpoint": "-",
+                "promotion_readiness_score": "-",
+                "promotion_score_gap": "-",
+                "warning": "-",
+            },
+            "runtime_order_blocker": {
+                "primary_stage": "unknown",
+                "market_reason": "unknown",
+                "cfo_reason": "unknown",
+                "proposals_created": 0,
+                "approved_trades": 0,
+                "rejected_trades": 0,
+                "orders_submitted": 0,
+            },
             "why_no_trades_happening": (
                 "Operator summary is running in a lightweight test/runtime context "
                 "without full persisted self-improvement query support."
@@ -356,7 +545,11 @@ class OperatorSummaryReport:
 
     def render(self) -> str:
         report = self.build_report()
-        closest = dict(report.get("closest_to_promotion", {}) or {})
+        paper = dict(report.get("current_paper_armed_candidate", {}) or {})
+        positive = dict(report.get("best_positive_edge_research_candidate", {}) or {})
+        closest = dict(report.get("closest_candidate_by_promotion_score_gap", {}) or {})
+        runtime = dict(report.get("runtime_order_blocker", {}) or {})
+        watch = dict(report.get("crypto_pullback_forward_validation_watch", {}) or {})
         lines = [
             "Operator Summary",
             f"system_healthy={report.get('system_healthy', '-')}",
@@ -385,11 +578,33 @@ class OperatorSummaryReport:
             f"{report.get('strategy_evidence_stuck', '-')}",
             f"self_improvement_status={report.get('self_improvement_status', '-')}",
             f"dominant_blocker={report.get('dominant_blocker', '-')}",
-            f"closest_strategy_id={closest.get('strategy_id', '-')}",
-            f"closest_profile_id={closest.get('profile_id', '-')}",
-            f"closest_checkpoint={closest.get('checkpoint', '-')}",
-            "closest_distance_to_paper_candidate="
-            f"{closest.get('distance_to_paper_candidate', '-')}",
+            f"current_paper_armed_candidate={paper.get('candidate', '-')}",
+            f"current_paper_trading_allowed={paper.get('paper_trading_allowed', '-')}",
+            f"current_paper_candidate_status={paper.get('paper_candidate_status', '-')}",
+            f"current_paper_runtime_reason={paper.get('reason', '-')}",
+            "crypto_pullback_forward_watch="
+            f"branches={watch.get('branch_count_under_forward_watch', 0)}"
+            f" | newest_freeze_timestamp={watch.get('newest_freeze_timestamp', '-')}"
+            f" | new_forward_decisions_since_freeze={watch.get('new_forward_decisions_since_freeze', 0)}"
+            f" | best_forward_verdict={watch.get('best_forward_verdict', '-')}"
+            f" | any_confirming={watch.get('any_branch_confirming', '-')}"
+            f" | any_degrading={watch.get('any_branch_degrading', '-')}"
+            f" | any_failed={watch.get('any_branch_failed', '-')}"
+            f" | paper_approval_reminder={watch.get('paper_approval_reminder', '-')}",
+            "best_positive_edge_research_candidate="
+            f"{positive.get('strategy_id', '-')}/{positive.get('profile_id', '-')}"
+            f" @ {positive.get('checkpoint', '-')}",
+            f"best_positive_edge_net_return={positive.get('net_return', '-')}",
+            f"best_positive_edge_win_rate={positive.get('win_rate', '-')}",
+            f"closest_gap_strategy_id={closest.get('strategy_id', '-')}",
+            f"closest_gap_profile_id={closest.get('profile_id', '-')}",
+            f"closest_gap_checkpoint={closest.get('checkpoint', '-')}",
+            f"closest_promotion_score_gap={closest.get('promotion_score_gap', '-')}",
+            f"closest_promotion_warning={closest.get('warning', '-')}",
+            f"runtime_order_stage={runtime.get('primary_stage', '-')}",
+            f"runtime_market_reason={runtime.get('market_reason', '-')}",
+            f"runtime_cfo_reason={runtime.get('cfo_reason', '-')}",
+            f"runtime_proposals_created={runtime.get('proposals_created', 0)}",
             "why_no_trades_happening="
             f"{report.get('why_no_trades_happening', '-')}",
             f"broker_orders_created={report.get('broker_orders_created', 0)}",
@@ -414,7 +629,11 @@ class OperatorSummaryReport:
 
     def render_slack(self) -> str:
         report = self.build_report()
-        closest = dict(report.get("closest_to_promotion", {}) or {})
+        paper = dict(report.get("current_paper_armed_candidate", {}) or {})
+        positive = dict(report.get("best_positive_edge_research_candidate", {}) or {})
+        closest = dict(report.get("closest_candidate_by_promotion_score_gap", {}) or {})
+        runtime = dict(report.get("runtime_order_blocker", {}) or {})
+        watch = dict(report.get("crypto_pullback_forward_validation_watch", {}) or {})
         lines = [
             "*PROJECT CENTAUR OPERATOR SUMMARY*",
             f"*System healthy:* {report.get('system_healthy', '-')}",
@@ -441,9 +660,30 @@ class OperatorSummaryReport:
             f"{report.get('strategy_evidence_improving', '-')}",
             "*Strategy evidence stuck:* "
             f"{report.get('strategy_evidence_stuck', '-')}",
-            f"*Closest to promotion:* {closest.get('strategy_id', '-')}/{closest.get('profile_id', '-')}"
+            f"*Current paper-armed candidate:* {paper.get('candidate', '-')}"
+            f" allowed={paper.get('paper_trading_allowed', '-')}"
+            f" status={paper.get('paper_candidate_status', '-')}",
+            "*Crypto pullback forward watch:* "
+            f"branches={watch.get('branch_count_under_forward_watch', 0)} "
+            f"newest_freeze={watch.get('newest_freeze_timestamp', '-')} "
+            f"new_forward_decisions={watch.get('new_forward_decisions_since_freeze', 0)} "
+            f"best_verdict={watch.get('best_forward_verdict', '-')} "
+            f"confirming={watch.get('any_branch_confirming', '-')} "
+            f"degrading={watch.get('any_branch_degrading', '-')} "
+            f"failed={watch.get('any_branch_failed', '-')} "
+            f"{watch.get('paper_approval_reminder', '-')}",
+            f"*Best positive-edge research:* {positive.get('strategy_id', '-')}/{positive.get('profile_id', '-')}"
+            f" @ {positive.get('checkpoint', '-')}"
+            f" net={positive.get('net_return', '-')}"
+            f" win={positive.get('win_rate', '-')}",
+            f"*Closest by promotion score gap:* {closest.get('strategy_id', '-')}/{closest.get('profile_id', '-')}"
             f" @ {closest.get('checkpoint', '-')}"
-            f" distance={closest.get('distance_to_paper_candidate', '-')}",
+            f" promotion_score_gap={closest.get('promotion_score_gap', '-')}"
+            f" warning={closest.get('warning', '-')}",
+            f"*Runtime order blocker:* stage={runtime.get('primary_stage', '-')}"
+            f" cfo={runtime.get('cfo_reason', '-')}"
+            f" market={runtime.get('market_reason', '-')}"
+            f" proposals={runtime.get('proposals_created', 0)}",
             f"*Why no trades:* {report.get('why_no_trades_happening', '-')}",
             "*Approvals/orders:* "
             f"broker_orders_created={report.get('broker_orders_created', 0)}, "
@@ -455,7 +695,11 @@ class OperatorSummaryReport:
 
     def render_email(self) -> str:
         report = self.build_report()
-        closest = dict(report.get("closest_to_promotion", {}) or {})
+        paper = dict(report.get("current_paper_armed_candidate", {}) or {})
+        positive = dict(report.get("best_positive_edge_research_candidate", {}) or {})
+        closest = dict(report.get("closest_candidate_by_promotion_score_gap", {}) or {})
+        runtime = dict(report.get("runtime_order_blocker", {}) or {})
+        watch = dict(report.get("crypto_pullback_forward_validation_watch", {}) or {})
         header = [
             "============================================================",
             "||            PROJECT CENTAUR OPERATOR SUMMARY            ||",
@@ -487,10 +731,35 @@ class OperatorSummaryReport:
             f"Strategy evidence stuck: {report.get('strategy_evidence_stuck', '-')}",
             f"Self improvement status: {report.get('self_improvement_status', '-')}",
             f"Dominant blocker: {report.get('dominant_blocker', '-')}",
-            "Closest to promotion: "
+            "Current paper-armed candidate: "
+            f"{paper.get('candidate', '-')} "
+            f"allowed={paper.get('paper_trading_allowed', '-')} "
+            f"status={paper.get('paper_candidate_status', '-')} "
+            f"reason={paper.get('reason', '-')}",
+            "Crypto pullback forward watch: "
+            f"branches={watch.get('branch_count_under_forward_watch', 0)} "
+            f"newest_freeze={watch.get('newest_freeze_timestamp', '-')} "
+            f"new_forward_decisions={watch.get('new_forward_decisions_since_freeze', 0)} "
+            f"best_verdict={watch.get('best_forward_verdict', '-')} "
+            f"confirming={watch.get('any_branch_confirming', '-')} "
+            f"degrading={watch.get('any_branch_degrading', '-')} "
+            f"failed={watch.get('any_branch_failed', '-')} "
+            f"{watch.get('paper_approval_reminder', '-')}",
+            "Best positive-edge research candidate: "
+            f"{positive.get('strategy_id', '-')}/{positive.get('profile_id', '-')}"
+            f" @ {positive.get('checkpoint', '-')}"
+            f" net={positive.get('net_return', '-')}"
+            f" win={positive.get('win_rate', '-')}",
+            "Closest by promotion score gap: "
             f"{closest.get('strategy_id', '-')}/{closest.get('profile_id', '-')}"
             f" @ {closest.get('checkpoint', '-')}"
-            f" (distance {closest.get('distance_to_paper_candidate', '-')})",
+            f" promotion_score_gap={closest.get('promotion_score_gap', '-')}"
+            f" warning={closest.get('warning', '-')}",
+            "Runtime order blocker: "
+            f"stage={runtime.get('primary_stage', '-')} "
+            f"cfo={runtime.get('cfo_reason', '-')} "
+            f"market={runtime.get('market_reason', '-')} "
+            f"proposals={runtime.get('proposals_created', 0)}",
             "",
             "Why no trades are happening:",
             f"{report.get('why_no_trades_happening', '-')}",

@@ -5,6 +5,7 @@ set -eu
 PROJECT_ROOT="/Volumes/Bob/www/ghostfrog-centaur"
 LOCK_DIR="/tmp/ghostfrog-centaur-control.lock"
 LOG_FILE="$PROJECT_ROOT/logs/control_tick.log"
+DISABLE_FILE="$PROJECT_ROOT/.runtime/control_heartbeat.disabled"
 PYTHON_CANDIDATES=(
   "$PROJECT_ROOT/.venv-mac/bin/python"
   "$PROJECT_ROOT/.venv/bin/python"
@@ -38,6 +39,11 @@ resolve_python_bin() {
 
 if [[ ! -t 1 ]]; then
   exec >>"$LOG_FILE" 2>&1
+fi
+
+if [[ -f "$DISABLE_FILE" ]]; then
+  echo "[$(timestamp)] Control tick disabled by $DISABLE_FILE; cron ping acknowledged, no runtime work started."
+  exit 0
 fi
 
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then

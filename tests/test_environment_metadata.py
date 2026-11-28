@@ -125,6 +125,54 @@ class EnvironmentMetadataTests(unittest.TestCase):
         self.assertEqual(row["raw_json"]["exit_quality_audit"]["schema_version"], 1)
         self.assertTrue(row["raw_json"]["exit_quality_audit"]["target_touch_flags"]["1.75"])
 
+    def test_order_refresh_preserves_exit_trigger_evidence_payload(self) -> None:
+        captured_at = datetime.now().astimezone()
+        self.ledger.record_paper_trade_orders(
+            tick_id="test-tick",
+            captured_at=captured_at,
+            orders=[
+                {
+                    "id": "exit-order-2",
+                    "symbol": "AAPL",
+                    "side": "sell",
+                    "status": "new",
+                    "broker_id": "alpaca_paper",
+                    "exit_trigger_evidence": {
+                        "schema_version": 1,
+                        "trigger_source": "latest_bar_low",
+                        "trigger_price": 98.5,
+                        "stop_condition_met": True,
+                        "which_condition_won": "stop_loss_hit",
+                    },
+                }
+            ],
+        )
+        self.ledger.record_paper_trade_orders(
+            tick_id="test-tick-2",
+            captured_at=captured_at + timedelta(minutes=1),
+            orders=[
+                {
+                    "id": "exit-order-2",
+                    "symbol": "AAPL",
+                    "side": "sell",
+                    "status": "filled",
+                    "broker_id": "alpaca_paper",
+                    "filled_avg_price": 99.0,
+                }
+            ],
+        )
+
+        row = self.ledger.list_recent_paper_trade_orders(limit=1)[0]
+
+        self.assertEqual(row["status"], "filled")
+        self.assertEqual(row["raw_json"]["exit_trigger_evidence"]["schema_version"], 1)
+        self.assertEqual(row["raw_json"]["exit_trigger_evidence"]["trigger_source"], "latest_bar_low")
+        self.assertTrue(row["raw_json"]["exit_trigger_evidence"]["stop_condition_met"])
+        self.assertEqual(
+            row["raw_json"]["exit_trigger_evidence"]["which_condition_won"],
+            "stop_loss_hit",
+        )
+
     def test_fitness_snapshots_carry_evidence_origin(self) -> None:
         self.ledger.record_strategy_fitness_snapshots(
             tick_id="test-tick",

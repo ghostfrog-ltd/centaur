@@ -130,6 +130,11 @@ def build_shadow_proposals(
             "strategy_id": strategy_id,
             "strategy_family": str(signal.get("strategy_family", "")),
             "profile_id": str(signal.get("profile_id", "")),
+            "timeframe": str(signal.get("timeframe", "")),
+            "variant_id": str(signal.get("variant_id", "")),
+            "exact_variant_id": str(
+                signal.get("exact_variant_id") or signal.get("variant_id", "") or ""
+            ),
             "source": source,
             "symbol": symbol,
             "asset_class": str(signal.get("asset_class", "equity")),
@@ -141,7 +146,9 @@ def build_shadow_proposals(
             "signal_score": signal_score,
             "signal_confidence": round(float(signal.get("confidence", 0) or 0), 6),
             "confidence": round(float(signal.get("confidence", 0) or 0), 6),
+            "movement_pct": _to_float(signal.get("movement_pct")),
             "allocation_status": str(signal.get("allocation_status", "")).strip(),
+            "allocation_identity_check": signal.get("allocation_identity_check", {}),
             "fitness_composite_score": _to_float(signal.get("fitness_composite_score")),
             "fitness_sample_weight": _to_float(signal.get("fitness_sample_weight")),
             "fitness_checkpoints_evaluated": int(

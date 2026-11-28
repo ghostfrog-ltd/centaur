@@ -106,6 +106,12 @@ class RuntimeConfig:
     research_cycle_min_interval_minutes: int
     forced_one_shot_research_max_runtime_seconds: int
     autonomous_runtime_phase_max_iterations: int
+    research_god_cycle_enabled: bool
+    research_god_cycle_notify_enabled: bool
+    research_god_cycle_max_steps: int
+    research_god_cycle_max_runtime_minutes: int
+    research_god_cycle_idea_batch_size: int
+    research_god_cycle_max_generated_ideas: int
     postgres_read_retry_max_attempts: int
     pre_replay_historical_refresh_enabled: bool
     pre_replay_historical_refresh_dry_run: bool
@@ -601,6 +607,30 @@ def load_runtime_config() -> RuntimeConfig:
         autonomous_runtime_phase_max_iterations=_parse_int(
             os.getenv("AUTONOMOUS_RUNTIME_PHASE_MAX_ITERATIONS"),
             default=24,
+        ),
+        research_god_cycle_enabled=_parse_bool(
+            os.getenv("RESEARCH_GOD_CYCLE_ENABLED"),
+            default=True,
+        ),
+        research_god_cycle_notify_enabled=_parse_bool(
+            os.getenv("RESEARCH_GOD_CYCLE_NOTIFY_ENABLED"),
+            default=True,
+        ),
+        research_god_cycle_max_steps=_parse_int(
+            os.getenv("RESEARCH_GOD_CYCLE_MAX_STEPS"),
+            default=0,
+        ),
+        research_god_cycle_max_runtime_minutes=_parse_int(
+            os.getenv("RESEARCH_GOD_CYCLE_MAX_RUNTIME_MINUTES"),
+            default=0,
+        ),
+        research_god_cycle_idea_batch_size=_parse_int(
+            os.getenv("RESEARCH_GOD_CYCLE_IDEA_BATCH_SIZE"),
+            default=0,
+        ),
+        research_god_cycle_max_generated_ideas=_parse_int(
+            os.getenv("RESEARCH_GOD_CYCLE_MAX_GENERATED_IDEAS"),
+            default=0,
         ),
         postgres_read_retry_max_attempts=_parse_int(
             os.getenv("POSTGRES_READ_RETRY_MAX_ATTEMPTS"),

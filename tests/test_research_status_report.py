@@ -75,7 +75,7 @@ class _ResearchLedger:
 class ResearchStatusReportTests(unittest.TestCase):
     def test_render_surfaces_recommendations_blockers_and_manual_approval_state(self) -> None:
         tz = ZoneInfo("UTC")
-        report = ResearchStatusReport(
+        reporter = ResearchStatusReport(
             config=SimpleNamespace(),
             usage_ledger=_ResearchLedger(
                 [
@@ -136,7 +136,19 @@ class ResearchStatusReportTests(unittest.TestCase):
                     }
                 ],
             ),
-        ).render()
+        )
+        reporter._crypto_pullback_forward_validation_watch = lambda: {
+            "status": "ok",
+            "branch_count_under_forward_watch": 4,
+            "newest_freeze_timestamp": datetime(2026, 6, 21, 20, 49, tzinfo=tz),
+            "new_forward_decisions_since_freeze": 12,
+            "best_forward_verdict": "confirming",
+            "any_branch_confirming": "yes",
+            "any_branch_degrading": "no",
+            "any_branch_failed": "no",
+            "paper_approval_reminder": "no_branch_paper_approved; monitoring_only",
+        }
+        report = reporter.render()
 
         self.assertIn("last_research_cycle_time=2026-06-06T10:00:00+00:00", report)
         self.assertIn("timeframes_used=15Min,1Hour", report)
@@ -154,6 +166,10 @@ class ResearchStatusReportTests(unittest.TestCase):
         self.assertIn("blocker_reasons=research_only_strategy,manual_promotion_required,timeframe:1Min/timeframe_not_present_in_historical_store", report)
         self.assertIn("backtest_evidence_in_allocation=paper:no/live:no", report)
         self.assertIn("broker_paper_approved=no", report)
+        self.assertIn("crypto_pullback_forward_watch=branches=4", report)
+        self.assertIn("new_forward_decisions_since_freeze=12", report)
+        self.assertIn("best_forward_verdict=confirming", report)
+        self.assertIn("paper_approval_reminder=no_branch_paper_approved; monitoring_only", report)
         self.assertIn("current_strategy_pool_exhausted=no", report)
         self.assertIn("live_execution_status=disabled_manual_only", report)
 
