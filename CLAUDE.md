@@ -17,9 +17,10 @@ Auditable trading research and micro paper/live execution system. Capital preser
 5. Safety-critical paths get comments/docstrings explaining gates and audit trails.
 6. No silent broker/risk/live behaviour changes; no new paper strategy execution without explicit approval. Stop for human override on any conflict with constraints or logged decisions.
 
-## Current State: paused (since 2026-07-30)
-- `.runtime/control_heartbeat.disabled` stops launchd/cron ticks, direct heartbeat starts, and `scripts/run_test_monitor.py`.
-- Slack send is commented out in `SlackWebhookClient.post_message`; `RESEARCH_GOD_CYCLE_ENABLED` / `_NOTIFY_ENABLED` are false locally.
+## Current State: paper resumed (2026-11-28)
+- Heartbeat running again; Alpaca Paper is the only paper lane. Only `snapback_generated_equity_6ac8a2d355/1Hour` is paper-approved.
+- To pause: create `.runtime/control_heartbeat.disabled` (stops launchd/cron ticks, heartbeat starts, `scripts/run_test_monitor.py`).
+- Slack send is still commented out in `SlackWebhookClient.post_message`; `RESEARCH_GOD_CYCLE_ENABLED` / `_NOTIFY_ENABLED` are false locally.
 
 ## Architecture
 - Python 3.12 in `.venv-mac`; PostgreSQL active store (no silent SQLite fallback); Gemini-only LLM behind adapters.

@@ -6,6 +6,18 @@ Last updated: 2026-11-28
 
 ## 2026-11-28
 
+### Resume Paper Trading After the 2026-07-30 Pause
+Decision:
+- remove `.runtime/control_heartbeat.disabled`, drop the hard `exit 0` from the installed `~/.centaur/run_control_tick.sh` wrapper (backup kept as `run_control_tick.sh.paused-backup`), and reload the `com.ghostfrog.centaur.control` launch agent
+- the paper envelope is unchanged: Alpaca Paper only, `$10` notional, 10 slots, `$10` daily drawdown, 1 order per tick, existing allowlist, exact-variant paper authority
+- Slack delivery and the God Cycle stay off
+
+Pre-flight evidence:
+- Alpaca Paper authenticated, `ACTIVE`, no open positions or orders, so no orphaned July positions
+- the only paper-approved variant is `mean_reversion.snapback/snapback_generated_equity_6ac8a2d355/1Hour`; its expectancy guard is report-only with 10 completed trades (30% win rate vs 57.6% breakeven, expectancy -$0.057/trade), so treat new entries as evidence-gathering
+- `--candidate-paper-readiness` hit a Postgres statement timeout and could not be refreshed; follow up separately
+- live stays disabled: `LIVE_EXECUTION_ENABLED=false`, kill switch on
+
 ### Remove Trading 212 Paper and Live Lanes
 Decision:
 - delete all Trading 212 code: paper/live broker adapters and client, the `trading212_paper_sync`, `risk_trading212_paper_daily_protection`, and `trading212_latest_bars` heartbeat steps, the price-seed engine, the instruments report, the `--trading212-*` CLI flags, `TRADING212_*` settings, dashboard panels, and their tests
