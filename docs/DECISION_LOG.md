@@ -6,6 +6,21 @@ Last updated: 2026-11-28
 
 ## 2026-11-28
 
+### Index the market.scan Previous-Bar Lookup
+Decision:
+- add `idx_market_data_latest_bars_effective_ts` on `market_data_latest_bars (source, symbol, COALESCE(bar_timestamp, captured_at) DESC, captured_at DESC)` to the PostgreSQL and SQLite dev schema bootstrap
+- on the existing database it was built by hand with `CREATE INDEX CONCURRENTLY` in `live`, `core`, `paper`, and `public` before the bootstrap change shipped, because bootstrap DDL runs inside the advisory-locked transaction and would block bar writes while building on a large table
+- read-path only: no rows changed or deleted, and `get_previous_bars` returns the same row, so discovery ranking is unchanged
+- PostgreSQL stays the operations store; a MySQL port was raised and deferred (would need its own decision overriding `CONSTRAINTS.md`)
+
+Why:
+- `market.scan` took 200-320s per heartbeat tick: `get_previous_bars` orders by the `COALESCE` expression, which no index served, so each symbol lookup sorted that symbol's whole history (78,426 crypto rows per symbol, 3.4M rows / 3.1 GB in `live.market_data_latest_bars`, never analyzed)
+- with equities open the scan adds up to 101 more symbols, which risked multi-minute-to-hour ticks for the paper-approved 1Hour equity variant
+
+Evidence:
+- per-symbol lookup: 17s+ (bitmap heap scan + sort) to 1.1 ms (index scan, `LIMIT 1`); index size 221 MB in `live`
+- `market_data_latest_bars` still has no retention; any pruning is a separate decision
+
 ### Resume Paper Trading After the 2026-07-30 Pause
 Decision:
 - remove `.runtime/control_heartbeat.disabled`, drop the hard `exit 0` from the installed `~/.centaur/run_control_tick.sh` wrapper (backup kept as `run_control_tick.sh.paused-backup`), and reload the `com.ghostfrog.centaur.control` launch agent

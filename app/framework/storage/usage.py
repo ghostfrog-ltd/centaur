@@ -3589,6 +3589,16 @@ class UsageLedger:
                 WHERE canonical_instrument_id <> ''
                 """
             )
+            # Mirrors the PostgreSQL index of the same name: serves the
+            # `get_previous_bars` lookup used by `market.scan` ranking.
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_market_data_latest_bars_effective_ts
+                ON market_data_latest_bars (
+                    source, symbol, (COALESCE(bar_timestamp, captured_at)) DESC, captured_at DESC
+                )
+                """
+            )
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS market_data_historical_bars (
@@ -5074,6 +5084,21 @@ class UsageLedger:
                     CREATE INDEX IF NOT EXISTS idx_market_data_latest_bars_instrument
                     ON market_data_latest_bars (canonical_instrument_id, source, captured_at DESC)
                     WHERE canonical_instrument_id <> ''
+                    """
+                )
+                # Serves `get_previous_bars` (heartbeat `market.scan` ranking), which
+                # filters/orders on COALESCE(bar_timestamp, captured_at). Without it
+                # each symbol lookup sorted that symbol's full bar history (~5 min/tick
+                # at 3.4M rows on 2026-11-28). On an existing large table, build it first
+                # with CREATE INDEX CONCURRENTLY: this bootstrap statement runs inside
+                # the advisory-locked transaction and would block bar writes while it
+                # builds. Read-path only; no rows are changed.
+                cursor.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_market_data_latest_bars_effective_ts
+                    ON market_data_latest_bars (
+                        source, symbol, (COALESCE(bar_timestamp, captured_at)) DESC, captured_at DESC
+                    )
                     """
                 )
                 cursor.execute(
