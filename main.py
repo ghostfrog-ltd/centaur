@@ -1114,7 +1114,6 @@ def _resolve_profile_arg(*, requested_profile_id: str, strategy_id: str) -> str:
 
 
 def _heartbeat_runtime_disabled_reason() -> str:
-    return "disabled_by=operator_python_guard_2026-08-17"
     project_root = os.path.dirname(os.path.abspath(__file__))
     disable_file = os.path.join(project_root, ".runtime", "control_heartbeat.disabled")
     if os.path.exists(disable_file):
