@@ -65,6 +65,7 @@ class _Ledger:
         timeframe: str = "",
         variant_id: str = "",
         limit: int = 500,
+        report_type: str = "",
     ):
         rows = [dict(row) for row in self.evaluations]
         if base_strategy_id:
@@ -75,7 +76,10 @@ class _Ledger:
             rows = [row for row in rows if row["timeframe"] == timeframe]
         if variant_id:
             rows = [row for row in rows if row["variant_id"] == variant_id]
-        return rows[:limit]
+        rows = rows[:limit]
+        if report_type:
+            rows = [row for row in rows if dict(row.get("raw_json", {}) or {}).get("report_type") == report_type]
+        return rows
 
 
 def _config(**overrides):

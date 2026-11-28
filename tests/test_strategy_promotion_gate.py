@@ -77,6 +77,7 @@ class _FakeUsageLedger:
         timeframe: str = "",
         variant_id: str = "",
         limit: int = 1000,
+        report_type: str = "",
     ) -> list[dict[str, object]]:
         rows = list(self._variant_evaluations)
         if base_strategy_id:
@@ -87,7 +88,10 @@ class _FakeUsageLedger:
             rows = [item for item in rows if str(item.get("timeframe", "")) == timeframe]
         if variant_id:
             rows = [item for item in rows if str(item.get("variant_id", "")) == variant_id]
-        return [dict(item) for item in rows[:limit]]
+        rows = rows[:limit]
+        if report_type:
+            rows = [item for item in rows if dict(item.get("raw_json", {}) or {}).get("report_type") == report_type]
+        return [dict(item) for item in rows]
 
     def record_strategy_promotion_evaluation(self, **kwargs: object) -> None:
         self.recorded_evaluations.append(dict(kwargs))

@@ -6,6 +6,21 @@ Last updated: 2026-11-28
 
 ## 2026-11-28
 
+### Filter Paper-Readiness Evaluation Reads by Report Type in the Store
+Decision:
+- `list_strategy_variant_evaluations` gains an optional `report_type`, applied *after* the newest-`limit` window (subquery), on both PostgreSQL and SQLite
+- `CandidatePaperReadiness._best_wider_symbol_stability_evidence` passes `report_type="symbol_subset_stability_all_symbols"` with the same `limit=300`; its Python report-type check stays as a guard
+- results are identical to the previous call (test `tests/test_variant_evaluation_report_type_filter.py` asserts this for every window size); paper gates, approvals, and the decision outcome are unchanged
+- widening to "newest matching rows" would let older stability evidence reach the paper gate; that is a behaviour change and needs its own decision
+
+Why:
+- `execution.paper` spent ~20s of each heartbeat tick here: the read pulled the newest 300 rows with full `raw_json` (~824 MB of JSON for the approved snapback variant, mostly ~689 kB research blobs with no report type) and kept none, since no `symbol_subset_stability_all_symbols` row exists for that profile
+- the same read exceeded the CLI statement timeout, so `--paper-candidate-decision-report` (and the earlier `--candidate-paper-readiness` timeout) failed outright
+
+Evidence:
+- the lookup went from 15.1s to 4.1s in the profiled report; the report now completes (`paper_candidate_status=approved`, `paper_trading_allowed=yes`)
+- next hotspot in the same path: `PaperExpectancyGuard._load_recent_strategy_orders` (~8.8s); large research `raw_json` rows keep growing `strategy_variant_evaluations` (908 MB)
+
 ### Index the market.scan Previous-Bar Lookup
 Decision:
 - add `idx_market_data_latest_bars_effective_ts` on `market_data_latest_bars (source, symbol, COALESCE(bar_timestamp, captured_at) DESC, captured_at DESC)` to the PostgreSQL and SQLite dev schema bootstrap

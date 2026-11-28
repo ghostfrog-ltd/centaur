@@ -264,11 +264,15 @@ class CandidatePaperReadinessReport:
         getter = getattr(self.usage_ledger, "list_strategy_variant_evaluations", None)
         if not callable(getter):
             return {}
+        # Same newest-300 window as before; `report_type` only filters inside the
+        # store so large non-matching raw_json blobs are not loaded each tick.
+        # The Python report_type check below stays as a guard.
         rows = getter(
             base_strategy_id=strategy_id,
             profile_id=profile_id,
             timeframe=timeframe,
             limit=300,
+            report_type="symbol_subset_stability_all_symbols",
         )
         candidates: list[dict[str, Any]] = []
         for row in list(rows or []):

@@ -2140,7 +2140,16 @@ class UsageLedger:
         timeframe: str = "",
         variant_id: str = "",
         limit: int = 500,
+        report_type: str = "",
     ) -> list[dict[str, Any]]:
+        """List the newest `limit` evaluations, optionally keeping one report type.
+
+        `report_type` is applied *after* the newest-`limit` window (same rows a
+        caller would get by filtering `raw_json.report_type` in Python), so the
+        result is identical; it only stops large non-matching `raw_json` blobs
+        being transferred and parsed. It feeds paper-readiness evidence, so the
+        window semantics must not change without a logged decision.
+        """
         if self.backend == "postgres":
             rows = self._list_strategy_variant_evaluations_postgres(
                 base_strategy_id=base_strategy_id,
@@ -2148,6 +2157,7 @@ class UsageLedger:
                 timeframe=timeframe,
                 variant_id=variant_id,
                 limit=limit,
+                report_type=report_type,
             )
         else:
             rows = self._list_strategy_variant_evaluations_sqlite(
@@ -2156,6 +2166,7 @@ class UsageLedger:
                 timeframe=timeframe,
                 variant_id=variant_id,
                 limit=limit,
+                report_type=report_type,
             )
         return [self._deserialize_strategy_variant_evaluation_row(dict(row)) for row in rows]
 
@@ -13175,6 +13186,7 @@ class UsageLedger:
         timeframe: str,
         variant_id: str,
         limit: int,
+        report_type: str = "",
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         values: list[Any] = []
@@ -13191,17 +13203,26 @@ class UsageLedger:
             clauses.append("variant_id = ?")
             values.append(variant_id)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._connect_sqlite() as connection:
-            rows = connection.execute(
-                f"""
-                SELECT *
-                FROM strategy_variant_evaluations
-                {where}
+        newest_window = f"""
+            SELECT *
+            FROM strategy_variant_evaluations
+            {where}
+            ORDER BY evaluated_at DESC, evaluation_id DESC
+            LIMIT ?
+        """
+        params: list[Any] = [*values, limit]
+        if report_type:
+            # Filter after the newest-N window so results match the unfiltered call.
+            query = f"""
+                SELECT * FROM ({newest_window}) newest
+                WHERE json_extract(newest.raw_json, '$.report_type') = ?
                 ORDER BY evaluated_at DESC, evaluation_id DESC
-                LIMIT ?
-                """,
-                tuple([*values, limit]),
-            ).fetchall()
+            """
+            params.append(report_type)
+        else:
+            query = newest_window
+        with self._connect_sqlite() as connection:
+            rows = connection.execute(query, tuple(params)).fetchall()
         return [dict(row) for row in rows]
 
     def _list_strategy_variant_evaluations_postgres(
@@ -13212,6 +13233,7 @@ class UsageLedger:
         timeframe: str,
         variant_id: str,
         limit: int,
+        report_type: str = "",
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         values: list[Any] = []
@@ -13228,18 +13250,29 @@ class UsageLedger:
             clauses.append("variant_id = %s")
             values.append(variant_id)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        newest_window = f"""
+            SELECT *
+            FROM strategy_variant_evaluations
+            {where}
+            ORDER BY evaluated_at DESC, evaluation_id DESC
+            LIMIT %s
+        """
+        params: list[Any] = [*values, limit]
+        if report_type:
+            # Filter after the newest-N window so results match the unfiltered
+            # call; only matching raw_json blobs leave Postgres (2026-11-28: the
+            # unfiltered paper-readiness read moved ~824 MB per heartbeat tick).
+            query = f"""
+                SELECT * FROM ({newest_window}) newest
+                WHERE newest.raw_json->>'report_type' = %s
+                ORDER BY evaluated_at DESC, evaluation_id DESC
+            """
+            params.append(report_type)
+        else:
+            query = newest_window
         with self._connect_postgres() as connection:
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
-                cursor.execute(
-                    f"""
-                    SELECT *
-                    FROM strategy_variant_evaluations
-                    {where}
-                    ORDER BY evaluated_at DESC, evaluation_id DESC
-                    LIMIT %s
-                    """,
-                    tuple([*values, limit]),
-                )
+                cursor.execute(query, tuple(params))
                 rows = cursor.fetchall()
         return [dict(row) for row in rows]
 
