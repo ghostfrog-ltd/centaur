@@ -29,6 +29,7 @@ All commands are `.venv-mac/bin/python main.py <flag>`. Everything here is **res
 - `--persist-pullback-severity-filtered-research-candidate --profile-id extreme_drop_reversal_watch --variant-id 14996a7d95f1`: persists the disabled research candidate `...:pullback_severity_exclude_1_00_1_10`.
 - `--strategy-variant-loss-filter-sweep`, `--strategy-variant-robustness-validation` (time splits, walk-forward, leave-one-out, random baseline).
 - `--strategy-variant-forward-validation-watch`: frozen branches vs post-freeze shadow outcomes only; `too_early` until enough decisions.
+- Outcome evaluation (`evaluate_shadow_checkpoint`) never uses the entry bar's high/low: only bars starting after `entry_bar_at` (default `proposed_at`) count. Evidence persisted before 2026-11-28 included the signal bar and is optimistic.
 - Regimes `downside_reversal_watch`, `downside_continuation_watch` (-0.15% to -1.00%), `extreme_drop_reversal_watch` (< -1.00%) are watch/replay-only and non-executable.
 
 ## Paper Candidate Reports

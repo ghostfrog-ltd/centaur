@@ -6,6 +6,25 @@ Last updated: 2026-11-28
 
 ## 2026-11-28
 
+### Exclude the Entry Bar From Replay/Shadow Outcome Evaluation (Lookahead Fix)
+Decision:
+- `evaluate_shadow_checkpoint` now evaluates only bars that start strictly after the entry bar; the entry bar defaults to `proposed_at` (the signal bar) and can be overridden with `entry_bar_at` (checkpoint or `raw_json`)
+- strategy variant research tags `next_bar_reclaim` proposals with `entry_bar_at=next_bar_timestamp`, since they fill at the next bar's close
+- all replay, variant-research, momentum-breakout funnel, and heartbeat shadow-outcome paths share this function, so they are all covered
+
+Why:
+- historical bars are keyed by start time and replay entries are priced at the signal bar's close, but outcome slicing used `bisect_left(timestamps, replay_timestamp)` plus `captured_at >= proposed_at`, so the signal bar's own high/low (which happened before the fill) counted as stop/target touches
+- on 529k stored equity 1Hour bars, the approved snapback rules (move <= -0.98%, trades >= 80, stop 1%, target 1.1%, 240m) gave a 75% target rate / +0.76% gross with the signal bar included vs 37% / +0.04% gross (about -0.34% after the 0.38% cost estimate) without it
+- this matched paper: the approved variant `mean_reversion.snapback:snapback_generated_equity_6ac8a2d355:1Hour:7bb2d5e1c655` went 3 wins / 7 losses (about -0.57% per trade) on 2026-06-16..18 against an 85% replay win rate
+- the research loop's preference for "deeper pullback" variants was partly an artefact: a bigger signal-bar drop means a bigger bar range and more fake target touches
+
+Implementation notes:
+- research/evidence only: no change to execution, risk, broker routing, exits, approvals, or paper/live gates
+- existing persisted replay evidence, variant evaluations, and promotion summaries were produced with the bias and should be treated as optimistic until re-run
+- the paper approval for `7bb2d5e1c655` is unchanged; revoking or keeping it is an operator decision
+- the holding window is still measured from the signal bar's start, so the time exit lands at entry + hold for close-priced entries (one bar shorter for `next_bar_reclaim`)
+- regression tests: `tests/test_shadow_checkpoint_lookahead.py`
+
 ### Pause Research, Stop the Dashboard API, and Cap Log Growth
 Decision:
 - research paused by operator request: `RESEARCH_CYCLE_ENABLED=false` in local `.env` (God Cycle already off), so the heartbeat no longer launches the autonomous-learning worker; code is unchanged and the flag re-enables it

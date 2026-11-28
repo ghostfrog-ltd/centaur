@@ -5239,6 +5239,13 @@ class StrategyVariantResearchService:
                 proposal["next_bar_body_reclaim_ratio"] = self._to_float(
                     context.get("next_bar_body_reclaim_ratio")
                 )
+                # next_bar_reclaim fills at the *next* bar's close, so that bar is
+                # the entry bar and must be excluded from outcome evaluation too
+                # (evaluate_shadow_checkpoint reads entry_bar_at from raw_json).
+                if str(profile.parameters.get("reclaim_mode", "") or "") == "next_bar_reclaim":
+                    next_bar_timestamp = context.get("next_bar_timestamp")
+                    if next_bar_timestamp:
+                        proposal["entry_bar_at"] = next_bar_timestamp
                 proposal["liquidity_score"] = liquidity_component(volume=volume, trade_count=trade_count)
                 symbol_key = (str(proposal["source"]), str(proposal["symbol"]))
                 symbol_history = list(history["bars_by_symbol"].get(symbol_key, []))

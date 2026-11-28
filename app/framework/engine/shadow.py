@@ -208,11 +208,25 @@ def evaluate_shadow_checkpoint(
     the checkpoint if no earlier exit occurred. Return math uses effective
     entry/exit prices after spread and slippage plus the fixed micro-trade cost,
     so stored fitness does not depend on idealized fills.
+
+    Lookahead guard: bars are keyed by their *start* time and replay entries
+    are priced at the entry bar's *close*. The entry bar's high/low therefore
+    happened before the fill and must never count as a stop/target touch.
+    Only bars that start strictly after the entry bar are evaluated. The entry
+    bar defaults to ``proposed_at`` (the signal bar); strategies that enter on
+    a later bar (e.g. next-bar reclaim) pass ``entry_bar_at``.
     """
     raw_checkpoint = checkpoint.get("raw_json", {})
     if not isinstance(raw_checkpoint, dict):
         raw_checkpoint = {}
     proposed_at = _to_datetime(checkpoint.get("proposed_at"))
+    entry_bar_at = (
+        _to_datetime(checkpoint.get("entry_bar_at"))
+        or _to_datetime(raw_checkpoint.get("entry_bar_at"))
+        or proposed_at
+    )
+    if entry_bar_at is not None and proposed_at is not None and entry_bar_at < proposed_at:
+        entry_bar_at = proposed_at
     due_at = _to_datetime(checkpoint.get("due_at"))
     entry_price = _to_float(checkpoint.get("entry_price"))
     entry_price_gbp = _to_float(checkpoint.get("entry_price_gbp"))
@@ -237,7 +251,9 @@ def evaluate_shadow_checkpoint(
     normalized_bars = []
     for item in bars:
         captured_at = _to_datetime(item.get("captured_at"))
-        if captured_at is None or captured_at < proposed_at or captured_at > as_of:
+        # `<= entry_bar_at` (not `< proposed_at`) excludes the entry bar itself;
+        # see the lookahead guard in the docstring.
+        if captured_at is None or captured_at <= entry_bar_at or captured_at > as_of:
             continue
         normalized_bars.append(
             {
