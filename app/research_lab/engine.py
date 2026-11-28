@@ -14,6 +14,21 @@ Fill model (deliberately conservative, no lookahead):
     * One position per symbol at a time. A trade that has not finished by the
       end of the evaluated window is dropped rather than marked to market.
     * Net return = gross return minus the universe's round-trip cost.
+
+Context inputs (added 2026-11-28; every one is known at the signal bar's close):
+    * session_slot: when the signal bar starts. Equity uses NY session hours
+      (open = 09:30 bar, mid = 10:30-13:30, late = 14:30-15:30); crypto uses UTC
+      blocks (asia 22-08, europe 08-14, us 14-22).
+    * weekday: NY calendar day of the signal bar (mon / midweek / fri, plus
+      weekend / weekday for crypto, which trades seven days).
+    * market_trend: breadth across the universe at the signal timestamp: "up"
+      when more than half of the symbols with a bar at that timestamp close above
+      their own 200-bar average. Uses only bars at or before the signal.
+    * daily_trend: signal close vs the average of the previous 20 *completed*
+      session closes for that symbol (the current day is never in the average).
+    Defaults are "any"; a default context field is left out of the fingerprint
+    so rules judged before these inputs existed keep their fingerprints (and
+    their one-shot lockbox records).
 """
 
 from __future__ import annotations
@@ -22,15 +37,16 @@ import hashlib
 import json
 import random
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
-from .data import Bar
+from .data import NEW_YORK, Bar
 
 LOOKBACKS = (1, 3, 6, 24)
 RSI_PERIOD = 14
 VOLUME_PERIOD = 20
 TREND_PERIOD = 200
+DAILY_TREND_DAYS = 20
 WARMUP_BARS = TREND_PERIOD + 1
 
 MOVE_BANDS = (
@@ -40,6 +56,18 @@ MOVE_BANDS = (
 TRENDS = ("any", "up", "down")
 VOLUME_MINS = (0.0, 1.5, 2.5)
 RSI_BANDS = ((0.0, 100.0), (0.0, 30.0), (0.0, 40.0), (60.0, 100.0), (70.0, 100.0))
+
+SESSION_SLOTS = {
+    "crypto_1h": ("any", "asia", "europe", "us"),
+    "equity_1h": ("any", "open", "mid", "late"),
+}
+WEEKDAYS = {
+    "crypto_1h": ("any", "weekday", "weekend", "mon", "midweek", "fri"),
+    "equity_1h": ("any", "mon", "midweek", "fri"),
+}
+MARKET_TRENDS = ("any", "up", "down")
+DAILY_TRENDS = ("any", "up", "down")
+CONTEXT_DEFAULTS = {"session_slot": "any", "weekday": "any", "market_trend": "any", "daily_trend": "any"}
 
 EXIT_GRID = {
     "crypto_1h": {
@@ -68,6 +96,10 @@ class Rule:
     stop_pct: float = 2.0
     target_pct: float = 2.0
     hold_bars: int = 12
+    session_slot: str = "any"
+    weekday: str = "any"
+    market_trend: str = "any"
+    daily_trend: str = "any"
     label: str = ""  # human-readable seed name; not part of the fingerprint
 
     def as_dict(self) -> dict[str, Any]:
@@ -75,7 +107,11 @@ class Rule:
 
     @property
     def fingerprint(self) -> str:
-        payload = {key: value for key, value in self.as_dict().items() if key != "label"}
+        payload = {
+            key: value
+            for key, value in self.as_dict().items()
+            if key != "label" and not (key in CONTEXT_DEFAULTS and value == CONTEXT_DEFAULTS[key])
+        }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
 
     def describe(self) -> str:
@@ -88,6 +124,14 @@ class Rule:
             parts.append(f"volume >= {self.volume_min:g}x {VOLUME_PERIOD}-bar avg")
         if (self.rsi_min, self.rsi_max) != (0.0, 100.0):
             parts.append(f"RSI {self.rsi_min:g}-{self.rsi_max:g}")
+        if self.session_slot != "any":
+            parts.append(f"signal bar in {self.session_slot} session")
+        if self.weekday != "any":
+            parts.append(f"day {self.weekday}")
+        if self.market_trend != "any":
+            parts.append(f"market breadth {self.market_trend}")
+        if self.daily_trend != "any":
+            parts.append(f"daily trend {self.daily_trend} (vs {DAILY_TREND_DAYS}-day avg)")
         parts.append(f"stop {self.stop_pct:g}% target {self.target_pct:g}% hold {self.hold_bars} bars")
         return "; ".join(parts)
 
@@ -111,9 +155,88 @@ class SymbolFeatures:
     trend_up: list[bool | None]
     volume_ratio: list[float | None]
     rsi: list[float | None]
+    session_slot: list[str] | None = None
+    weekday: list[tuple[str, ...]] | None = None
+    daily_up: list[bool | None] | None = None
+    market_up: list[bool | None] | None = None
 
 
-def compute_features(bars: list[Bar]) -> SymbolFeatures:
+def build_features(series: dict[str, list[Bar]], universe: str, *, min_bars: int = 250) -> dict[str, SymbolFeatures]:
+    """Per-symbol features plus the universe-wide breadth context."""
+
+    features = {
+        symbol: compute_features(bars, universe=universe)
+        for symbol, bars in series.items()
+        if len(bars) > min_bars
+    }
+    attach_market_breadth(features)
+    return features
+
+
+def attach_market_breadth(features: dict[str, SymbolFeatures]) -> None:
+    """market_up[i] = more than half the symbols with a bar at that ts are above their 200-bar avg."""
+
+    above: dict[datetime, list[int]] = {}
+    for feats in features.values():
+        for bar, up in zip(feats.bars, feats.trend_up):
+            if up is None:
+                continue
+            counts = above.setdefault(bar.ts, [0, 0])
+            counts[0] += 1 if up else 0
+            counts[1] += 1
+    for feats in features.values():
+        output: list[bool | None] = []
+        for bar in feats.bars:
+            counts = above.get(bar.ts)
+            output.append(None if not counts or counts[1] < 3 else counts[0] * 2 > counts[1])
+        feats.market_up = output
+
+
+def _slot(bar: Bar, universe: str) -> str:
+    if universe.startswith("equity"):
+        local = bar.ts.astimezone(NEW_YORK)
+        minutes = local.hour * 60 + local.minute - (9 * 60 + 30)
+        if minutes < 60:
+            return "open"
+        return "mid" if minutes < 5 * 60 else "late"
+    hour = bar.ts.astimezone(timezone.utc).hour
+    if 8 <= hour < 14:
+        return "europe"
+    if 14 <= hour < 22:
+        return "us"
+    return "asia"
+
+
+def _weekday_tags(bar: Bar) -> tuple[str, ...]:
+    day = bar.ts.astimezone(NEW_YORK).weekday()
+    tags = ["weekend" if day >= 5 else "weekday"]
+    if day == 0:
+        tags.append("mon")
+    elif day in (1, 2, 3):
+        tags.append("midweek")
+    elif day == 4:
+        tags.append("fri")
+    return tuple(tags)
+
+
+def _daily_up(bars: list[Bar]) -> list[bool | None]:
+    """Close vs mean of the previous DAILY_TREND_DAYS completed session closes."""
+
+    output: list[bool | None] = [None] * len(bars)
+    completed: list[float] = []
+    running = 0.0
+    for index, bar in enumerate(bars):
+        if index > 0 and bar.session_day != bars[index - 1].session_day:
+            completed.append(bars[index - 1].close)
+            running += bars[index - 1].close
+            if len(completed) > DAILY_TREND_DAYS:
+                running -= completed[-DAILY_TREND_DAYS - 1]
+        if len(completed) >= DAILY_TREND_DAYS:
+            output[index] = bar.close > running / DAILY_TREND_DAYS
+    return output
+
+
+def compute_features(bars: list[Bar], *, universe: str = "crypto_1h") -> SymbolFeatures:
     closes = [bar.close for bar in bars]
     count = len(bars)
     returns: dict[int, list[float | None]] = {}
@@ -140,7 +263,16 @@ def compute_features(bars: list[Bar]) -> SymbolFeatures:
             volume_ratio[index] = (bar.volume / average) if average > 0 else None
             volume_sum -= bars[index - VOLUME_PERIOD].volume
         volume_sum += bar.volume
-    return SymbolFeatures(bars=bars, returns=returns, trend_up=trend_up, volume_ratio=volume_ratio, rsi=_rsi(closes))
+    return SymbolFeatures(
+        bars=bars,
+        returns=returns,
+        trend_up=trend_up,
+        volume_ratio=volume_ratio,
+        rsi=_rsi(closes),
+        session_slot=[_slot(bar, universe) for bar in bars],
+        weekday=[_weekday_tags(bar) for bar in bars],
+        daily_up=_daily_up(bars),
+    )
 
 
 def _rsi(closes: list[float]) -> list[float | None]:
@@ -203,6 +335,18 @@ def backtest(
             if (rule.rsi_min, rule.rsi_max) != (0.0, 100.0):
                 rsi = feats.rsi[index]
                 if rsi is None or not (rule.rsi_min <= rsi <= rule.rsi_max):
+                    continue
+            if rule.session_slot != "any" and (feats.session_slot is None or feats.session_slot[index] != rule.session_slot):
+                continue
+            if rule.weekday != "any" and (feats.weekday is None or rule.weekday not in feats.weekday[index]):
+                continue
+            if rule.market_trend != "any":
+                market = feats.market_up[index] if feats.market_up is not None else None
+                if market is None or market != (rule.market_trend == "up"):
+                    continue
+            if rule.daily_trend != "any":
+                daily = feats.daily_up[index] if feats.daily_up is not None else None
+                if daily is None or daily != (rule.daily_trend == "up"):
                     continue
             if equity_session_rules and entry_bar.session_day != bars[index].session_day:
                 continue
@@ -267,14 +411,34 @@ def random_rule(universe: str, rng: random.Random) -> Rule:
         stop_pct=rng.choice(grid["stop_pct"]),
         target_pct=rng.choice(grid["target_pct"]),
         hold_bars=rng.choice(grid["hold_bars"]),
+        # Context filters default to "any" half the time so most rules still trade often.
+        session_slot=_maybe(rng, SESSION_SLOTS[universe]),
+        weekday=_maybe(rng, WEEKDAYS[universe]),
+        market_trend=_maybe(rng, MARKET_TRENDS),
+        daily_trend=_maybe(rng, DAILY_TRENDS),
     )
+
+
+def _maybe(rng: random.Random, choices: tuple[str, ...]) -> str:
+    return "any" if rng.random() < 0.5 else rng.choice(choices[1:])
 
 
 def mutate_rule(rule: Rule, rng: random.Random) -> Rule:
     """Change one ingredient to a neighbouring/alternative value."""
 
     grid = EXIT_GRID[rule.universe]
-    field = rng.choice(("lookback", "move", "trend", "volume", "rsi", "stop", "target", "hold"))
+    field = rng.choice((
+        "lookback", "move", "trend", "volume", "rsi", "stop", "target", "hold",
+        "slot", "weekday", "market", "daily",
+    ))
+    if field == "slot":
+        return replace(rule, session_slot=rng.choice(SESSION_SLOTS[rule.universe]), label="")
+    if field == "weekday":
+        return replace(rule, weekday=rng.choice(WEEKDAYS[rule.universe]), label="")
+    if field == "market":
+        return replace(rule, market_trend=rng.choice(MARKET_TRENDS), label="")
+    if field == "daily":
+        return replace(rule, daily_trend=rng.choice(DAILY_TRENDS), label="")
     if field == "lookback":
         return replace(rule, lookback=rng.choice(LOOKBACKS), label="")
     if field == "move":

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 from app.research_lab import judge
 from app.research_lab.data import Bar, merge_crypto_rows, resample_equity_session_hours
-from app.research_lab.engine import Rule, backtest, compute_features
+from app.research_lab.engine import Rule, attach_market_breadth, backtest, compute_features
 from app.research_lab.runner import ResearchLabRunner, universe_cost_pct
 
 UTC = timezone.utc
@@ -105,6 +105,64 @@ class DataTests(unittest.TestCase):
         self.assertEqual(bars[0].volume, 40.0)
         self.assertFalse(bars[0].last_of_session)
         self.assertTrue(bars[1].last_of_session)
+
+
+class ContextInputTests(unittest.TestCase):
+    def test_default_context_keeps_pre_existing_fingerprints(self):
+        # Fingerprint of this rule before context inputs existed (lockbox records key on it).
+        rule = Rule("equity_1h", 1, -3.0, -1.0, stop_pct=1.0, target_pct=1.0, hold_bars=4)
+        import hashlib, json
+        legacy = {k: v for k, v in rule.as_dict().items()
+                  if k not in ("label", "session_slot", "weekday", "market_trend", "daily_trend")}
+        expected = hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest()[:16]
+        self.assertEqual(rule.fingerprint, expected)
+        self.assertNotEqual(Rule("equity_1h", 1, -3.0, -1.0, stop_pct=1.0, target_pct=1.0, hold_bars=4,
+                                 weekday="fri").fingerprint, expected)
+
+    def test_daily_trend_ignores_the_current_day(self):
+        start = datetime(2025, 1, 1, tzinfo=UTC)
+        bars = []
+        for day in range(25):
+            for hour in range(4):
+                ts = start + timedelta(days=day, hours=hour)
+                price = 100.0 if day < 24 else (100.0 if hour < 3 else 150.0)
+                bars.append(_bar(ts, price, price, price, price))
+        feats = compute_features(bars)
+        # Day 24 hour 3 jumps: only that bar's own close can make it "up"; earlier bars on day 24 are flat.
+        self.assertFalse(feats.daily_up[24 * 4])
+        self.assertTrue(feats.daily_up[24 * 4 + 3])
+        self.assertIsNone(feats.daily_up[10])
+
+    def test_session_slot_and_weekday_filter_signals(self):
+        start = datetime(2025, 1, 6, tzinfo=UTC)  # a Monday
+        bars = _flat(300, start)
+        bars[250] = _bar(bars[250].ts, 100, 100, 96, 97)
+        bars[251] = _bar(bars[251].ts, 97, 97.2, 96.9, 97.1)
+        signal = bars[250].ts
+        feats = {"X": compute_features(bars)}
+        base = Rule("crypto_1h", 1, -5.0, -1.0, stop_pct=2.0, target_pct=5.0, hold_bars=1)
+        run = lambda rule: backtest(rule, feats, start_at=start, end_at=start + timedelta(days=400), cost_pct=0.0,
+                                    equity_session_rules=False)
+        self.assertEqual(len(run(base)), 1)
+        from app.research_lab.engine import _slot, _weekday_tags
+        slot = _slot(bars[250], "crypto_1h")
+        other = next(s for s in ("asia", "europe", "us") if s != slot)
+        self.assertEqual(len(run(Rule(**{**base.as_dict(), "session_slot": slot}))), 1)
+        self.assertEqual(len(run(Rule(**{**base.as_dict(), "session_slot": other}))), 0)
+        tag = _weekday_tags(bars[250])[0]
+        flipped = "weekday" if tag == "weekend" else "weekend"
+        self.assertEqual(len(run(Rule(**{**base.as_dict(), "weekday": tag}))), 1)
+        self.assertEqual(len(run(Rule(**{**base.as_dict(), "weekday": flipped}))), 0)
+        self.assertIsNotNone(signal)
+
+    def test_market_breadth_is_majority_above_trend_at_same_timestamp(self):
+        start = datetime(2025, 1, 1, tzinfo=UTC)
+        rising = [_bar(start + timedelta(hours=i), 100 + i, 100 + i, 100 + i, 100 + i) for i in range(260)]
+        falling = [_bar(start + timedelta(hours=i), 400 - i, 400 - i, 400 - i, 400 - i) for i in range(260)]
+        feats = {"A": compute_features(rising), "B": compute_features(rising), "C": compute_features(falling)}
+        attach_market_breadth(feats)
+        self.assertTrue(feats["C"].market_up[255])
+        self.assertIsNone(feats["C"].market_up[10])  # trend not yet defined anywhere
 
 
 class JudgeTests(unittest.TestCase):

@@ -16,7 +16,7 @@ from app.framework.runtime.settings import RuntimeConfig, load_runtime_config
 
 from . import judge
 from .data import UNIVERSES, Bar, coverage_by_month, load_universe
-from .engine import Rule, SymbolFeatures, backtest, compute_features, mutate_rule, random_rule, seed_rules
+from .engine import Rule, SymbolFeatures, backtest, build_features, mutate_rule, random_rule, seed_rules
 from .storage import ResearchLabStore
 
 LOCKBOX_DAYS = 182
@@ -119,7 +119,7 @@ class ResearchLabRunner:
         series = self.loader(self.connection, universe)
         if not series:
             return {"status": "no_data"}
-        features = {symbol: compute_features(bars) for symbol, bars in series.items() if len(bars) > 250}
+        features = build_features(series, universe)
         data_start = min(bars[0].ts for bars in series.values())
         data_end = max(bars[-1].ts for bars in series.values())
         lockbox_start = data_end - timedelta(days=LOCKBOX_DAYS)

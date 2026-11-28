@@ -6,6 +6,16 @@ Last updated: 2026-11-28
 
 ## 2026-11-28
 
+### Research Lab Adds Context Inputs
+Decision:
+- lab rules can also filter on `session_slot` (equity open/mid/late NY session hours; crypto asia/europe/us UTC blocks), `weekday` (mon/midweek/fri; crypto also weekday/weekend), `market_trend` (universe breadth: more than half of symbols above their 200-bar average at the signal timestamp) and `daily_trend` (close vs the previous 20 completed session closes)
+- every input is known at the signal bar's close; defaults are `any`, and default context fields are excluded from the rule fingerprint so earlier rules keep their fingerprints and one-shot lockbox records
+- random rules leave each context input at `any` half the time; mutation can change any of them
+
+Why:
+- the first lab runs exhausted the original move/trend/volume/RSI space with no survivors on either universe; widening the ingredients is preferred over loosening the judge
+- the extra trials raise the Bonferroni bar automatically, so the wider search does not lower the evidence standard
+
 ### Research Lab Uses Measured Costs
 Decision:
 - the lab's round-trip costs are now crypto 0.78% (Alpaca tier-1 taker fee 25 bps per side + configured spread 12 bps + slippage 8 bps per side) and equity 0.10% (configured spread 4 bps + slippage 2+2 bps + 2 bps SEC/FINRA pad); the shadow/replay `SHADOW_FIXED_ROUND_TRIP_COST_USD=0.03` drag no longer applies to the lab
