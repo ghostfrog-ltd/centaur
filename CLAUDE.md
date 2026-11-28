@@ -18,7 +18,7 @@ Auditable trading research and micro paper/live execution system. Capital preser
 6. No silent broker/risk/live behaviour changes; no new paper strategy execution without explicit approval. Stop for human override on any conflict with constraints or logged decisions.
 
 ## Current State: paper resumed (2026-11-28)
-- Heartbeat running again; Alpaca Paper is the only paper lane. Only `snapback_generated_equity_6ac8a2d355/1Hour` is paper-approved.
+- Heartbeat running; Alpaca Paper is the only paper lane. No strategy is paper-approved: `snapback_generated_equity_6ac8a2d355/1Hour` was revoked 2026-11-28 after the replay lookahead fix showed no edge (pre-fix replay evidence is optimistic).
 - To pause: create `.runtime/control_heartbeat.disabled` (stops launchd/cron ticks, heartbeat starts, `scripts/run_test_monitor.py`).
 - Slack send is still commented out in `SlackWebhookClient.post_message`; `RESEARCH_GOD_CYCLE_ENABLED` / `_NOTIFY_ENABLED` are false locally.
 

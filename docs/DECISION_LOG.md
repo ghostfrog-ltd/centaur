@@ -6,6 +6,19 @@ Last updated: 2026-11-28
 
 ## 2026-11-28
 
+### Revoke Paper Approval for Snapback Variant 7bb2d5e1c655
+Decision:
+- operator revoked paper approval via `main.py --promotion-reject` for `mean_reversion.snapback/snapback_generated_equity_6ac8a2d355`; `strategy_promotions` now shows `stage=rejected`, `paper_approved=0`, and no strategy is paper- or live-approved
+- `PromotionGateReport.reject` now resolves generated research profiles (as `approve_paper` already did); previously a generated profile could be approved from the CLI but not rejected (`strategy_profile_not_found`)
+
+Why:
+- the corrected replay (see the lookahead fix below) shows the variant loses money in every month; paper agreed (3W/7L)
+
+Implementation notes:
+- the exact variant row stays `enabled=1` in `strategy_variant_definitions`; entry is blocked by the missing approval (`--paper-candidate-decision-report`: `paper_trading_allowed=no`)
+- `paper_approval_readiness` still reads `ready_for_manual_paper_approval` because readiness uses the stored pre-fix evaluation; do not re-approve on that basis
+- the heartbeat keeps running for shadow evidence and exits; with no approval it places no new paper entries
+
 ### Exclude the Entry Bar From Replay/Shadow Outcome Evaluation (Lookahead Fix)
 Decision:
 - `evaluate_shadow_checkpoint` now evaluates only bars that start strictly after the entry bar; the entry bar defaults to `proposed_at` (the signal bar) and can be overridden with `entry_bar_at` (checkpoint or `raw_json`)

@@ -553,7 +553,14 @@ class PromotionGateReport:
         profile_id: str,
         reason: str,
     ) -> dict[str, Any]:
-        profile = self._resolve_profile(strategy_id=strategy_id, profile_id=profile_id)
+        # Generated research profiles can be manually paper-approved (see
+        # approve_paper), so they must be rejectable through the same audited
+        # path; otherwise an approval could only be revoked by hand-editing SQL.
+        profile = self._resolve_profile(
+            strategy_id=strategy_id,
+            profile_id=profile_id,
+            allow_generated_research_profile=True,
+        )
         self.usage_ledger.reject_strategy_promotion(
             strategy_id=profile.strategy_id,
             profile_id=profile.profile_id,

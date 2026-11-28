@@ -118,6 +118,17 @@ class _FakeUsageLedger:
     def resolve_attention_alerts_for_approval_request(self, **kwargs: object) -> None:
         self.resolve_calls.append(dict(kwargs))
 
+    def reject_strategy_promotion(self, **kwargs: object) -> None:
+        self._promotion = {
+            "strategy_id": str(kwargs.get("strategy_id", "")),
+            "profile_id": str(kwargs.get("profile_id", "")),
+            "stage": "rejected",
+            "paper_approved": 0,
+            "live_approved": 0,
+            "rejected": 1,
+            "rejection_reason": str(kwargs.get("reason", "")),
+        }
+
     def enable_only_strategy_variant(self, *, variant_id: str) -> None:
         self.enable_only_calls.append(str(variant_id))
         target = ""
@@ -651,6 +662,47 @@ class StrategyPromotionGateTests(unittest.TestCase):
         self.assertIn("max_drawdown_too_high", report["blocker_reasons"])
         self.assertFalse(report["paper_stage_eligible"])
         self.assertEqual(len(ledger.approval_calls), 0)
+
+    def test_generated_profile_can_be_rejected_via_promotion_gate(self) -> None:
+        from app.framework.reporting.promotion_gate import PromotionGateReport
+        from app.framework.runtime.settings import load_runtime_config
+
+        ledger = _FakeUsageLedger(
+            promotion={
+                "strategy_id": "mean_reversion.snapback",
+                "profile_id": "snapback_generated_equity_6ac8a2d355",
+                "stage": "paper_approved",
+                "paper_approved": 1,
+                "rejected": 0,
+            },
+            variant_definitions=[
+                {
+                    "variant_id": "mean_reversion.snapback:snapback_generated_equity_6ac8a2d355:1Hour:7bb2d5e1c655",
+                    "base_strategy_id": "mean_reversion.snapback",
+                    "profile_id": "snapback_generated_equity_6ac8a2d355",
+                    "timeframe": "1Hour",
+                    "enabled": True,
+                    "created_at": datetime.now().astimezone(),
+                    "params_json": {
+                        "holding_window_minutes": 240,
+                        "max_movement_pct": -0.98,
+                        "min_discovery_score": 4.4,
+                        "min_trade_count": 80,
+                        "target_multiple": 1.1,
+                    },
+                }
+            ],
+        )
+        reporter = PromotionGateReport(config=load_runtime_config(), usage_ledger=ledger)
+        record = reporter.reject(
+            strategy_id="mean_reversion.snapback",
+            profile_id="snapback_generated_equity_6ac8a2d355",
+            reason="operator_revoked",
+        )
+        self.assertEqual(record["paper_approved"], 0)
+        self.assertEqual(record["stage"], "rejected")
+        self.assertEqual(record["rejection_reason"], "operator_revoked")
+        self.assertEqual(len(ledger.resolve_calls), 1)
 
     def test_generated_profile_only_paper_approval_still_refuses_broad_authority(self) -> None:
         from app.framework.reporting.promotion_gate import PromotionGateReport
