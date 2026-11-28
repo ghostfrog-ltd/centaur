@@ -31,6 +31,101 @@ except ImportError:  # pragma: no cover
     RealDictCursor = None
 
 
+_BOOTSTRAP_ADD_COLUMN_RE = re.compile(
+    r"^\s*ALTER\s+TABLE\s+(?P<table>(?:\"[^\"]+\"|[A-Za-z_][\w$]*)(?:\.(?:\"[^\"]+\"|[A-Za-z_][\w$]*))?)"
+    r"\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+(?P<column>\"[^\"]+\"|[A-Za-z_][\w$]*)\s",
+    re.IGNORECASE,
+)
+_BOOTSTRAP_CREATE_INDEX_RE = re.compile(
+    r"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+(?P<index>\"[^\"]+\"|[A-Za-z_][\w$]*)"
+    r"\s+ON\s+(?:ONLY\s+)?(?P<table>(?:\"[^\"]+\"|[A-Za-z_][\w$]*)(?:\.(?:\"[^\"]+\"|[A-Za-z_][\w$]*))?)",
+    re.IGNORECASE,
+)
+
+
+def _bootstrap_unquote_identifier(name: str) -> str:
+    """Return the catalog spelling of a single SQL identifier."""
+    if len(name) >= 2 and name.startswith('"') and name.endswith('"'):
+        return name[1:-1].replace('""', '"')
+    return name.lower()
+
+
+class _CatalogGuardedBootstrapCursor:
+    """Bootstrap cursor that skips additive DDL the catalog shows is already applied.
+
+    `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` takes ACCESS EXCLUSIVE and
+    `CREATE INDEX IF NOT EXISTS` takes SHARE on the table even when they are
+    no-ops, and bootstrap holds those locks until its transaction commits. With
+    long research reads in flight that made bootstrap hit its lock timeout and
+    stall heartbeat writes queued behind it (2026-11-28). This proxy checks the
+    catalog first (no relation locks) and only sends a statement when the column
+    or index is missing, preserving IF NOT EXISTS semantics:
+    - column: present on the resolved table (`to_regclass`, current search_path)
+    - index: a relation with that name in the target table's schema
+    Anything else, or anything it cannot resolve, is executed unchanged.
+    """
+
+    def __init__(self, cursor: Any) -> None:
+        self._cursor = cursor
+        self.ddl_skipped = 0
+        self.ddl_executed = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cursor, name)
+
+    def execute(self, query: Any, vars: Any = None) -> Any:
+        if vars is None and self._ddl_already_applied(query):
+            self.ddl_skipped += 1
+            return None
+        return self._cursor.execute(query, vars)
+
+    def _ddl_already_applied(self, query: Any) -> bool:
+        try:
+            text = query.as_string(self._cursor) if hasattr(query, "as_string") else str(query)
+        except Exception:
+            return False
+        column_match = _BOOTSTRAP_ADD_COLUMN_RE.match(text)
+        if column_match:
+            self._cursor.execute(
+                """
+                SELECT 1 FROM pg_attribute
+                WHERE attrelid = to_regclass(%s)
+                  AND attname = %s
+                  AND attnum > 0
+                  AND NOT attisdropped
+                """,
+                (
+                    column_match.group("table"),
+                    _bootstrap_unquote_identifier(column_match.group("column")),
+                ),
+            )
+            found = self._cursor.fetchone() is not None
+            if not found:
+                self.ddl_executed += 1
+            return found
+        index_match = _BOOTSTRAP_CREATE_INDEX_RE.match(text)
+        if index_match:
+            self._cursor.execute(
+                """
+                SELECT 1 FROM pg_class idx
+                WHERE idx.relname = %s
+                  AND idx.relnamespace = (
+                      SELECT tbl.relnamespace FROM pg_class tbl
+                      WHERE tbl.oid = to_regclass(%s)
+                  )
+                """,
+                (
+                    _bootstrap_unquote_identifier(index_match.group("index")),
+                    index_match.group("table"),
+                ),
+            )
+            found = self._cursor.fetchone() is not None
+            if not found:
+                self.ddl_executed += 1
+            return found
+        return False
+
+
 class RuntimeDatabaseReadBlockedError(RuntimeError):
     """Raised when runtime DB safety bounds are exceeded before a read can finish."""
 
@@ -4733,6 +4828,9 @@ class UsageLedger:
                     lock_wait_context="pg_advisory_xact_lock(centaur_usage_schema)",
                 )
                 self._ensure_postgres_namespace(cursor)
+                # Skip no-op additive DDL so bootstrap takes no exclusive table
+                # locks when the schema is already current (see class docstring).
+                cursor = _CatalogGuardedBootstrapCursor(cursor)
                 self._log_startup_db_diagnostic(
                     startup_phase="postgres_schema_bootstrap",
                     db_operation="schema_bootstrap_ddl",
@@ -6261,6 +6359,16 @@ class UsageLedger:
                     """
                 )
                 self._ensure_postgres_lane_layout(cursor)
+                self._log_startup_db_diagnostic(
+                    startup_phase="postgres_schema_bootstrap",
+                    db_operation="schema_bootstrap_ddl",
+                    transaction_boundary="ddl_end",
+                    retry_count=0,
+                    lock_wait_context=(
+                        f"ddl_skipped_already_applied={cursor.ddl_skipped} "
+                        f"ddl_executed_missing={cursor.ddl_executed}"
+                    ),
+                )
 
     def _ensure_postgres_lane_layout(self, cursor) -> None:
         if sql is None:  # pragma: no cover

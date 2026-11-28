@@ -6,6 +6,20 @@ Last updated: 2026-11-28
 
 ## 2026-11-28
 
+### Skip Already-Applied Bootstrap DDL via a Catalog Check
+Decision:
+- PostgreSQL schema bootstrap wraps its cursor in `_CatalogGuardedBootstrapCursor`: before each `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` or `CREATE [UNIQUE] INDEX IF NOT EXISTS`, it checks `pg_attribute` / `pg_class` (no relation locks) and skips the statement when the column, or an index of that name in the table's schema, already exists
+- every other statement (CREATE TABLE, backfill UPDATEs, statements with bind parameters, anything it cannot parse or resolve) runs unchanged; a `ddl_end` startup diagnostic logs skipped vs executed counts
+- SQLite dev bootstrap is unchanged
+
+Why:
+- no-op `ADD COLUMN IF NOT EXISTS` takes ACCESS EXCLUSIVE and no-op `CREATE INDEX IF NOT EXISTS` takes SHARE on the table, held for the whole bootstrap transaction; behind multi-minute research reads that hit the 5s bootstrap lock timeout and stalled heartbeat writes queued behind it
+
+Evidence:
+- all 128 additive DDL statements in the bootstrap match the guard's patterns; on the live database bootstrap now commits with research running (133 of 133 DDL statements skipped, previously lock-timeout fallback)
+- fresh scratch databases bootstrapped with and without the guard produced identical schemas (693 columns with types/nullability/defaults, 120 index definitions); scratch databases were dropped afterwards
+- bootstrap still takes ~22-32s on the live database, now dominated by the full-table instrument-metadata backfill `UPDATE`s; with bootstrap once per process that is a startup cost, and a cheaper backfill is a separate follow-up
+
 ### Run Schema Bootstrap Once per Heartbeat Process, Not per Tick
 Decision:
 - the heartbeat service still reloads `RuntimeConfig` every tick, but the per-tick `UsageLedger` now uses `skip_schema_bootstrap=True` once a bootstrap has committed in that process; full bootstrap runs when the process builds its first ledger
