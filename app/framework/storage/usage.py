@@ -79,6 +79,10 @@ class UsageLedger:
         self.fallback_reason: str | None = None
         self.read_only = bool(read_only)
         self.skip_schema_bootstrap = bool(skip_schema_bootstrap)
+        # True only when this ledger ran schema bootstrap to commit. A skipped
+        # bootstrap or a lock-timeout fallback ("verified existing schema")
+        # leaves it False so long-running callers know to retry bootstrap.
+        self.schema_bootstrap_completed = False
         self.query_timeout_ms = query_timeout_ms
         self.lock_timeout_ms = lock_timeout_ms
         self.bootstrap_lock_timeout_ms = max(1, int(lock_timeout_ms or 5_000))
@@ -109,6 +113,7 @@ class UsageLedger:
 
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._ensure_sqlite_schema()
+        self.schema_bootstrap_completed = True
         if self.fallback_reason:
             self.backend_detail = f"{self.db_path} | fallback={self.fallback_reason}"
 
@@ -4546,6 +4551,7 @@ class UsageLedger:
             )
             try:
                 self._ensure_postgres_schema_once()
+                self.schema_bootstrap_completed = True
                 self._log_startup_db_diagnostic(
                     startup_phase="postgres_schema_bootstrap",
                     db_operation="ensure_postgres_schema",

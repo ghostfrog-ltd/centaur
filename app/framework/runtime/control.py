@@ -34,6 +34,16 @@ class ControlPipelineRunner:
         self.command_source = str(command_source or "main.py")
         os.environ["CENTAUR_COMMAND_SOURCE"] = self.command_source
         self.usage_ledger = usage_ledger or UsageLedger(config=self.config)
+        # Tracks whether any ledger in this process has run schema bootstrap to
+        # commit; per-tick reloads skip bootstrap only after that is true.
+        self._schema_bootstrap_completed = bool(
+            getattr(self.usage_ledger, "schema_bootstrap_completed", False)
+        )
+        # Bootstrap DDL takes ACCESS EXCLUSIVE locks; while research holds long
+        # reads it times out (5s) and stalls heartbeat writes queued behind it,
+        # so an incomplete bootstrap is retried at most this often.
+        self._schema_bootstrap_retry_seconds = 1800.0
+        self._last_schema_bootstrap_attempt_perf = perf_counter()
         self._stop_requested = False
 
     def run_tick(self) -> TickReport:
@@ -206,17 +216,29 @@ class ControlPipelineRunner:
                     self.command_source = "main.py --heartbeat-service"
                     os.environ["CENTAUR_COMMAND_SOURCE"] = self.command_source
                     # Config is reloaded every tick so `.env` dial changes apply
-                    # without a restart, but schema bootstrap (DDL + full-table
-                    # instrument backfills, ~20s on 2026-11-28) already ran once
-                    # when this process built its first ledger in `__init__`.
-                    # Schema changes ship with code, which only loads on restart,
-                    # so re-bootstrapping per tick adds cost and lock contention
-                    # without new coverage. The verify path still fails closed if
+                    # without a restart. Schema bootstrap (DDL + full-table
+                    # instrument backfills, ~20s on 2026-11-28) only needs to
+                    # succeed once per process: schema changes ship with code,
+                    # which only loads on restart. If it has not committed yet
+                    # (e.g. it hit the bootstrap lock timeout and fell back to
+                    # "verified existing schema"), retry it with backoff rather
+                    # than every tick. The skip/verify path still fails closed if
                     # the operations schemas/tables are missing (no SQLite fallback).
+                    retry_due = (
+                        perf_counter() - self._last_schema_bootstrap_attempt_perf
+                        >= self._schema_bootstrap_retry_seconds
+                    )
+                    skip_bootstrap = self._schema_bootstrap_completed or not retry_due
+                    if not skip_bootstrap:
+                        self._last_schema_bootstrap_attempt_perf = perf_counter()
                     self.usage_ledger = UsageLedger(
                         config=self.config,
-                        skip_schema_bootstrap=True,
+                        skip_schema_bootstrap=skip_bootstrap,
                     )
+                    if not skip_bootstrap and bool(
+                        getattr(self.usage_ledger, "schema_bootstrap_completed", False)
+                    ):
+                        self._schema_bootstrap_completed = True
                     self.steps = build_default_pipeline()
                 self.run_tick()
                 tick_count += 1

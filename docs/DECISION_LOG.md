@@ -8,13 +8,16 @@ Last updated: 2026-11-28
 
 ### Run Schema Bootstrap Once per Heartbeat Process, Not per Tick
 Decision:
-- the heartbeat service still reloads `RuntimeConfig` every tick, but the per-tick `UsageLedger` now uses `skip_schema_bootstrap=True`; full bootstrap runs once when the process builds its first ledger
+- the heartbeat service still reloads `RuntimeConfig` every tick, but the per-tick `UsageLedger` now uses `skip_schema_bootstrap=True` once a bootstrap has committed in that process; full bootstrap runs when the process builds its first ledger
+- `UsageLedger.schema_bootstrap_completed` is true only when bootstrap commits; if it fell back to "verified existing schema" after the 5s bootstrap lock timeout, the heartbeat retries bootstrap at most every 30 minutes until one commits
 - the heartbeat-spawned threshold-advisor subprocess also uses `skip_schema_bootstrap=True`
 - unchanged: the verify path still fails closed when the operations schemas or core tables are missing (no SQLite fallback); CLI commands, the dashboard, and the autonomous-learning worker keep their existing bootstrap behaviour
 - schema changes ship with code, which the heartbeat only loads on restart, so a restart still applies new DDL
 
 Why:
 - full bootstrap (DDL plus full-table instrument backfill `UPDATE`s over GB-sized tables, under an advisory lock) took ~20-21s versus 0.02-0.05s for the verify path, and ran before nearly every tick plus in each advisor subprocess, adding 6-26s of untracked time between ticks and `ALTER TABLE` lock waits behind autovacuum
+- `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` takes ACCESS EXCLUSIVE even when the column exists; while the autonomous-learning worker holds multi-minute `market_data_historical_bars` reads, bootstrap times out and meanwhile blocks heartbeat writes (`control_tick_runs`) queued behind it, so per-tick retry would be harmful
+- follow-up candidate: guard bootstrap `ALTER`s with a catalog existence check so a no-op bootstrap takes no exclusive locks
 
 Evidence:
 - recent rows already carry canonical instrument ids at insert (0 missing in the last day of latest bars, in paper orders, and in shadow proposals); the 21 shadow outcomes still missing ids were not repaired by the per-tick backfill either, so moving backfill to process start changes no stored data in practice

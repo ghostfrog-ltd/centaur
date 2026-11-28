@@ -218,6 +218,8 @@ class ControlGraphTests(unittest.TestCase):
             return _UsageLedger()
 
         control_module.UsageLedger = _reloaded_ledger
+        startup_ledger = _UsageLedger()
+        startup_ledger.schema_bootstrap_completed = True  # type: ignore[attr-defined]
         try:
             runner = ControlPipelineRunner(
                 steps=[],
@@ -226,7 +228,7 @@ class ControlGraphTests(unittest.TestCase):
                     api_daily_cost_warning_usd=1.0,
                     api_daily_cost_limit_usd=2.0,
                 ),
-                usage_ledger=_UsageLedger(),
+                usage_ledger=startup_ledger,
             )
             with TemporaryDirectory() as temp_dir:
                 runner._heartbeat_service_singleton_dir = lambda: Path(temp_dir) / "heartbeat.lock"  # type: ignore[method-assign]
@@ -237,7 +239,7 @@ class ControlGraphTests(unittest.TestCase):
             control_module.UsageLedger = original_usage_ledger
 
         self.assertEqual(len(calls), 1)
-        # Per-tick reload must not re-run schema bootstrap (it ran at process start).
+        # Startup bootstrap completed, so the per-tick reload must skip it.
         self.assertEqual(len(ledger_kwargs), 1)
         self.assertIs(ledger_kwargs[0].get("skip_schema_bootstrap"), True)
 
@@ -266,6 +268,106 @@ class ControlGraphTests(unittest.TestCase):
 
         self.assertEqual(len(ledger_kwargs), 1)
         self.assertFalse(ledger_kwargs[0].get("skip_schema_bootstrap", False))
+
+    def test_heartbeat_reload_retries_bootstrap_until_one_completes(self) -> None:
+        """A startup lock-timeout fallback must not disable bootstrap for the process."""
+        original_build_default_pipeline = control_module.build_default_pipeline
+        original_load_runtime_config = control_module.load_runtime_config
+        original_usage_ledger = control_module.UsageLedger
+        # Reload 1: bootstrap falls back (not completed); reload 2: completes; reload 3: skips.
+        completions = iter([False, True, True])
+        ledger_kwargs: list[dict[str, object]] = []
+
+        def _reloaded_ledger(**kwargs):
+            ledger_kwargs.append(dict(kwargs))
+            ledger = _UsageLedger()
+            ledger.schema_bootstrap_completed = (  # type: ignore[attr-defined]
+                False if kwargs.get("skip_schema_bootstrap") else next(completions)
+            )
+            return ledger
+
+        control_module.build_default_pipeline = lambda: [
+            StepDefinition(name="control.heartbeat", runner=lambda context: {"status": "alive"})
+        ]
+        control_module.load_runtime_config = lambda: SimpleNamespace(
+            api_daily_cost_warning_usd=1.0,
+            api_daily_cost_limit_usd=2.0,
+        )
+        control_module.UsageLedger = _reloaded_ledger
+        startup_ledger = _UsageLedger()
+        startup_ledger.schema_bootstrap_completed = False  # type: ignore[attr-defined]
+        try:
+            runner = ControlPipelineRunner(
+                steps=[],
+                logger=_Logger(),
+                config=SimpleNamespace(
+                    api_daily_cost_warning_usd=1.0,
+                    api_daily_cost_limit_usd=2.0,
+                ),
+                usage_ledger=startup_ledger,
+            )
+            runner._sleep_until_next_tick = lambda _seconds: None  # type: ignore[method-assign]
+            runner._schema_bootstrap_retry_seconds = 0.0  # retry is due on every reload
+            with TemporaryDirectory() as temp_dir:
+                runner._heartbeat_service_singleton_dir = lambda: Path(temp_dir) / "heartbeat.lock"  # type: ignore[method-assign]
+                runner.run_heartbeat_service_loop(interval_seconds=1, max_ticks=3)
+        finally:
+            control_module.build_default_pipeline = original_build_default_pipeline
+            control_module.load_runtime_config = original_load_runtime_config
+            control_module.UsageLedger = original_usage_ledger
+
+        self.assertEqual(
+            [item.get("skip_schema_bootstrap") for item in ledger_kwargs],
+            [False, False, True],
+        )
+
+    def test_heartbeat_reload_backs_off_incomplete_bootstrap(self) -> None:
+        """An incomplete bootstrap is not retried before the backoff elapses."""
+        original_build_default_pipeline = control_module.build_default_pipeline
+        original_load_runtime_config = control_module.load_runtime_config
+        original_usage_ledger = control_module.UsageLedger
+        ledger_kwargs: list[dict[str, object]] = []
+
+        def _reloaded_ledger(**kwargs):
+            ledger_kwargs.append(dict(kwargs))
+            ledger = _UsageLedger()
+            ledger.schema_bootstrap_completed = False  # type: ignore[attr-defined]
+            return ledger
+
+        control_module.build_default_pipeline = lambda: [
+            StepDefinition(name="control.heartbeat", runner=lambda context: {"status": "alive"})
+        ]
+        control_module.load_runtime_config = lambda: SimpleNamespace(
+            api_daily_cost_warning_usd=1.0,
+            api_daily_cost_limit_usd=2.0,
+        )
+        control_module.UsageLedger = _reloaded_ledger
+        startup_ledger = _UsageLedger()
+        startup_ledger.schema_bootstrap_completed = False  # type: ignore[attr-defined]
+        try:
+            runner = ControlPipelineRunner(
+                steps=[],
+                logger=_Logger(),
+                config=SimpleNamespace(
+                    api_daily_cost_warning_usd=1.0,
+                    api_daily_cost_limit_usd=2.0,
+                ),
+                usage_ledger=startup_ledger,
+            )
+            runner._sleep_until_next_tick = lambda _seconds: None  # type: ignore[method-assign]
+            with TemporaryDirectory() as temp_dir:
+                runner._heartbeat_service_singleton_dir = lambda: Path(temp_dir) / "heartbeat.lock"  # type: ignore[method-assign]
+                runner.run_heartbeat_service_loop(interval_seconds=1, max_ticks=3)
+        finally:
+            control_module.build_default_pipeline = original_build_default_pipeline
+            control_module.load_runtime_config = original_load_runtime_config
+            control_module.UsageLedger = original_usage_ledger
+
+        # Startup just attempted bootstrap; the 30-minute backoff has not elapsed.
+        self.assertEqual(
+            [item.get("skip_schema_bootstrap") for item in ledger_kwargs],
+            [True, True, True],
+        )
 
 if __name__ == "__main__":
     unittest.main()
