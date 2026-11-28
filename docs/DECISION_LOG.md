@@ -10,7 +10,8 @@ Last updated: 2026-11-28
 Decision:
 - add lab universes `equity_1d` (stored Alpaca 1Day bars, backfilled to 2018 for the 101 equity symbols; upsert only) and `crypto_1d` (UTC days built from merged 1Hour bars, because the crypto backfill has no 1Day timeframe)
 - daily rules use slower lookbacks (1-250 days), wider stops/targets, holds of 5-120 days and an optional `trend_exit` (leave at the next open after a close below the 200-day average); seeds cover 12-month momentum, the 200-day trend filter, weekly dips in uptrends and crypto trend/momentum
-- a daily trade's net is its excess over buying and holding the same symbol over the same window, after costs, so a rule only scores if its timing beats simply being long
+- a daily trade's net is its excess over the symbol's average per-bar drift measured before the lockbox (net minus drift x bars held), so an always-long rule scores about minus costs and a rule only passes if its entries pick better-than-average periods
+- correction the same day: the first version compared each trade with holding the same symbol over the same window; that cancelled most market noise, inflated t-statistics and scored hold-only rules at exactly minus cost. Three crypto_1d rules passed the lockbox under it (`402da2a8186352fd`, `885dd159a4345c16`, `25393920b1de883b`; on raw net they fail, lockbox t 1.49 < 1.645); they are marked `lockbox_invalid`, their lockbox stays spent, and the run's other search survivors were relabelled `near_miss`
 - `--research-lab-universes` selects universes for a run; the nightly script also tops up equity 1Day bars
 
 Why:

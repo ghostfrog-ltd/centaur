@@ -119,10 +119,10 @@ class ResearchLabRunner:
         series = self.loader(self.connection, universe)
         if not series:
             return {"status": "no_data"}
-        features = build_features(series, universe)
         data_start = min(bars[0].ts for bars in series.values())
         data_end = max(bars[-1].ts for bars in series.values())
         lockbox_start = data_end - timedelta(days=LOCKBOX_DAYS)
+        features = build_features(series, universe, drift_end=lockbox_start)
         lockbox_end = data_end + timedelta(hours=1)
         cost = universe_cost_pct(self.config, universe)
         daily = universe.endswith("_1d")

@@ -170,16 +170,26 @@ class DailyUniverseTests(unittest.TestCase):
         start = datetime(2020, 1, 1, tzinfo=UTC)
         return [_bar(start + timedelta(days=i), c, c, c, c) for i, c in enumerate(closes)]
 
-    def test_daily_net_is_excess_over_holding_the_same_symbol(self):
-        closes = [100.0 + 0.1 * i for i in range(300)]  # steady riser: timing adds nothing
-        bars = self._bars(closes)
+    def test_always_long_rule_scores_about_minus_cost_against_drift(self):
+        from app.research_lab.engine import build_features
+        closes = [100.0 * (1.001 ** i) for i in range(400)]  # constant +0.1%/bar drift: timing adds nothing
+        start = datetime(2020, 1, 1, tzinfo=UTC)
+        # Each bar opens at the previous close, like real daily bars.
+        bars = [_bar(start + timedelta(days=i), closes[max(i - 1, 0)], c, closes[max(i - 1, 0)], c) for i, c in enumerate(closes)]
+        feats = build_features({"X": bars}, "equity_1d", drift_end=bars[300].ts)
+        self.assertAlmostEqual(feats["X"].drift_pct, 0.1, places=6)
         rule = Rule("equity_1d", 1, -5.0, 5.0, stop_pct=99.0, target_pct=900.0, hold_bars=10)
-        trades = backtest(rule, {"X": compute_features(bars)}, start_at=bars[0].ts, end_at=bars[-1].ts + timedelta(days=1),
+        trades = backtest(rule, feats, start_at=bars[0].ts, end_at=bars[-1].ts + timedelta(days=1),
                           cost_pct=0.1, equity_session_rules=False, benchmark_hold=True)
         self.assertTrue(trades)
         for trade in trades:
-            self.assertGreater(trade.gross_pct, 0)
-            self.assertAlmostEqual(trade.net_pct, -0.1, places=6)
+            self.assertGreater(trade.gross_pct, 0.9)
+            self.assertAlmostEqual(trade.net_pct, -0.1, delta=0.02)
+
+    def test_drift_ignores_lockbox_data(self):
+        from app.research_lab.engine import mean_bar_return_pct
+        bars = self._bars([100.0] * 50 + [100.0 * 1.1 ** i for i in range(50)])
+        self.assertEqual(mean_bar_return_pct(bars, end_at=bars[50].ts), 0.0)
 
     def test_trend_exit_leaves_at_next_open_after_close_below_average(self):
         closes = [100.0] * 260 + [101.0] * 5 + [50.0] + [50.0] * 30

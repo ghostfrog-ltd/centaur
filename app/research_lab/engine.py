@@ -14,10 +14,12 @@ Fill model (deliberately conservative, no lookahead):
     * One position per symbol at a time. A trade that has not finished by the
       end of the evaluated window is dropped rather than marked to market.
     * Net return = gross return minus the universe's round-trip cost.
-    * Daily universes (`benchmark_hold=True`): net is *excess* over buying and
-      holding the same symbol from the entry open to the exit bar (exit price
-      point for open exits, close otherwise), so a rule only scores if its
-      timing beats simply being long.
+    * Daily universes (`benchmark_hold=True`): net is *excess* over the
+      symbol's average drift: net minus (mean per-bar return before the lockbox
+      x bars held). A rule that is always long scores about zero minus costs,
+      so it only passes if its entries pick better-than-average periods.
+      (2026-11-28: replaced a same-window buy-and-hold comparison, which
+      cancelled most market noise and inflated t-statistics.)
 
 Context inputs (added 2026-11-28; every one is known at the signal bar's close):
     * session_slot: when the signal bar starts. Equity uses NY session hours
@@ -200,10 +202,21 @@ class SymbolFeatures:
     weekday: list[tuple[str, ...]] | None = None
     daily_up: list[bool | None] | None = None
     market_up: list[bool | None] | None = None
+    drift_pct: float = 0.0  # mean per-bar return before `drift_end` (benchmark only)
 
 
-def build_features(series: dict[str, list[Bar]], universe: str, *, min_bars: int = 250) -> dict[str, SymbolFeatures]:
-    """Per-symbol features plus the universe-wide breadth context."""
+def build_features(
+    series: dict[str, list[Bar]],
+    universe: str,
+    *,
+    min_bars: int = 250,
+    drift_end: datetime | None = None,
+) -> dict[str, SymbolFeatures]:
+    """Per-symbol features plus the universe-wide breadth context.
+
+    `drift_end` should be the lockbox start so the benchmark drift never uses
+    held-back data.
+    """
 
     features = {
         symbol: compute_features(bars, universe=universe)
@@ -211,7 +224,18 @@ def build_features(series: dict[str, list[Bar]], universe: str, *, min_bars: int
         if len(bars) > min_bars
     }
     attach_market_breadth(features)
+    for feats in features.values():
+        feats.drift_pct = mean_bar_return_pct(feats.bars, end_at=drift_end)
     return features
+
+
+def mean_bar_return_pct(bars: list[Bar], *, end_at: datetime | None = None) -> float:
+    changes = [
+        (bars[i].close / bars[i - 1].close - 1.0) * 100.0
+        for i in range(1, len(bars))
+        if bars[i - 1].close > 0 and (end_at is None or bars[i].ts < end_at)
+    ]
+    return sum(changes) / len(changes) if changes else 0.0
 
 
 def attach_market_breadth(features: dict[str, SymbolFeatures]) -> None:
@@ -426,8 +450,8 @@ def backtest(
             net = gross - cost_pct
             if benchmark_hold:
                 at_open = exit_reason in ("stop_gap", "trend_exit")
-                hold_price = exit_bar.open if at_open else exit_bar.close
-                net -= (hold_price / entry - 1.0) * 100.0
+                bars_held = exit_index - index - (1 if at_open else 0)
+                net -= feats.drift_pct * max(bars_held, 0)
             trades.append(
                 Trade(
                     symbol=symbol,
