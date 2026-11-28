@@ -15076,6 +15076,18 @@ class UsageLedger:
             fields["lock_timeout_ms"] = str(self.lock_timeout_ms)
         if error:
             fields["error"] = error.replace("\n", " ").strip()
+        # Routine successful connects were ~99% of heartbeat/worker stderr
+        # (~340 MB/day on 2026-11-28). Emit only failures and slow connects
+        # unless CENTAUR_DB_CONNECTION_DIAGNOSTICS=verbose asks for every line.
+        verbose = str(os.getenv("CENTAUR_DB_CONNECTION_DIAGNOSTICS", "")).strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "verbose",
+        }
+        slow = elapsed_ms is not None and elapsed_ms >= 1000
+        if not (verbose or error or status == "failed" or slow):
+            return
         print(
             "db_connection_diagnostic "
             + " ".join(f"{key}={value}" for key, value in fields.items()),

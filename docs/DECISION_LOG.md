@@ -6,6 +6,18 @@ Last updated: 2026-11-28
 
 ## 2026-11-28
 
+### Pause Research, Stop the Dashboard API, and Cap Log Growth
+Decision:
+- research paused by operator request: `RESEARCH_CYCLE_ENABLED=false` in local `.env` (God Cycle already off), so the heartbeat no longer launches the autonomous-learning worker; code is unchanged and the flag re-enables it
+- the adaptive equity threshold is deliberately left as-is (`STRATEGY_THRESHOLD_ADAPTIVE_ENABLED=true`, cached effective threshold -7.1 from 2026-07-30) so paper admission does not change; note the cached value sits outside the configured -6.40..-5.60 rails and needs review
+- the web dashboard is not in use in its current form: `com.ghostfrog.centaur.dashboard-api` was booted out and `launchctl disable`d (it listened on `*:8788`); `web/` code is untouched
+- `db_connection_diagnostic` lines are now emitted only on failure or connects >= 1s, or every line with `CENTAUR_DB_CONNECTION_DIAGNOSTICS=verbose`
+- `scripts/rotate_logs.sh` caps each Centaur log at 50 MB (copy-truncate, 3 gzip archives); intended to run hourly from the user crontab
+
+Why:
+- measured growth before the change: heartbeat stderr wrapper log ~340 MB/day (99% routine connect diagnostics), `control_tick.log` ~136 MB/day, research worker log ~51 MB/day while running, with no rotation, so roughly 50 GB in ~100 days
+- the existing 1.1 GB research worker log, 198 MB threshold-advisor log, and 130 MB test-monitor log were rotated into gzip archives (contents kept)
+
 ### Skip Already-Applied Bootstrap DDL via a Catalog Check
 Decision:
 - PostgreSQL schema bootstrap wraps its cursor in `_CatalogGuardedBootstrapCursor`: before each `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` or `CREATE [UNIQUE] INDEX IF NOT EXISTS`, it checks `pg_attribute` / `pg_class` (no relation locks) and skips the statement when the column, or an index of that name in the table's schema, already exists
