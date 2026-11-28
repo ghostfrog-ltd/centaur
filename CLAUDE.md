@@ -24,7 +24,7 @@ Auditable trading research and micro paper/live execution system. Capital preser
 ## Architecture
 - Python 3.12 in `.venv-mac`; PostgreSQL active store (no silent SQLite fallback); Gemini-only LLM behind adapters.
 - Heartbeat: launchd → `main.py --heartbeat-service`, LangGraph graph in `app/heartbeat/` (one folder per step). New orchestration uses typed LangGraph/Pydantic; after node/edge changes run `.venv-mac/bin/python scripts/update_mermaid_visuals.py`.
-- Modes `shadow`, `paper`, `live_dry`, `live`. Adapter-first: Alpaca/Trading 212 are lanes; core owns strategy, fitness, risk, exits, evidence, order intents.
+- Modes `shadow`, `paper`, `live_dry`, `live`. Adapter-first: Alpaca Paper/Live are the only broker lanes; core owns strategy, fitness, risk, exits, evidence, order intents.
 - Paper authority = exact enabled row in `strategy_variant_definitions` **and** manual `strategy_promotions.paper_approved`. Research never auto-approves paper or live.
 - Web dashboard: PHP in `web/`.
 

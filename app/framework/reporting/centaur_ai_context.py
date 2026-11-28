@@ -613,8 +613,8 @@ class CentaurAIContextReport:
                 self._term("Outcome", "A recorded replay/paper-sim result with realized return, costs, exits, and diagnostics used for scoring.", "app/framework/reporting/strategy_loss_diagnosis.py; app/framework/reporting/strategy_variant_research.py"),
                 self._term("Promotion gate", "A deterministic hard check for sample size, net return after costs, win rate, drawdown, fragility, and manual runtime requirements.", "app/framework/reporting/promotion_blocker_report.py; app/framework/reporting/variant_research_cycle.py"),
                 self._term("Paper candidate", "A candidate that passed research gates and requires manual approval before broker paper execution.", "app/framework/reporting/paper_candidate_decision_report.py"),
-                self._term("Paper approved", "A persisted strategy_promotions row with paper_approved=true plus exact enabled variant still required at runtime.", "app/framework/storage/usage.py: approve_strategy_for_paper; app/heartbeat/steps/30_execution_paper/implementation/main.py"),
-                self._term("Live approved", "A persisted live_approved state plus independent live lane gates; live does not inherit paper dials.", "CONSTRAINTS.md: Live Lane; app/heartbeat/steps/32_execution_live/implementation/main.py"),
+                self._term("Paper approved", "A persisted strategy_promotions row with paper_approved=true plus exact enabled variant still required at runtime.", "app/framework/storage/usage.py: approve_strategy_for_paper; app/heartbeat/steps/27_execution_paper/implementation/main.py"),
+                self._term("Live approved", "A persisted live_approved state plus independent live lane gates; live does not inherit paper dials.", "CONSTRAINTS.md: Live Lane; app/heartbeat/steps/29_execution_live/implementation/main.py"),
                 self._term("God Cycle", "Top-level safe research loop that runs bounded replay-only/autopilot research and writes operator reports without approving paper/live.", "app/framework/reporting/research_god_cycle.py: ResearchGodCycleRunner"),
                 self._term("Autopilot", "Bounded research-only executor for allowlisted next research commands; it parks/replans rather than changing paper/live approval.", "app/framework/reporting/research_autopilot.py: ResearchAutopilotRunner"),
                 self._term("Canary", "Obsolete on the active runtime path; exact enabled variant plus manual promotion replaced any canary/middle stage.", "CLAUDE.md: 'No canary or middle stage remains on the active runtime path.'"),
@@ -642,8 +642,6 @@ class CentaurAIContextReport:
             "--status",
             "--heartbeat-service",
             "--heartbeat-autonomous-learning-once",
-            "--trading212-seed-prices",
-            "--confirm-trading212-paper-seed",
         }
         selected = [item for item in commands if item["command"] in important]
         selected_names = {item["command"] for item in selected}
@@ -904,7 +902,7 @@ class CentaurAIContextReport:
                     name="candidate_scan_and_enrichment",
                     what_happens="Market scan and context enrichment produce current candidates with fresh data and metrics.",
                     when_it_happens="Heartbeat steps 23 to 25, before strategy evaluation.",
-                    source="app/heartbeat/steps/23_market_scan/implementation/main.py; app/heartbeat/steps/25_context_enrichment/implementation/main.py",
+                    source="app/heartbeat/steps/20_market_scan/implementation/main.py; app/heartbeat/steps/22_context_enrichment/implementation/main.py",
                     input_state=["latest bars", "market gate", "broker/provider state"],
                     output_state=["market_scan", "context_enrichment.candidates"],
                     blocker_reason_codes=["strategy.skipped_no_fresh_market_data", "no_candidates"],
@@ -914,7 +912,7 @@ class CentaurAIContextReport:
                     name="strategy_signal_generation",
                     what_happens="Registered deterministic strategies evaluate candidates and emit StrategySignal dictionaries with entry, stop, target, score, confidence, and identity fields.",
                     when_it_happens="Heartbeat step 26 after context enrichment.",
-                    source="app/heartbeat/steps/26_strategy_signals/implementation/main.py; app/framework/strategies/registry.py: evaluate_strategies",
+                    source="app/heartbeat/steps/23_strategy_signals/implementation/main.py; app/framework/strategies/registry.py: evaluate_strategies",
                     input_state=["context_enrichment.candidates", "strategy registry", "strategy_fitness summaries", "market_context"],
                     output_state=["strategy_signals.signals", "strategy_candidate_signals"],
                     blocker_reason_codes=["strategy.skipped_no_fresh_market_data", "signals_suppressed"],
@@ -924,7 +922,7 @@ class CentaurAIContextReport:
                     name="shadow_proposal_creation",
                     what_happens="Signals above the shadow threshold and outside cooldown become watch-only proposals with checkpoint windows.",
                     when_it_happens="Heartbeat step 28 when shadow is enabled and signals exist.",
-                    source="app/heartbeat/steps/28_shadow_proposals/implementation/main.py; app/framework/engine/shadow.py: build_shadow_proposals",
+                    source="app/heartbeat/steps/25_shadow_proposals/implementation/main.py; app/framework/engine/shadow.py: build_shadow_proposals",
                     input_state=["strategy_signals.signals", "recent shadow proposal keys", "shadow thresholds/cooldown/windows"],
                     output_state=["shadow_trade_proposals table", "context.state.shadow_trade_proposals.proposals"],
                     blocker_reason_codes=["shadow_disabled", "no_strategy_signals", "cooldown_duplicate", "signal_score_below_threshold", "invalid_entry_price"],
@@ -934,7 +932,7 @@ class CentaurAIContextReport:
                     name="proposal_to_order_request_boundary",
                     what_happens="Paper and live CFO steps inspect proposals and create lane-specific order requests only if all runtime gates pass.",
                     when_it_happens="Heartbeat steps 29 and 31 after proposals are created.",
-                    source="app/heartbeat/steps/29_risk_cfo/implementation/main.py; app/heartbeat/steps/31_risk_live_cfo/implementation/main.py; app/heartbeat/support.py: _build_paper_trade_approval/_build_live_trade_approval",
+                    source="app/heartbeat/steps/26_risk_cfo/implementation/main.py; app/heartbeat/steps/28_risk_live_cfo/implementation/main.py; app/heartbeat/support.py: _build_paper_trade_approval/_build_live_trade_approval",
                     input_state=["shadow_trade_proposals.proposals", "broker state", "market gate", "risk protection", "runtime config", "strategy_promotions/variant definitions"],
                     output_state=["risk_cfo.approved_order_requests", "live_risk_cfo.approved_order_requests", "rejected_candidates"],
                     blocker_reason_codes=["paper_promotion_required", "paper_variant_not_enabled", "paper_execution_disabled", "strategy_not_allowed", "live_execution_disabled", "strategy_not_allowed_live"],
@@ -975,7 +973,7 @@ class CentaurAIContextReport:
                     name="paper_cfo_approval",
                     what_happens="Checks kill switch, enablement, daily protection, market/account readiness, proposals, slots, duplicates, broker constraints, exact enabled variant, and manual promotion.",
                     when_it_happens="Heartbeat step 29 after shadow proposals.",
-                    source="app/heartbeat/steps/29_risk_cfo/implementation/main.py: run_implementation; app/heartbeat/support.py: _build_paper_trade_approval",
+                    source="app/heartbeat/steps/26_risk_cfo/implementation/main.py: run_implementation; app/heartbeat/support.py: _build_paper_trade_approval",
                     input_state=["market_gate", "daily_protection", "shadow_trade_proposals", "broker positions/orders", "strategy_promotions", "strategy_variant_definitions"],
                     output_state=["risk_cfo.approved_order_requests", "risk_cfo.rejected_candidates"],
                     blocker_reason_codes=["paper_kill_switch_on", "paper_execution_disabled", "daily_drawdown_limit_reached", "no_shadow_proposals", "max_open_positions_reached", "paper_promotion_required", "paper_variant_not_enabled", "projected_gain_too_thin"],
@@ -985,7 +983,7 @@ class CentaurAIContextReport:
                     name="paper_execution_submission",
                     what_happens="Submits only CFO-approved paper order requests through ExecutionRouter and persists broker responses with managed-exit metadata.",
                     when_it_happens="Heartbeat step 30 after risk.cfo.",
-                    source="app/heartbeat/steps/30_execution_paper/implementation/main.py: run_implementation; app/framework/runtime/execution_router.py: ExecutionRouter.route_entry_approval",
+                    source="app/heartbeat/steps/27_execution_paper/implementation/main.py: run_implementation; app/framework/runtime/execution_router.py: ExecutionRouter.route_entry_approval",
                     input_state=["risk_cfo.approved_order_requests", "PaperCandidateDecisionReport", "broker adapter"],
                     output_state=["execution.orders", "paper_trade_orders"],
                     blocker_reason_codes=["paper_trading_not_allowed", "missing_broker_id", "missing_order_request", "adapter error"],
@@ -1025,7 +1023,7 @@ class CentaurAIContextReport:
                     name="live_cfo_approval",
                     what_happens="Applies live runtime mode, enablement, kill switch, credentials, activation ack, daily protection, market/account readiness, live allowlist, unmanaged-position guard, slots, and per-proposal validation.",
                     when_it_happens="Heartbeat step 31 after paper execution.",
-                    source="app/heartbeat/steps/31_risk_live_cfo/implementation/main.py: run_implementation; app/heartbeat/support.py: _build_live_trade_approval",
+                    source="app/heartbeat/steps/28_risk_live_cfo/implementation/main.py: run_implementation; app/heartbeat/support.py: _build_live_trade_approval",
                     input_state=["shadow_trade_proposals", "alpaca_live_account/positions/orders", "live_daily_protection", "market_gate", "LIVE_* config"],
                     output_state=["live_risk_cfo.approved_order_requests", "live_risk_cfo.rejected_candidates"],
                     blocker_reason_codes=["runtime_mode_not_live", "live_execution_disabled", "live_kill_switch_on", "alpaca_live_credentials_missing", "activation_ack_missing", "unmanaged_live_positions_present", "strategy_not_allowed_live"],
@@ -1035,7 +1033,7 @@ class CentaurAIContextReport:
                     name="live_execution_submission",
                     what_happens="Routes approved live orders through ExecutionRouter; live_dry records intent-like state without mutation when runtime mode disallows order mutation.",
                     when_it_happens="Heartbeat step 32 after live CFO.",
-                    source="app/heartbeat/steps/32_execution_live/implementation/main.py: run_implementation; app/framework/runtime/live_guard.py: LiveRiskGuard",
+                    source="app/heartbeat/steps/29_execution_live/implementation/main.py: run_implementation; app/framework/runtime/live_guard.py: LiveRiskGuard",
                     input_state=["live_risk_cfo.approved_order_requests", "runtime mode", "live broker adapter", "LiveRiskGuard"],
                     output_state=["execution_live.orders", "paper_trade_orders rows with broker_id=alpaca_live"],
                     blocker_reason_codes=["runtime_mode_not_live_order_mutation", "broker_not_live_enabled", "live_sync_missing", "latest_bar_unavailable", "live_notional_above_limit"],
@@ -1063,7 +1061,7 @@ class CentaurAIContextReport:
                     name="paper_position_exit_management",
                     what_happens="Inspects paper broker positions, matches them to persisted managed entry orders, builds sell/flatten requests, refreshes stale/non-marketable exits, routes paper exits, and persists results.",
                     when_it_happens="Heartbeat step 19, before shadow outcome evaluation and before new entries.",
-                    source="app/heartbeat/steps/19_execution_paper_exits/implementation/main.py: run_implementation; app/heartbeat/support.py: _build_exit_order_request",
+                    source="app/heartbeat/steps/16_execution_paper_exits/implementation/main.py: run_implementation; app/heartbeat/support.py: _build_exit_order_request",
                     input_state=["paper broker positions/orders", "paper_trade_orders entry plans", "latest bars", "market_gate", "runtime config"],
                     output_state=["execution_paper_exits", "paper_trade_orders sell rows"],
                     blocker_reason_codes=["no_managed_entry_order", "exit_order_already_open", "exit_limit_not_marketable", "exit_limit_stale", "broker_order_build_failed", "unmanaged_flatten_failed"],
@@ -1074,7 +1072,7 @@ class CentaurAIContextReport:
                     name="live_position_exit_management",
                     what_happens="Uses the same exit-request builder for live positions with live buffers/guards and persists Alpaca Live sell responses.",
                     when_it_happens="Heartbeat step 20, after paper exits and before shadow outcomes.",
-                    source="app/heartbeat/steps/20_execution_live_exits/implementation/main.py: run_implementation; app/heartbeat/support.py: _build_exit_order_request",
+                    source="app/heartbeat/steps/17_execution_live_exits/implementation/main.py: run_implementation; app/heartbeat/support.py: _build_exit_order_request",
                     input_state=["alpaca_live_positions/orders", "paper_trade_orders live entry plans", "latest bars", "market_gate", "LIVE_* config"],
                     output_state=["execution_live_exits", "paper_trade_orders sell rows with broker_id=alpaca_live"],
                     blocker_reason_codes=["runtime_mode_not_live_order_mutation", "no_managed_entry_order", "exit_order_already_open", "broker_order_build_failed", "router error"],
@@ -1174,14 +1172,12 @@ class CentaurAIContextReport:
             section["paper_execution_env"] = self._paper_execution_env_snapshot()
             section["paper_strategy_env"] = self._paper_strategy_env_snapshot()
             section["paper_broker_route"] = self._paper_broker_route_snapshot()
-            section["trading212_paper"] = self._trading212_paper_snapshot()
         else:
             section["paper_safety_summary"] = self._lane_summary("paper")
         if self._lane_has_detail("live"):
             section["live_execution_env"] = self._live_execution_env_snapshot()
             section["live_strategy_env"] = self._live_strategy_env_snapshot()
             section["live_broker_route"] = self._live_broker_route_snapshot()
-            section["trading212_live"] = self._trading212_live_snapshot()
         else:
             section["live_safety_summary"] = self._lane_summary("live")
         return section
@@ -1384,7 +1380,7 @@ class CentaurAIContextReport:
             },
             {
                 "step": "heartbeat_proposal_persistence",
-                "source": "app/heartbeat/steps/28_shadow_proposals/implementation/main.py: run_implementation",
+                "source": "app/heartbeat/steps/25_shadow_proposals/implementation/main.py: run_implementation",
                 "required_data": [
                     "context.state['strategy_signals']['signals']",
                     "shadow_enabled",
@@ -1419,7 +1415,7 @@ class CentaurAIContextReport:
         return [
             self._proposal_gate(
                 "paper_cfo_global_enablement",
-                "app/heartbeat/steps/29_risk_cfo/implementation/main.py: run_implementation",
+                "app/heartbeat/steps/26_risk_cfo/implementation/main.py: run_implementation",
                 "paper_execution_kill_switch is off, paper_execution_enabled is true, daily protection is active, account trade gate is ready, and proposals exist",
                 "CFO may inspect proposal candidates for paper entry approval",
                 "paper_kill_switch_on / paper_execution_disabled / daily_drawdown_limit_reached / no_shadow_proposals / market gate reason",
@@ -1428,7 +1424,7 @@ class CentaurAIContextReport:
             ),
             self._proposal_gate(
                 "paper_lane_capacity",
-                "app/heartbeat/steps/29_risk_cfo/implementation/main.py: run_implementation; app/heartbeat/support.py: _earned_slot_policy",
+                "app/heartbeat/steps/26_risk_cfo/implementation/main.py: run_implementation; app/heartbeat/support.py: _earned_slot_policy",
                 "open positions plus open orders must leave at least one effective slot for the broker lane",
                 "Proposal can be checked against per-proposal paper gates for that broker",
                 "max_open_positions_reached",
@@ -1446,7 +1442,7 @@ class CentaurAIContextReport:
             ),
             self._proposal_gate(
                 "paper_strategy_allowlist",
-                "app/heartbeat/steps/29_risk_cfo/implementation/main.py: run_implementation",
+                "app/heartbeat/steps/26_risk_cfo/implementation/main.py: run_implementation",
                 "approved proposal strategy_id must be in paper_execution_allowed_strategies when the allowlist is non-empty",
                 "Approved request remains eligible for paper submission",
                 "strategy_not_allowed",
@@ -1455,7 +1451,7 @@ class CentaurAIContextReport:
             ),
             self._proposal_gate(
                 "paper_execution_report_gate",
-                "app/heartbeat/steps/30_execution_paper/implementation/main.py: run_implementation; app/framework/reporting/paper_candidate_decision_report.py: build_report",
+                "app/heartbeat/steps/27_execution_paper/implementation/main.py: run_implementation; app/framework/reporting/paper_candidate_decision_report.py: build_report",
                 "PaperCandidateDecisionReport must return paper_trading_allowed=yes before any CFO approval is routed",
                 "ExecutionRouter may submit CFO-approved paper entries",
                 "paper_trading_not_allowed",
@@ -1473,7 +1469,7 @@ class CentaurAIContextReport:
             ),
             self._proposal_gate(
                 "live_cfo_global_enablement",
-                "app/heartbeat/steps/31_risk_live_cfo/implementation/main.py: run_implementation",
+                "app/heartbeat/steps/28_risk_live_cfo/implementation/main.py: run_implementation",
                 "live runtime may read broker state, live_execution_enabled is true, live kill switch is off, live credentials and activation ack are present, live daily protection is active, live account/global market gates are ready, live allowed strategies exist, unmanaged live positions are absent, proposals exist, and slots remain",
                 "Live CFO may inspect proposal candidates for live entry approval",
                 "runtime_mode_not_live / live_execution_disabled / live_kill_switch_on / alpaca_live_credentials_missing / activation_ack_missing / live_daily_protection_blocked / live_<account_reason> / no_live_strategies_allowed / unmanaged_live_positions_present / no_live_proposals / max_live_positions_reached",
@@ -1494,7 +1490,7 @@ class CentaurAIContextReport:
                 "app/framework/runtime/execution_router.py: ExecutionRouter.route_entry_approval; app/framework/runtime/live_guard.py: LiveRiskGuard.assert_order_action_allowed",
                 "Runtime can mutate live broker, live config/activation still pass, broker and strategy are live-enabled, instrument is executable, broker sync/latest bar/capacity/notional checks pass",
                 "Live adapter can submit the real-money order",
-                "runtime_mode_not_live / live_execution_disabled / live_kill_switch_on / activation_ack_missing / broker_not_live_enabled / trading212_live_not_approved / strategy_not_allowed_live / instrument_not_executable_live / live_sync_missing / latest_bar_unavailable / max_live_positions_reached / invalid_live_notional / live_notional_above_limit",
+                "runtime_mode_not_live / live_execution_disabled / live_kill_switch_on / activation_ack_missing / broker_not_live_enabled / broker_not_approved_live / strategy_not_allowed_live / instrument_not_executable_live / live_sync_missing / latest_bar_unavailable / max_live_positions_reached / invalid_live_notional / live_notional_above_limit",
                 "live",
                 "blocks_order_creation",
             ),
@@ -1513,7 +1509,7 @@ class CentaurAIContextReport:
         return [
             self._proposal_gate(
                 "paper_execution_config_enabled",
-                "app/heartbeat/steps/29_risk_cfo/implementation/main.py: run_implementation",
+                "app/heartbeat/steps/26_risk_cfo/implementation/main.py: run_implementation",
                 "paper_execution_enabled=true and paper_execution_kill_switch=false",
                 "Paper CFO gate may continue",
                 "paper_execution_disabled / paper_kill_switch_on",
@@ -1576,7 +1572,7 @@ class CentaurAIContextReport:
             ),
             self._proposal_gate(
                 "slot_and_notional_limits",
-                "app/heartbeat/steps/29_risk_cfo/implementation/main.py: run_implementation; app/heartbeat/support.py: _earned_slot_policy / _notional_usd_for_broker / _build_paper_trade_approval",
+                "app/heartbeat/steps/26_risk_cfo/implementation/main.py: run_implementation; app/heartbeat/support.py: _earned_slot_policy / _notional_usd_for_broker / _build_paper_trade_approval",
                 "Effective slots remain, configured broker notional is positive, and manual promotion notional cap is not exceeded",
                 "Paper entry size and capacity stay within configured/manual limits",
                 "max_open_positions_reached / qty_too_small / promotion_notional_cap_exceeded",
@@ -1585,7 +1581,7 @@ class CentaurAIContextReport:
             ),
             self._proposal_gate(
                 "max_open_positions",
-                "app/heartbeat/steps/29_risk_cfo/implementation/main.py: run_implementation; app/heartbeat/support.py: _earned_slot_policy",
+                "app/heartbeat/steps/26_risk_cfo/implementation/main.py: run_implementation; app/heartbeat/support.py: _earned_slot_policy",
                 "open_positions + open_orders < effective_max_open_positions",
                 "At least one paper slot remains",
                 "max_open_positions_reached",
@@ -1603,10 +1599,10 @@ class CentaurAIContextReport:
             ),
             self._proposal_gate(
                 "strategy_and_symbol_allowlist",
-                "app/heartbeat/steps/29_risk_cfo/implementation/main.py: run_implementation; app/framework/adapters/brokers/trading212.py: Trading212BrokerAdapter.validate_entry_constraints",
-                "strategy_id must be in paper_execution_allowed_strategies when configured; Trading 212 paper symbols must be in trading212_paper_equity_symbols when configured",
-                "Strategy and broker-symbol route are explicitly allowed",
-                "strategy_not_allowed / trading212_symbol_not_allowed",
+                "app/heartbeat/steps/26_risk_cfo/implementation/main.py: run_implementation; app/heartbeat/support.py: _build_paper_trade_approval",
+                "strategy_id must be in paper_execution_allowed_strategies when configured",
+                "Strategy route is explicitly allowed",
+                "strategy_not_allowed",
                 "paper",
                 "blocks_order_creation",
             ),
@@ -1621,7 +1617,7 @@ class CentaurAIContextReport:
             ),
             self._proposal_gate(
                 "risk_controls",
-                "app/heartbeat/steps/08_risk_daily_protection/implementation/main.py; app/heartbeat/steps/15_risk_trading212_paper_daily_protection/implementation/main.py; app/heartbeat/steps/29_risk_cfo/implementation/main.py: run_implementation; app/heartbeat/support.py: _build_paper_trade_approval",
+                "app/heartbeat/steps/07_risk_daily_protection/implementation/main.py; app/heartbeat/steps/26_risk_cfo/implementation/main.py: run_implementation; app/heartbeat/support.py: _build_paper_trade_approval",
                 "Daily drawdown protection is active, long-only direction, supported asset, valid stop/target, projected gain floor, equity no-overnight entry cutoff, and allowed strategy all pass",
                 "Risk controls permit creating a paper order request",
                 "daily_drawdown_limit_reached / direction_not_supported / unsupported_asset_class / invalid_stop_loss / invalid_target_price / projected_gain_too_thin / equity_entry_cutoff_no_overnight_carry / strategy_not_allowed",
@@ -1630,19 +1626,19 @@ class CentaurAIContextReport:
             ),
             self._proposal_gate(
                 "price_discovery_requirements",
-                "app/heartbeat/support.py: _build_paper_trade_approval; app/framework/adapters/brokers/trading212.py: Trading212BrokerAdapter.validate_entry_constraints / build_entry_order_request; app/framework/adapters/brokers/alpaca.py: AlpacaBrokerAdapter.build_entry_order_request",
-                "entry_price > 0, stop_loss_price > 0, target_price > entry, broker-specific order request can derive a limit/quantity; Trading 212 additionally requires Trading212-sourced market data, mapped ticker, FX reference for GBP, and native price conversion",
+                "app/heartbeat/support.py: _build_paper_trade_approval; app/framework/adapters/brokers/alpaca.py: AlpacaBrokerAdapter.build_entry_order_request",
+                "entry_price > 0, stop_loss_price > 0, target_price > entry, broker-specific order request can derive a limit/quantity",
                 "Broker order request can be priced deterministically",
-                "invalid_entry_price / invalid_stop_loss / invalid_target_price / trading212_market_data_required / trading212_ticker_unmapped / fx_reference_unavailable / broker_order_build_failed",
+                "invalid_entry_price / invalid_stop_loss / invalid_target_price / broker_order_build_failed",
                 "paper",
                 "blocks_order_creation",
             ),
             self._proposal_gate(
                 "lane_specific_blockers",
-                "app/framework/adapters/brokers/trading212.py: Trading212BrokerAdapter.validate_entry_constraints; app/framework/adapters/brokers/base.py: BrokerAdapter.validate_entry_constraints",
-                "Broker supports the asset class and lane-specific requirements pass; Trading 212 paper is equity-only, configured, sourced from Trading 212 market data, allowlisted, mapped, and has FX when needed",
+                "app/framework/adapters/brokers/base.py: BrokerAdapter.validate_entry_constraints",
+                "Broker supports the asset class and lane-specific requirements pass",
                 "Lane-specific broker constraints allow the entry",
-                "unsupported_asset_class / trading212_paper_not_configured / trading212_market_data_required / trading212_symbol_not_allowed / trading212_ticker_unmapped / fx_reference_unavailable",
+                "unsupported_asset_class",
                 "paper",
                 "blocks_order_creation",
             ),
@@ -1652,7 +1648,7 @@ class CentaurAIContextReport:
         return [
             self._proposal_gate(
                 "live_is_separately_gated",
-                "CONSTRAINTS.md: Live Lane; app/heartbeat/steps/31_risk_live_cfo/implementation/main.py: run_implementation; app/framework/runtime/live_guard.py: LiveRiskGuard",
+                "CONSTRAINTS.md: Live Lane; app/heartbeat/steps/28_risk_live_cfo/implementation/main.py: run_implementation; app/framework/runtime/live_guard.py: LiveRiskGuard",
                 "Live uses LIVE_* dials, live activation, live allowed strategies, live broker state, and final live guard; paper_approved does not grant live order authority",
                 "Live proposal continues only through independent live gates",
                 "live_execution_disabled / live_kill_switch_on / activation_ack_missing / no_live_strategies_allowed / strategy_not_allowed_live",
@@ -1670,7 +1666,7 @@ class CentaurAIContextReport:
             ),
             self._proposal_gate(
                 "live_runtime_mode_and_activation",
-                "app/heartbeat/steps/31_risk_live_cfo/implementation/main.py: run_implementation; app/heartbeat/steps/32_execution_live/implementation/main.py: run_implementation; app/framework/runtime/mode_context.py; app/framework/runtime/live_guard.py: LiveRiskGuard.assert_order_action_allowed",
+                "app/heartbeat/steps/28_risk_live_cfo/implementation/main.py: run_implementation; app/heartbeat/steps/29_execution_live/implementation/main.py: run_implementation; app/framework/runtime/mode_context.py; app/framework/runtime/live_guard.py: LiveRiskGuard.assert_order_action_allowed",
                 "Runtime may read/mutate live broker, live_execution_enabled=true, live_execution_kill_switch=false, credentials configured, and live_execution_activation_ack == LIVE_TRADING_APPROVED",
                 "Live CFO and router may continue toward real broker mutation",
                 "runtime_mode_not_live / runtime_mode_not_live_order_mutation / live_execution_disabled / live_kill_switch_on / alpaca_live_credentials_missing / activation_ack_missing",
@@ -1680,9 +1676,9 @@ class CentaurAIContextReport:
             self._proposal_gate(
                 "live_broker_provider_availability",
                 "app/heartbeat/support.py: _live_execution_broker_id_for_asset_class / _build_live_trade_approval; app/framework/runtime/live_guard.py: LiveRiskGuard.assert_order_action_allowed",
-                "Asset class maps to a configured live broker, adapter is available, broker is live-enabled, and Trading 212 live remains disabled/not approved",
+                "Asset class maps to a configured live broker, adapter is available, broker is live-enabled, and the broker is Alpaca Live (the only approved live lane)",
                 "Live order request can be built only for an approved live broker route",
-                "broker_unavailable / broker_not_live_enabled / trading212_live_disabled / trading212_live_not_approved",
+                "broker_unavailable / broker_not_live_enabled / broker_not_approved_live",
                 "live",
                 "blocks_order_creation",
             ),
@@ -1706,7 +1702,7 @@ class CentaurAIContextReport:
             ),
             self._proposal_gate(
                 "live_slot_notional_and_max_positions",
-                "app/heartbeat/steps/31_risk_live_cfo/implementation/main.py: run_implementation; app/heartbeat/support.py: _earned_slot_policy / _build_live_trade_approval; app/framework/runtime/live_guard.py: LiveRiskGuard._assert_entry_capacity",
+                "app/heartbeat/steps/28_risk_live_cfo/implementation/main.py: run_implementation; app/heartbeat/support.py: _earned_slot_policy / _build_live_trade_approval; app/framework/runtime/live_guard.py: LiveRiskGuard._assert_entry_capacity",
                 "open_positions + open_orders leave a live slot; live notional is positive and not above live_execution_default_notional_usd at the final guard",
                 "Live capacity and notional stay inside LIVE_* limits",
                 "max_live_positions_reached / qty_too_small / invalid_live_notional / live_notional_above_limit",
@@ -1724,7 +1720,7 @@ class CentaurAIContextReport:
             ),
             self._proposal_gate(
                 "live_strategy_and_instrument_allowlist",
-                "app/heartbeat/steps/31_risk_live_cfo/implementation/main.py: run_implementation; app/framework/runtime/live_guard.py: LiveRiskGuard._assert_instrument_allowed",
+                "app/heartbeat/steps/28_risk_live_cfo/implementation/main.py: run_implementation; app/framework/runtime/live_guard.py: LiveRiskGuard._assert_instrument_allowed",
                 "strategy_id is in live_execution_allowed_strategies and instrument registry permits execution on the live broker venue",
                 "Live strategy and instrument are allowed",
                 "strategy_not_allowed_live / instrument_not_executable_live / instrument_venue_mismatch_live",
@@ -1742,7 +1738,7 @@ class CentaurAIContextReport:
             ),
             self._proposal_gate(
                 "live_risk_controls",
-                "app/heartbeat/steps/09_risk_live_daily_protection/implementation/main.py; app/heartbeat/steps/31_risk_live_cfo/implementation/main.py; app/heartbeat/support.py: _build_live_trade_approval; app/framework/runtime/live_guard.py: LiveRiskGuard",
+                "app/heartbeat/steps/08_risk_live_daily_protection/implementation/main.py; app/heartbeat/steps/28_risk_live_cfo/implementation/main.py; app/heartbeat/support.py: _build_live_trade_approval; app/framework/runtime/live_guard.py: LiveRiskGuard",
                 "Live daily protection is active, account is trade-ready, unmanaged live positions are absent, long-only direction, supported asset, valid stop/target, projected gain floor, live strategy allowlist, final guard sync/latest-bar/capacity checks all pass",
                 "Real-money risk controls permit broker mutation",
                 "live_daily_protection_blocked / live_account_not_active / unmanaged_live_positions_present / direction_not_supported / unsupported_asset_class / invalid_stop_loss / invalid_target_price / projected_gain_too_thin_live / live_sync_missing / latest_bar_unavailable",
@@ -1761,9 +1757,9 @@ class CentaurAIContextReport:
             self._proposal_gate(
                 "live_lane_specific_blockers",
                 "app/framework/runtime/live_guard.py: LiveRiskGuard; app/framework/adapters/brokers/alpaca.py: AlpacaLiveBrokerAdapter.validate_entry_constraints",
-                "Alpaca Live credentials/activation/kill switch and live broker constraints pass; Trading 212 Live is rejected unless separately enabled and approved",
+                "Alpaca Live credentials/activation/kill switch and live broker constraints pass; any non-Alpaca live broker is rejected",
                 "Lane-specific live adapter constraints allow submission",
-                "alpaca_live_credentials_missing / live_execution_disabled / live_kill_switch_on / activation_ack_missing / trading212_live_not_approved",
+                "alpaca_live_credentials_missing / live_execution_disabled / live_kill_switch_on / activation_ack_missing / broker_not_approved_live",
                 "live",
                 "blocks_order_creation",
             ),
@@ -1933,9 +1929,6 @@ class CentaurAIContextReport:
             "paper_execution_default_notional_usd": float(getattr(self.config, "paper_execution_default_notional_usd", 0.0) or 0.0),
             "paper_execution_max_open_positions": int(getattr(self.config, "paper_execution_max_open_positions", 0) or 0),
             "paper_execution_max_orders_per_tick": int(getattr(self.config, "paper_execution_max_orders_per_tick", 0) or 0),
-            "trading212_paper_execution_enabled": bool(getattr(self.config, "trading212_paper_execution_enabled", False)),
-            "trading212_paper_api_configured": bool(getattr(self.config, "trading212_paper_api_configured", False)),
-            "trading212_paper_equity_symbols": self._config_tuple("trading212_paper_equity_symbols"),
             "live_execution_enabled": bool(getattr(self.config, "live_execution_enabled", False)),
             "live_execution_kill_switch": bool(getattr(self.config, "live_execution_kill_switch", True)),
             "live_execution_activation_ack": str(getattr(self.config, "live_execution_activation_ack", "") or ""),
@@ -2418,7 +2411,7 @@ class CentaurAIContextReport:
                     "strategy allowlist, projected-gain, and broker validation gates pass."
                 ),
                 source_type="hardcoded policy",
-                source="app/heartbeat/steps/29_risk_cfo/implementation/main.py; app/heartbeat/support.py: _build_paper_trade_approval",
+                source="app/heartbeat/steps/26_risk_cfo/implementation/main.py; app/heartbeat/support.py: _build_paper_trade_approval",
                 checked=[
                     "paper CFO gate implementation",
                     "app/heartbeat/support.py _build_paper_trade_approval",
@@ -2707,11 +2700,6 @@ class CentaurAIContextReport:
                 "lane": "paper",
                 "broker_id": str(getattr(self.config, "paper_execution_equity_broker_id", "") or UNKNOWN),
                 "route_source": "PAPER_EXECUTION_EQUITY_BROKER_ID",
-                "trading212_paper_equity_lane": (
-                    "eligible_when_configured_and_symbol_allowed"
-                    if bool(getattr(self.config, "trading212_paper_execution_enabled", False))
-                    else "disabled_or_not_selected"
-                ),
             }
         return UNKNOWN
 
@@ -2766,7 +2754,7 @@ class CentaurAIContextReport:
                 "PAPER_CRYPTO_MOMENTUM_TARGET_MULTIPLE": float(getattr(self.config, "paper_crypto_momentum_target_multiple", 0.0) or 0.0),
                 "market_close_exit_enabled_for_candidate": current_values.get("market_close_exit_enabled", UNKNOWN),
                 "overnight_allowed_for_candidate": current_values.get("overnight_allowed", UNKNOWN),
-                "source": "app/heartbeat/steps/19_execution_paper_exits; app/heartbeat/support.py; RuntimeConfig PAPER_* fields",
+                "source": "app/heartbeat/steps/16_execution_paper_exits; app/heartbeat/support.py; RuntimeConfig PAPER_* fields",
             },
         }
         if self.selected_lane in {"live", "both"}:
@@ -2784,7 +2772,7 @@ class CentaurAIContextReport:
                 "market_close_exit_enabled_for_candidate": current_values.get("market_close_exit_enabled", UNKNOWN),
                 "overnight_allowed_for_candidate": current_values.get("overnight_allowed", UNKNOWN),
                 "live_does_not_inherit_paper_approval": "yes",
-                "source": "app/heartbeat/steps/20_execution_live_exits; app/heartbeat/support.py; RuntimeConfig LIVE_* fields",
+                "source": "app/heartbeat/steps/17_execution_live_exits; app/heartbeat/support.py; RuntimeConfig LIVE_* fields",
             }
         return contracts
 
@@ -2806,24 +2794,24 @@ class CentaurAIContextReport:
                 "shadow, replay, paper, live",
                 "build_shadow_proposals requires ranked signals, cooldown keys, score threshold, proposal limit, checkpoint windows, symbol, and positive entry price; proposals are watch-only until later gates approve execution.",
                 {"proposal_source": "shadow_trade_proposals"},
-                "app/framework/engine/shadow.py: build_shadow_proposals; app/heartbeat/steps/28_shadow_proposals/implementation/main.py: run_implementation",
+                "app/framework/engine/shadow.py: build_shadow_proposals; app/heartbeat/steps/25_shadow_proposals/implementation/main.py: run_implementation",
             ),
             self._trade_rule(
                 "entry_decision_rule",
                 "paper, live",
                 "Paper CFO and live CFO convert proposals into order requests only after lane enablement, account/market/daily protection, slots, duplicate checks, strategy allowlists, manual/exact-variant gates for paper, and broker validation pass.",
                 {
-                    "paper_method": "29_risk_cfo -> 30_execution_paper",
-                    "live_method": "31_risk_live_cfo -> 32_execution_live",
+                    "paper_method": "26_risk_cfo -> 27_execution_paper",
+                    "live_method": "28_risk_live_cfo -> 29_execution_live",
                 },
-                "app/heartbeat/steps/29_risk_cfo/implementation/main.py; app/heartbeat/support.py: _build_paper_trade_approval; app/heartbeat/steps/31_risk_live_cfo/implementation/main.py; app/heartbeat/support.py: _build_live_trade_approval",
+                "app/heartbeat/steps/26_risk_cfo/implementation/main.py; app/heartbeat/support.py: _build_paper_trade_approval; app/heartbeat/steps/28_risk_live_cfo/implementation/main.py; app/heartbeat/support.py: _build_live_trade_approval",
             ),
             self._trade_rule(
                 "open_position_rule",
                 "paper, live",
-                "Exit steps inspect broker positions, ignore Trading 212 price-seed positions, and match each real position to the most protective persisted managed entry order by symbol/broker.",
+                "Exit steps inspect broker positions and match each real position to the most protective persisted managed entry order by symbol/broker.",
                 {"position_source": "broker sync state plus paper_trade_orders"},
-                "app/heartbeat/steps/19_execution_paper_exits/implementation/main.py; app/heartbeat/steps/20_execution_live_exits/implementation/main.py; app/heartbeat/support.py: _find_most_protective_managed_entry_order",
+                "app/heartbeat/steps/16_execution_paper_exits/implementation/main.py; app/heartbeat/steps/17_execution_live_exits/implementation/main.py; app/heartbeat/support.py: _find_most_protective_managed_entry_order",
             ),
             self._trade_rule(
                 "profit_target_rule",
@@ -2868,7 +2856,7 @@ class CentaurAIContextReport:
                     "flatten_minutes_before_close": int(getattr(self.config, "paper_execution_equity_friday_flatten_minutes_before_close", 0) or 0),
                     "market_timezone": str(getattr(self.config, "market_timezone", UNKNOWN) or UNKNOWN),
                 },
-                "app/heartbeat/support.py: _equity_flatten_due / _market_session_minutes; app/heartbeat/steps/19_execution_paper_exits/implementation/main.py; app/heartbeat/steps/20_execution_live_exits/implementation/main.py",
+                "app/heartbeat/support.py: _equity_flatten_due / _market_session_minutes; app/heartbeat/steps/16_execution_paper_exits/implementation/main.py; app/heartbeat/steps/17_execution_live_exits/implementation/main.py",
             ),
             self._trade_rule(
                 "overnight_position_policy",
@@ -2889,35 +2877,35 @@ class CentaurAIContextReport:
                 "paper",
                 "Paper exit requests are routed as paper sell/flatten orders, then persisted with planned stop/target/window/policy, exit_reason, linked entry order, and exit quality audit.",
                 {"paper_exit_method": current_values.get("paper_exit_method", UNKNOWN)},
-                "app/heartbeat/steps/19_execution_paper_exits/implementation/main.py: run_implementation; app/framework/runtime/execution_router.py: ExecutionRouter.route_order_request; app/framework/storage/usage.py: record_paper_trade_orders",
+                "app/heartbeat/steps/16_execution_paper_exits/implementation/main.py: run_implementation; app/framework/runtime/execution_router.py: ExecutionRouter.route_order_request; app/framework/storage/usage.py: record_paper_trade_orders",
             ),
             self._trade_rule(
                 "live_exit_execution_rule",
                 "live",
                 "Live exits reuse the same persisted plan fields as paper, use live limit buffers, route through the live lane, may record live_dry intents when mutation is disabled, and persist Alpaca Live responses under broker_id=alpaca_live.",
                 {"live_exit_method": current_values.get("live_exit_method", UNKNOWN)},
-                "app/heartbeat/steps/20_execution_live_exits/implementation/main.py: run_implementation; app/framework/runtime/execution_router.py: ExecutionRouter.route_order_request; app/framework/runtime/live_guard.py: LiveRiskGuard",
+                "app/heartbeat/steps/17_execution_live_exits/implementation/main.py: run_implementation; app/framework/runtime/execution_router.py: ExecutionRouter.route_order_request; app/framework/runtime/live_guard.py: LiveRiskGuard",
             ),
             self._trade_rule(
                 "failed_exit_order_handling",
                 "paper, live",
                 "If an exit request cannot be built or routed, the step records skipped/errors in state. Successfully canceled refreshed orders are persisted; failed refreshes skip that position for the tick.",
                 {"failure_state": "paper_exit_management/live_exit_management errors, skipped, refresh_errors"},
-                "app/heartbeat/steps/19_execution_paper_exits/implementation/main.py; app/heartbeat/steps/20_execution_live_exits/implementation/main.py",
+                "app/heartbeat/steps/16_execution_paper_exits/implementation/main.py; app/heartbeat/steps/17_execution_live_exits/implementation/main.py",
             ),
             self._trade_rule(
                 "duplicate_exit_order_guard",
                 "paper, live",
                 "If an open sell limit already exists for the symbol and is not stale/non-marketable, the position is skipped with exit_order_already_open; stale or non-marketable exits are canceled/refreshed before replacement.",
                 {"duplicate_guard": "exit_order_already_open / exit_limit_not_marketable / exit_limit_stale"},
-                "app/heartbeat/steps/19_execution_paper_exits/implementation/main.py; app/heartbeat/steps/20_execution_live_exits/implementation/main.py; app/heartbeat/support.py: _open_exit_order_refresh_reason",
+                "app/heartbeat/steps/16_execution_paper_exits/implementation/main.py; app/heartbeat/steps/17_execution_live_exits/implementation/main.py; app/heartbeat/support.py: _open_exit_order_refresh_reason",
             ),
             self._trade_rule(
                 "position_reconciliation_rule",
                 "paper, live",
                 "Positions are reconciled from broker sync state to persisted entry orders. Missing managed entry plans normally skip exits, except equity close flattening can synthesize an unmanaged no-overnight flatten plan.",
                 {"reconciliation": "broker positions + recent execution lane trade orders"},
-                "app/heartbeat/steps/19_execution_paper_exits/implementation/main.py; app/heartbeat/steps/20_execution_live_exits/implementation/main.py; app/heartbeat/support.py: _build_unmanaged_equity_flatten_entry_order / _order_has_managed_exit_plan",
+                "app/heartbeat/steps/16_execution_paper_exits/implementation/main.py; app/heartbeat/steps/17_execution_live_exits/implementation/main.py; app/heartbeat/support.py: _build_unmanaged_equity_flatten_entry_order / _order_has_managed_exit_plan",
             ),
         ]
 
@@ -2943,7 +2931,7 @@ class CentaurAIContextReport:
                 "Live has LiveRiskGuard and live_dry mode; paper does not.",
             ],
             "differences_intentional": "yes",
-            "source": "app/framework/engine/shadow.py: evaluate_shadow_checkpoint; app/heartbeat/support.py: _build_exit_order_request; app/heartbeat/steps/19_execution_paper_exits/implementation/main.py; app/heartbeat/steps/20_execution_live_exits/implementation/main.py; app/framework/runtime/live_guard.py",
+            "source": "app/framework/engine/shadow.py: evaluate_shadow_checkpoint; app/heartbeat/support.py: _build_exit_order_request; app/heartbeat/steps/16_execution_paper_exits/implementation/main.py; app/heartbeat/steps/17_execution_live_exits/implementation/main.py; app/framework/runtime/live_guard.py",
         }
 
     def _market_close_overnight_risk(self) -> dict[str, Any]:
@@ -2963,7 +2951,7 @@ class CentaurAIContextReport:
             "can_positions_be_carried_overnight": "equity_policy_no_when_flatten_succeeds; yes_if_close_attempt_fails_or_policy_disabled; crypto_yes_until_max_hold",
             "are_crypto_trades_exempt_because_crypto_trades_24_7": "yes",
             "where_logged": "paper_trade_orders.raw_json.exit_reason=equity_no_overnight_carry plus paper_exit_management/live_exit_management state",
-            "source": "app/heartbeat/support.py: _equity_entry_cutoff_active / _equity_flatten_due / _market_session_minutes; app/heartbeat/steps/19_execution_paper_exits/implementation/main.py; app/heartbeat/steps/20_execution_live_exits/implementation/main.py",
+            "source": "app/heartbeat/support.py: _equity_entry_cutoff_active / _equity_flatten_due / _market_session_minutes; app/heartbeat/steps/16_execution_paper_exits/implementation/main.py; app/heartbeat/steps/17_execution_live_exits/implementation/main.py",
         }
 
     def _same_bar_target_stop_ambiguity(self) -> dict[str, Any]:
@@ -3324,7 +3312,7 @@ class CentaurAIContextReport:
             self._gate("zero_decision_guards", "zero samples require a non-data-coverage reason; otherwise fail closed", "insufficient coverage/no candidates/no trades/no usable decisions block promotion", "app/framework/reporting/variant_research_cycle.py: _promotion_gate_failure_reasons"),
             self._gate("manual_paper_approval", "strategy_promotions.paper_approved=true", "broker paper approval cannot pass without persisted manual approval", "app/framework/reporting/promotion_blocker_report.py: _build_candidate_row; app/framework/storage/usage.py: approve_strategy_for_paper"),
             self._gate("enabled_exact_variant", "strategy_variant_definitions.enabled=true for exact strategy/profile/timeframe/variant", "runtime paper authority requires the exact enabled variant row", "app/framework/reporting/promotion_blocker_report.py: _build_candidate_row; app/framework/strategies/registry.py: _apply_enabled_variant_overrides"),
-            self._gate("live_manual_approval", "strategy_promotions.live_approved=true plus live lane final guards", "live stays blocked unless independent live gates and manual approval pass", "CONSTRAINTS.md: Live Lane; app/heartbeat/steps/32_execution_live/implementation/main.py"),
+            self._gate("live_manual_approval", "strategy_promotions.live_approved=true plus live lane final guards", "live stays blocked unless independent live gates and manual approval pass", "CONSTRAINTS.md: Live Lane; app/heartbeat/steps/29_execution_live/implementation/main.py"),
         ]
         return {
             "threshold_source": "app/framework/runtime/settings.py: load_runtime_config / RuntimeConfig",
@@ -3645,17 +3633,14 @@ class CentaurAIContextReport:
             "alpaca.positions": "Syncs Alpaca paper positions.",
             "alpaca.orders": "Syncs Alpaca paper open/recent orders.",
             "alpaca_live.sync": "Syncs Alpaca Live account, positions, and orders when live reads are allowed.",
-            "trading212_paper.sync": "Syncs Trading 212 Paper account/positions/orders where configured.",
             "risk.daily_protection": "Updates paper daily drawdown protection state.",
             "risk.live_daily_protection": "Updates live daily drawdown protection state.",
             "risk.trailing_drawdown_observer": "Records drawdown observations without widening execution authority.",
             "maintenance.stale_orders": "Cancels stale unfilled paper entry orders.",
             "maintenance.live_stale_orders": "Cancels stale unfilled live entry orders when live mutation is allowed.",
             "market.gate": "Builds market/account readiness gate for downstream entry decisions.",
-            "fx.gbp_reference": "Loads GBP/USD reference for Trading 212 paper sizing/conversion.",
-            "risk.trading212_paper_daily_protection": "Applies Trading 212 paper-specific daily protection.",
+            "fx.gbp_reference": "Loads GBP/USD reference for GBP-denominated reporting.",
             "market.latest_bars": "Loads latest equity market bars.",
-            "trading212.latest_bars": "Loads Trading 212 paper latest-price bars.",
             "crypto.latest_bars": "Loads latest crypto bars.",
             "execution.paper_exits": "Manages paper position exits before new entries.",
             "execution.live_exits": "Manages live position exits before new entries.",
@@ -3877,7 +3862,7 @@ class CentaurAIContextReport:
             "equity_broker_id": str(getattr(self.config, "paper_execution_equity_broker_id", "") or UNKNOWN),
             "crypto_broker_env": "PAPER_EXECUTION_CRYPTO_BROKER_ID",
             "crypto_broker_id": str(getattr(self.config, "paper_execution_crypto_broker_id", "") or UNKNOWN),
-            "active_routes": ["alpaca_paper", "trading212_paper equities when enabled/eligible"],
+            "active_routes": ["alpaca_paper"],
         }
 
     def _live_broker_route_snapshot(self) -> dict[str, Any]:
@@ -3888,24 +3873,6 @@ class CentaurAIContextReport:
             "crypto_broker_id": str(getattr(self.config, "live_execution_crypto_broker_id", "") or UNKNOWN),
             "active_routes": ["alpaca_live when LIVE_* gates and LiveRiskGuard pass"],
             "does_not_inherit_paper_approval": "yes",
-        }
-
-    def _trading212_paper_snapshot(self) -> dict[str, Any]:
-        return {
-            "TRADING212_PAPER_EXECUTION_ENABLED": bool(getattr(self.config, "trading212_paper_execution_enabled", False)),
-            "TRADING212_PAPER_API_CONFIGURED": bool(getattr(self.config, "trading212_paper_api_configured", False)),
-            "TRADING212_PAPER_MARKET_DATA_PROVIDER": str(getattr(self.config, "trading212_paper_market_data_provider", "") or UNKNOWN),
-            "TRADING212_PAPER_PRIMARY_CURRENCY": str(getattr(self.config, "trading212_paper_primary_currency", "") or UNKNOWN),
-            "TRADING212_PAPER_DEFAULT_NOTIONAL_NATIVE": float(getattr(self.config, "trading212_paper_default_notional_native", 0.0) or 0.0),
-            "TRADING212_PAPER_EQUITY_SYMBOLS": self._config_tuple("trading212_paper_equity_symbols"),
-        }
-
-    def _trading212_live_snapshot(self) -> dict[str, Any]:
-        return {
-            "TRADING212_LIVE_EXECUTION_ENABLED": bool(getattr(self.config, "trading212_live_execution_enabled", False)),
-            "TRADING212_LIVE_API_CONFIGURED": bool(getattr(self.config, "trading212_live_api_configured", False)),
-            "TRADING212_LIVE_DEFAULT_NOTIONAL_NATIVE": float(getattr(self.config, "trading212_live_default_notional_native", 0.0) or 0.0),
-            "approval_state": "not approved for real-money mutation unless separately approved",
         }
 
     def _strategy_allocation_config_snapshot(self) -> dict[str, Any]:
@@ -3925,10 +3892,6 @@ class CentaurAIContextReport:
             "ALPACA_LIVE_API_KEY": self._secret_status("alpaca_live_api_key"),
             "GEMINI_API_KEY": self._secret_status("gemini_api_key"),
             "IG_API_KEY": self._secret_status("ig_api_key"),
-            "TRADING212_PAPER_API_KEY": self._secret_status("trading212_paper_api_key"),
-            "TRADING212_PAPER_API_SECRET": self._secret_status("trading212_paper_api_secret"),
-            "TRADING212_LIVE_API_KEY": self._secret_status("trading212_live_api_key"),
-            "TRADING212_LIVE_API_SECRET": self._secret_status("trading212_live_api_secret"),
         }
 
     def _secret_status(self, config_attr: str) -> str:
@@ -4056,7 +4019,7 @@ class CentaurAIContextReport:
 
     def _command_category(self, command: str, help_text: str) -> str:
         text = f"{command} {help_text}".lower()
-        if command in {"--promotion-approve-paper", "--trading212-seed-prices", "--confirm-trading212-paper-seed"}:
+        if command in {"--promotion-approve-paper"}:
             return "dangerous/paper-related"
         explicit_research_only = {
             "--research-autopilot",
@@ -4566,9 +4529,6 @@ class CentaurAIContextReport:
             "live_broker_route",
             "live_safety_summary",
             "strategy_allocation",
-            "trading212_paper",
-            "trading212_live",
-            "trading212",
             "secrets",
         ):
             if key in section:

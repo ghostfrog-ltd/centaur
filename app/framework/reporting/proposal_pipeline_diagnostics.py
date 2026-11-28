@@ -1153,14 +1153,6 @@ class ProposalPipelineDiagnosticsReport:
 
         paper_brokers = _active_paper_broker_ids(context)
         recent_trade_orders: list[dict[str, Any]] = []
-        if "trading212_paper" in paper_brokers:
-            list_recent_orders = getattr(
-                context.usage_ledger,
-                "list_recent_execution_lane_trade_orders",
-                None,
-            )
-            if callable(list_recent_orders):
-                recent_trade_orders = list(list_recent_orders(limit=500))
 
         for broker_id in paper_brokers:
             position_state = _paper_lane_position_state(
@@ -1199,8 +1191,6 @@ class ProposalPipelineDiagnosticsReport:
             }
             lane_approved = 0
             for proposal in proposals:
-                if broker_id == "trading212_paper" and str(proposal.get("asset_class", "")).lower() != "equity":
-                    continue
                 approval, rejection = _build_paper_trade_approval(
                     context=context,
                     proposal=proposal,
@@ -1672,14 +1662,6 @@ class ProposalPipelineDiagnosticsReport:
         status = str(candidate.get("market_data_status", "") or "").strip().lower()
         if status:
             return status
-        if source == "trading212_market_data":
-            provider = (
-                str(getattr(self.config, "trading212_paper_market_data_provider", "disabled") or "disabled")
-                .strip()
-                .lower()
-            )
-            if provider in {"positions_api", "trading212_positions"}:
-                return "account_only"
         return status
 
     def _universe_overview(self, *, snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -2395,8 +2377,6 @@ class ProposalPipelineDiagnosticsReport:
         if source == "alpaca_crypto_data":
             return age_minutes > 10.0
         if source == "alpaca_market_data":
-            return age_minutes > 180.0
-        if source == "trading212_market_data":
             return age_minutes > 180.0
         return age_minutes > 60.0
 

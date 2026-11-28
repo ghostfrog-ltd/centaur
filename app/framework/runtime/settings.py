@@ -7,15 +7,6 @@ from urllib.parse import quote
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_ENV_PATH = PROJECT_ROOT / ".env"
-DEFAULT_TRADING212_UK_EQUITY_SYMBOLS = (
-    "VOD,SHEL,BARC,HSBA,BP,LLOY,AZN,GSK,ULVR,REL,"
-    "RIO,GLEN,BATS,DGE,NG,TSCO,RR,LSEG,PRU,IMB,"
-    "BA,EXPN,AAL,ANTO,AV,III,LAND,SGE,SMIN,SVT"
-)
-DEFAULT_TRADING212_UK_PRICE_SEED_SYMBOLS = (
-    "VOD,SHEL,BP,BARC,HSBA,LLOY,AZN,GSK,ULVR,REL,"
-    "RIO,GLEN,BATS,DGE,NG,TSCO,RR,LSEG,BA,SGE"
-)
 DEFAULT_NASDAQ_100_SYMBOLS = (
     "AAPL,ABNB,ADBE,ADI,ADP,ADSK,AEP,ALNY,AMAT,AMD,AMGN,AMZN,APP,ARM,ASML,"
     "AVGO,AXON,BKNG,BKR,CCEP,CDNS,CEG,CHTR,CMCSA,COST,CPRT,CRWD,CSCO,CSGP,CSX,"
@@ -272,39 +263,10 @@ class RuntimeConfig:
     ig_request_timeout_seconds: int
     ig_min_bet_per_point_gbp: float
     ig_epic_overrides: dict[str, str]
-    trading212_paper_api_key: str
-    trading212_paper_api_secret: str
-    trading212_paper_base_url: str
-    trading212_paper_request_timeout_seconds: int
-    trading212_paper_primary_currency: str
-    trading212_paper_market_timezone: str
-    trading212_paper_market_open_time: str
-    trading212_paper_market_close_time: str
-    trading212_paper_equity_symbols: tuple[str, ...]
-    trading212_paper_price_seed_symbols: tuple[str, ...]
-    trading212_paper_market_data_provider: str
-    trading212_paper_ticker_overrides: dict[str, str]
-    trading212_paper_execution_enabled: bool
-    trading212_paper_default_notional_native: float
-    trading212_live_api_key: str
-    trading212_live_api_secret: str
-    trading212_live_base_url: str
-    trading212_live_request_timeout_seconds: int
-    trading212_live_primary_currency: str
-    trading212_live_market_timezone: str
-    trading212_live_market_open_time: str
-    trading212_live_market_close_time: str
-    trading212_live_equity_symbols: tuple[str, ...]
-    trading212_live_market_data_provider: str
-    trading212_live_ticker_overrides: dict[str, str]
-    trading212_live_execution_enabled: bool
-    trading212_live_default_notional_native: float
     gemini_api_configured: bool
     alpaca_api_configured: bool
     alpaca_live_api_configured: bool
     ig_api_configured: bool
-    trading212_paper_api_configured: bool
-    trading212_live_api_configured: bool
     postgres_configured: bool
     provider_pricing: dict[str, SourcePricing] = field(default_factory=dict)
 
@@ -1193,116 +1155,6 @@ def load_runtime_config() -> RuntimeConfig:
         ig_epic_overrides=_parse_symbol_map(
             os.getenv("IG_EPIC_OVERRIDES", "")
         ),
-        trading212_paper_api_key=os.getenv("TRADING212_PAPER_API_KEY", "").strip(),
-        trading212_paper_api_secret=os.getenv("TRADING212_PAPER_API_SECRET", "").strip(),
-        trading212_paper_base_url=os.getenv(
-            "TRADING212_PAPER_BASE_URL",
-            "https://demo.trading212.com/api/v0",
-        ).strip(),
-        trading212_paper_request_timeout_seconds=_parse_int(
-            os.getenv("TRADING212_PAPER_REQUEST_TIMEOUT_SECONDS"),
-            default=10,
-        ),
-        trading212_paper_primary_currency=(
-            os.getenv("TRADING212_PAPER_PRIMARY_CURRENCY", "GBP").strip().upper()
-            or "GBP"
-        ),
-        trading212_paper_market_timezone=(
-            os.getenv("TRADING212_PAPER_MARKET_TIMEZONE", "Europe/London").strip()
-            or "Europe/London"
-        ),
-        trading212_paper_market_open_time=(
-            os.getenv("TRADING212_PAPER_MARKET_OPEN_TIME", "08:00").strip()
-            or "08:00"
-        ),
-        trading212_paper_market_close_time=(
-            os.getenv("TRADING212_PAPER_MARKET_CLOSE_TIME", "16:30").strip()
-            or "16:30"
-        ),
-        trading212_paper_equity_symbols=_parse_csv(
-            os.getenv(
-                "TRADING212_PAPER_EQUITY_SYMBOLS",
-                DEFAULT_TRADING212_UK_EQUITY_SYMBOLS,
-            )
-        ),
-        trading212_paper_price_seed_symbols=_parse_csv(
-            os.getenv(
-                "TRADING212_PAPER_PRICE_SEED_SYMBOLS",
-                os.getenv(
-                    "TRADING212_PAPER_EQUITY_SYMBOLS",
-                    DEFAULT_TRADING212_UK_PRICE_SEED_SYMBOLS,
-                ),
-            )
-        ),
-        trading212_paper_market_data_provider=(
-            os.getenv("TRADING212_PAPER_MARKET_DATA_PROVIDER", "disabled")
-            .strip()
-            .lower()
-            or "disabled"
-        ),
-        trading212_paper_ticker_overrides=_parse_symbol_map(
-            os.getenv("TRADING212_PAPER_TICKER_OVERRIDES", "")
-        ),
-        trading212_paper_execution_enabled=_parse_bool(
-            os.getenv("TRADING212_PAPER_EXECUTION_ENABLED"),
-            default=True,
-        ),
-        trading212_paper_default_notional_native=_parse_float(
-            os.getenv("TRADING212_PAPER_DEFAULT_NOTIONAL_NATIVE"),
-            default=10.0,
-        ),
-        trading212_live_api_key=os.getenv("TRADING212_LIVE_API_KEY", "").strip(),
-        trading212_live_api_secret=os.getenv("TRADING212_LIVE_API_SECRET", "").strip(),
-        trading212_live_base_url=os.getenv(
-            "TRADING212_LIVE_BASE_URL",
-            "https://live.trading212.com/api/v0",
-        ).strip(),
-        trading212_live_request_timeout_seconds=_parse_int(
-            os.getenv("TRADING212_LIVE_REQUEST_TIMEOUT_SECONDS"),
-            default=10,
-        ),
-        trading212_live_primary_currency=(
-            os.getenv("TRADING212_LIVE_PRIMARY_CURRENCY", "GBP").strip().upper()
-            or "GBP"
-        ),
-        trading212_live_market_timezone=(
-            os.getenv("TRADING212_LIVE_MARKET_TIMEZONE", "Europe/London").strip()
-            or "Europe/London"
-        ),
-        trading212_live_market_open_time=(
-            os.getenv("TRADING212_LIVE_MARKET_OPEN_TIME", "08:00").strip()
-            or "08:00"
-        ),
-        trading212_live_market_close_time=(
-            os.getenv("TRADING212_LIVE_MARKET_CLOSE_TIME", "16:30").strip()
-            or "16:30"
-        ),
-        trading212_live_equity_symbols=_parse_csv(
-            os.getenv(
-                "TRADING212_LIVE_EQUITY_SYMBOLS",
-                os.getenv(
-                    "TRADING212_PAPER_EQUITY_SYMBOLS",
-                    DEFAULT_TRADING212_UK_EQUITY_SYMBOLS,
-                ),
-            )
-        ),
-        trading212_live_market_data_provider=(
-            os.getenv("TRADING212_LIVE_MARKET_DATA_PROVIDER", "disabled")
-            .strip()
-            .lower()
-            or "disabled"
-        ),
-        trading212_live_ticker_overrides=_parse_symbol_map(
-            os.getenv("TRADING212_LIVE_TICKER_OVERRIDES", "")
-        ),
-        trading212_live_execution_enabled=_parse_bool(
-            os.getenv("TRADING212_LIVE_EXECUTION_ENABLED"),
-            default=False,
-        ),
-        trading212_live_default_notional_native=_parse_float(
-            os.getenv("TRADING212_LIVE_DEFAULT_NOTIONAL_NATIVE"),
-            default=10.0,
-        ),
         gemini_api_configured=_is_real_value(os.getenv("GEMINI_API_KEY", "")),
         alpaca_api_configured=(
             _is_real_value(os.getenv("ALPACA_API_KEY", ""))
@@ -1316,18 +1168,6 @@ def load_runtime_config() -> RuntimeConfig:
             _is_real_value(os.getenv("IG_API_KEY", ""))
             and _is_real_value(os.getenv("IG_USERNAME", ""))
             and _is_real_value(os.getenv("IG_PASSWORD", ""))
-        ),
-        trading212_paper_api_configured=_is_real_value(
-            os.getenv("TRADING212_PAPER_API_KEY", "")
-        )
-        and _is_real_value(
-            os.getenv("TRADING212_PAPER_API_SECRET", "")
-        ),
-        trading212_live_api_configured=_is_real_value(
-            os.getenv("TRADING212_LIVE_API_KEY", "")
-        )
-        and _is_real_value(
-            os.getenv("TRADING212_LIVE_API_SECRET", "")
         ),
         postgres_configured=bool(database_url),
         provider_pricing=_load_provider_pricing(),
@@ -1498,20 +1338,6 @@ def _load_provider_pricing() -> dict[str, SourcePricing]:
             source="ig_spreadbet",
             cost_per_request_usd=_parse_float(
                 os.getenv("IG_REQUEST_COST_USD"),
-                default=0.0,
-            ),
-        ),
-        "trading212_paper": SourcePricing(
-            source="trading212_paper",
-            cost_per_request_usd=_parse_float(
-                os.getenv("TRADING212_PAPER_REQUEST_COST_USD"),
-                default=0.0,
-            ),
-        ),
-        "trading212_live": SourcePricing(
-            source="trading212_live",
-            cost_per_request_usd=_parse_float(
-                os.getenv("TRADING212_LIVE_REQUEST_COST_USD"),
                 default=0.0,
             ),
         ),

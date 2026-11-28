@@ -15,7 +15,6 @@ from app.framework.engine.slow_enrichment_queue import (
     process_slow_enrichment_queue_until_idle,
     repair_slow_enrichment_queue,
 )
-from app.framework.engine.trading212_seed import Trading212PriceSeeder
 from app.framework.reporting.adapter_inventory import AdapterInventoryReport
 from app.framework.reporting.attention_status import AttentionStatusReport
 from app.framework.reporting.autopilot_proof import AutopilotProofRunner
@@ -88,7 +87,6 @@ from app.framework.reporting.symbol_subset_stability import (
     SymbolSubsetStabilityReport,
 )
 from app.framework.reporting.threshold_advisor import ThresholdAdvisor
-from app.framework.reporting.trading212_instruments import Trading212InstrumentReport
 from app.framework.reporting.evidence_quality_report import EvidenceQualityReport
 from app.framework.reporting.outcome_recording_status import OutcomeRecordingStatusReport
 from app.framework.reporting.paper_candidate_decision_report import (
@@ -637,27 +635,6 @@ def parse_args() -> argparse.Namespace:
         choices=("current", "paper", "live", "both"),
         default="current",
         help="Reporting focus for --centaur-ai-context; distinct from CENTAUR_MODE runtime environment.",
-    )
-    parser.add_argument(
-        "--trading212-instruments",
-        action="store_true",
-        help="Fetch Trading 212 instrument metadata and report UK symbol/ticker readiness.",
-    )
-    parser.add_argument(
-        "--trading212-seed-prices",
-        action="store_true",
-        help="Create tiny Trading 212 paper holdings for positions_api price discovery.",
-    )
-    parser.add_argument(
-        "--confirm-trading212-paper-seed",
-        action="store_true",
-        help="Actually submit Trading 212 paper seed market orders. Without this, --trading212-seed-prices is a dry run.",
-    )
-    parser.add_argument(
-        "--trading212-seed-quantity",
-        type=str,
-        default="0.01",
-        help="Tiny per-symbol Trading 212 seed quantity. Capped at 0.01 for capital preservation.",
     )
     parser.add_argument(
         "--profile-id",
@@ -2225,24 +2202,6 @@ def main() -> None:
                     f"diagnostics_suppressed={len(diagnostics)} (rerun with --verbose for DB details)",
                     flush=True,
                 )
-        return
-
-    if args.trading212_instruments:
-        print(Trading212InstrumentReport().render(), flush=True)
-        return
-
-    if args.trading212_seed_prices:
-        seeder = Trading212PriceSeeder()
-        print(
-            seeder.render(
-                result=seeder.run(
-                    confirm=bool(args.confirm_trading212_paper_seed),
-                    quantity=args.trading212_seed_quantity,
-                    symbols=_parse_csv_argument(args.equity_symbols),
-                )
-            ),
-            flush=True,
-        )
         return
 
     if args.dashboard:

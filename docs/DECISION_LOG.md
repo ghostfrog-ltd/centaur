@@ -6,6 +6,21 @@ Last updated: 2026-11-28
 
 ## 2026-11-28
 
+### Remove Trading 212 Paper and Live Lanes
+Decision:
+- delete all Trading 212 code: paper/live broker adapters and client, the `trading212_paper_sync`, `risk_trading212_paper_daily_protection`, and `trading212_latest_bars` heartbeat steps, the price-seed engine, the instruments report, the `--trading212-*` CLI flags, `TRADING212_*` settings, dashboard panels, and their tests
+- heartbeat steps renumbered 01..31 to keep folder order contiguous; no remaining step changed behaviour
+- `SUPPORTED_EXECUTION_BROKERS` is now `alpaca_paper` and `alpaca_live`; `LiveRiskGuard` rejects any live broker other than `alpaca_live` with `broker_not_approved_live` (previously Trading 212 Live had its own reject reasons)
+- historical Postgres rows tagged `trading212_*` are kept as audit evidence and are not migrated or deleted
+
+Why:
+- the Trading 212 demo API returned `Invalid account` during the pre-resume check, and the operator asked for the lane to be removed rather than repaired
+- one paper broker lane reduces routing surface and audit complexity while paper trading resumes
+
+Safety:
+- Alpaca Paper `$10` notional, slots, daily protection, market-hours, allowlist, and exact-variant paper authority are unchanged
+- live remains disabled with kill switch on; Alpaca Live is the only approved live lane
+
 ### Replace Codex Instruction Files With CLAUDE.md
 Decision:
 - `CLAUDE.md` is the single read-first project instruction and current-truth file, replacing `AGENTS.md`, `CODEX_CONTEXT.md`, and `SKILL.md`

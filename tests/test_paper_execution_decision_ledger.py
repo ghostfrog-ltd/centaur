@@ -14,7 +14,7 @@ from app.framework.storage.usage import UsageLedger
 
 _ = main_module
 paper_execution_module = __import__(
-    "app.heartbeat.steps.30_execution_paper.implementation.main",
+    "app.heartbeat.steps.27_execution_paper.implementation.main",
     fromlist=["_record_paper_runtime_decisions"],
 )
 

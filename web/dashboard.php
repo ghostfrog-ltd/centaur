@@ -665,7 +665,6 @@ require __DIR__ . '/navigation.php';
       const paper = snapshot.account_overview || {};
       const liveOverview = snapshot.live_execution_overview || {};
       const liveAccount = findBrokerAccount(snapshot, liveOverview.broker_id || "alpaca_live");
-      const trading212Paper = findBrokerAccount(snapshot, "trading212_paper");
       const blocks = [];
 
       if (Object.keys(paper).length) {
@@ -697,20 +696,6 @@ require __DIR__ . '/navigation.php';
             `Open unrealized ${fmtSignedCurrencyFor(liveAccount.open_position_unrealized_pl, liveCurrency)}`,
             `Position value ${fmtCurrencyFor(liveAccount.position_market_value, liveCurrency)} | envelope ${fmtCurrency(liveOverview.envelope_max_usd)}`,
             `Entry blockers ${(liveOverview.equity_entry_blockers || []).join(", ") || "none"}`
-          ]
-        });
-      }
-
-      if (trading212Paper) {
-        const currency = trading212Paper.currency || "GBP";
-        blocks.push({
-          title: trading212Paper.broker_label || "Trading 212 Paper",
-          rows: [
-            `Separate paper equity lane | status ${trading212Paper.status || "-"}`,
-            `Equity ${fmtCurrencyFor(trading212Paper.equity, currency)} | cash ${fmtCurrencyFor(trading212Paper.cash, currency)}`,
-            `Day change ${fmtSignedCurrencyFor(brokerDayChange(trading212Paper), currency)} (${fmtSignedPct(brokerDayChangePct(trading212Paper))})`,
-            `Open unrealized ${fmtSignedCurrencyFor(trading212Paper.open_position_unrealized_pl, currency)}`,
-            `Captured ${trading212Paper.captured_at || "-"}`
           ]
         });
       }

@@ -92,37 +92,11 @@ class StatusReporter:
                 f"base_max_open_positions={self.config.paper_execution_max_open_positions} | "
                 f"max_orders_per_tick={self.config.paper_execution_max_orders_per_tick} | "
                 f"equity_broker={self.config.paper_execution_equity_broker_id} | "
-                f"secondary_equity_broker="
-                f"{'trading212_paper' if getattr(self.config, 'trading212_paper_execution_enabled', False) and getattr(self.config, 'trading212_paper_api_configured', False) else '-'} | "
                 f"crypto_broker={self.config.paper_execution_crypto_broker_id}"
             )
         )
         allowed_strategies = ", ".join(self.config.paper_execution_allowed_strategies) or "none"
         lines.append(f"Allowed strategies: {allowed_strategies}")
-        lines.append(
-            (
-                "Trading 212 paper lane: "
-                f"execution={'on' if getattr(self.config, 'trading212_paper_execution_enabled', False) else 'off'} | "
-                f"credentials={'configured' if getattr(self.config, 'trading212_paper_api_configured', False) else 'missing'} | "
-                f"session={getattr(self.config, 'trading212_paper_market_timezone', 'Europe/London')}"
-                f"/{getattr(self.config, 'trading212_paper_market_open_time', '08:00')}"
-                f"-{getattr(self.config, 'trading212_paper_market_close_time', '16:30')} | "
-                f"symbols={','.join(getattr(self.config, 'trading212_paper_equity_symbols', tuple()) or tuple()) or '-'} | "
-                f"price_source={getattr(self.config, 'trading212_paper_market_data_provider', 'disabled')}"
-            )
-        )
-        lines.append(
-            (
-                "Trading 212 live lane: "
-                f"execution={'on' if getattr(self.config, 'trading212_live_execution_enabled', False) else 'off'} | "
-                f"credentials={'configured' if getattr(self.config, 'trading212_live_api_configured', False) else 'missing'} | "
-                f"session={getattr(self.config, 'trading212_live_market_timezone', 'Europe/London')}"
-                f"/{getattr(self.config, 'trading212_live_market_open_time', '08:00')}"
-                f"-{getattr(self.config, 'trading212_live_market_close_time', '16:30')} | "
-                f"symbols={','.join(getattr(self.config, 'trading212_live_equity_symbols', tuple()) or tuple()) or '-'} | "
-                f"price_source={getattr(self.config, 'trading212_live_market_data_provider', 'disabled')}"
-            )
-        )
         lines.append(
             (
                 "Projected-gain floor: "
@@ -3115,15 +3089,13 @@ class StatusReporter:
             self.config.live_execution_equity_broker_id,
             self.config.live_execution_crypto_broker_id,
             "ig_spreadbet",
-            "trading212_paper",
-            "trading212_live",
         ):
             normalized = str(broker_id or "").strip().lower()
             if normalized and normalized not in desired_brokers:
                 desired_brokers.append(normalized)
-        for broker_id in latest_by_broker:
-            if broker_id not in desired_brokers:
-                desired_brokers.append(broker_id)
+        # Only configured/known brokers are listed. Snapshots from removed
+        # lanes (e.g. Trading 212, removed 2026-11-28) stay in Postgres as
+        # audit evidence but are not shown as current accounts.
 
         usd_to_gbp = self._latest_usd_to_gbp_rate()
         accounts: list[dict[str, Any]] = []
@@ -3134,12 +3106,6 @@ class StatusReporter:
                 roles.append("equity_exec")
             if broker_id == self.config.paper_execution_crypto_broker_id:
                 roles.append("crypto_exec")
-            if (
-                broker_id == "trading212_paper"
-                and getattr(self.config, "trading212_paper_execution_enabled", False)
-                and getattr(self.config, "trading212_paper_api_configured", False)
-            ):
-                roles.append("equity_exec_secondary")
             if broker_id == self.config.live_execution_equity_broker_id:
                 roles.append("live_equity_exec")
             if (
@@ -3153,12 +3119,6 @@ class StatusReporter:
                 if broker_id == "ig_spreadbet":
                     note = "scaffold only; no live account snapshot yet"
                     status = "scaffold_only"
-                elif broker_id == "trading212_paper":
-                    note = "paper scaffold only; no account snapshot yet"
-                    status = "scaffold_only"
-                elif broker_id == "trading212_live":
-                    note = "live lane disabled; no account snapshot yet"
-                    status = "disabled_live"
                 elif broker_id == "alpaca_live":
                     note = "live lane has no account snapshot yet"
                     status = "dormant"
@@ -3234,20 +3194,7 @@ class StatusReporter:
         if not self.config.live_execution_allowed_strategies:
             blockers.append("no_live_strategies_allowed")
         equity_broker = str(self.config.live_execution_equity_broker_id).strip().lower()
-        if equity_broker == "trading212_live":
-            credentials_configured = getattr(self.config, "trading212_live_api_configured", False)
-        else:
-            credentials_configured = self.config.alpaca_live_api_configured
-        if equity_broker == "trading212_live":
-            blockers.append("trading212_live_disabled")
-            if not getattr(self.config, "trading212_live_api_configured", False):
-                blockers.append("trading212_live_credentials_missing")
-            if getattr(self.config, "trading212_live_market_data_provider", "disabled") in {
-                "disabled",
-                "none",
-                "off",
-            }:
-                blockers.append("trading212_live_latest_bars_source_missing")
+        credentials_configured = self.config.alpaca_live_api_configured
         if equity_broker == "alpaca_live":
             live_rows = [
                 row
@@ -4502,8 +4449,6 @@ class StatusReporter:
             "alpaca_paper": "Alpaca Paper",
             "alpaca_live": "Alpaca Live",
             "ig_spreadbet": "IG Spread Betting",
-            "trading212_paper": "Trading 212 Paper",
-            "trading212_live": "Trading 212 Live",
         }.get(normalized, normalized or "unknown broker")
 
     def _order_status_is_open(self, value: str) -> bool:

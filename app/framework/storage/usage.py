@@ -14470,8 +14470,6 @@ class UsageLedger:
             combined = f"{source_text} {broker_text}"
             if "alpaca" in combined:
                 venue = "alpaca"
-            elif "trading212" in combined:
-                venue = "trading212"
             elif "binance" in combined:
                 venue = "binance"
             elif "coinbase" in combined:
@@ -14480,11 +14478,7 @@ class UsageLedger:
                 venue = "kraken"
 
         raw_venue_symbol = str(item.get("venue_symbol") or symbol or "").strip()
-        venue_symbol = (
-            raw_venue_symbol
-            if venue == "trading212"
-            else raw_venue_symbol.upper()
-        )
+        venue_symbol = raw_venue_symbol.upper()
         instrument_ref = self.instrument_registry.reference_for(
             venue=venue,
             venue_symbol=venue_symbol,
@@ -14494,8 +14488,6 @@ class UsageLedger:
         canonical_id = instrument_ref.canonical_instrument_id
         venue = instrument_ref.venue
         venue_symbol = instrument_ref.venue_symbol
-        if venue == "trading212" and raw_venue_symbol:
-            venue_symbol = raw_venue_symbol
         if not canonical_id:
             canonical_id = self._fallback_canonical_instrument_id(
                 symbol=venue_symbol,

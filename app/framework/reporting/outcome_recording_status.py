@@ -68,7 +68,7 @@ class OutcomeRecordingStatusReport:
             "backend": self.usage_ledger.backend,
             "storage_tables": ["shadow_trade_proposals", "shadow_trade_outcomes"],
             "creator_paths": {
-                "live_heartbeat": "app/heartbeat/steps/21_shadow_outcomes/implementation/main.py",
+                "live_heartbeat": "app/heartbeat/steps/18_shadow_outcomes/implementation/main.py",
                 "historical_replay": "app/framework/engine/replay.py",
             },
             "latest_heartbeat_outcome_step": latest_heartbeat,

@@ -4,7 +4,7 @@ from .base import ExecutionAdapter, ExecutionAdapterError, UnsupportedExecutionA
 from .broker_bridge import BrokerExecutionAdapter
 
 SUPPORTED_EXECUTION_BROKERS = frozenset(
-    {"alpaca_paper", "alpaca_live", "trading212_paper", "trading212_live"}
+    {"alpaca_paper", "alpaca_live"}
 )
 
 

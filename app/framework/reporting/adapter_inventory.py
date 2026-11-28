@@ -81,18 +81,6 @@ class AdapterInventoryReport:
 
 
 def _adapter_records(*, config: RuntimeConfig | None = None) -> list[AdapterRecord]:
-    trading212_price_provider = (
-        str(getattr(config, "trading212_paper_market_data_provider", "disabled") or "disabled")
-        .strip()
-        .lower()
-        or "disabled"
-    )
-    trading212_live_price_provider = (
-        str(getattr(config, "trading212_live_market_data_provider", "disabled") or "disabled")
-        .strip()
-        .lower()
-        or "disabled"
-    )
     return [
         AdapterRecord(
             adapter_type="market_data",
@@ -135,66 +123,12 @@ def _adapter_records(*, config: RuntimeConfig | None = None) -> list[AdapterReco
             activation_rule="not approved for execution",
         ),
         AdapterRecord(
-            adapter_type="broker_account",
-            provider_id="trading212_paper",
-            status="active_paper",
-            implementation="Trading212PaperBrokerAdapter",
-            behavior="demo account, positions, orders, and paper equity order mutation",
-            activation_rule="paper master gates plus broker-specific 10-slot lane",
-        ),
-        AdapterRecord(
-            adapter_type="broker_account",
-            provider_id="trading212_live",
-            status="disabled_live",
-            implementation="Trading212LiveBrokerAdapter",
-            behavior="live account identity and API wiring; order mutation hard-disabled",
-            activation_rule="requires explicit Trading 212 live approval plus implemented price/proposal lane",
-        ),
-        AdapterRecord(
             adapter_type="execution",
             provider_id="ig_spreadbet",
             status="not_implemented",
             implementation="-",
             behavior="not available through execution adapter registry",
             activation_rule="requires concrete adapter, evidence surfaces, tests, and approval",
-        ),
-        AdapterRecord(
-            adapter_type="execution",
-            provider_id="trading212_paper",
-            status="active_bridge",
-            implementation="BrokerExecutionAdapter -> Trading212PaperBrokerAdapter",
-            behavior="paper equity limit order planning, submit, cancel",
-            activation_rule="paper risk gates plus duplicate client-order-id guard",
-        ),
-        AdapterRecord(
-            adapter_type="execution",
-            provider_id="trading212_live",
-            status="disabled_live",
-            implementation="BrokerExecutionAdapter -> Trading212LiveBrokerAdapter",
-            behavior="live equity order planning interface exists; validate/submit/cancel fail closed",
-            activation_rule="TRADING212_LIVE_EXECUTION_ENABLED must stay false until separately approved",
-        ),
-        AdapterRecord(
-            adapter_type="market_data",
-            provider_id="trading212_paper",
-            status="metadata_only",
-            implementation="Trading212PaperClient.get_instruments",
-            behavior=(
-                "read-only instrument metadata for UK symbol/ticker readiness; "
-                f"configured_price_provider={trading212_price_provider}; positions_api can price only held symbols"
-            ),
-            activation_rule="Trading 212 entries require mapped Trading 212 tickers and an implemented trusted price/proposal lane",
-        ),
-        AdapterRecord(
-            adapter_type="market_data",
-            provider_id="trading212_live",
-            status="disabled_live",
-            implementation="Trading212PaperClient.get_instruments via live credentials when approved",
-            behavior=(
-                "live instrument metadata wiring mirrors paper; "
-                f"configured_price_provider={trading212_live_price_provider}; no latest-bar source yet"
-            ),
-            activation_rule="read-only/live mutation requires explicit approval and implemented provider",
         ),
         AdapterRecord(
             adapter_type="market_data",

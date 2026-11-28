@@ -40,7 +40,7 @@ class StrategySignalScoreToTradeThresholdTests(unittest.TestCase):
 
     def test_paper_and_live_disable_score_override_even_when_knobs_exist(self) -> None:
         module = importlib.import_module(
-            "app.heartbeat.steps.26_strategy_signals.implementation.main"
+            "app.heartbeat.steps.23_strategy_signals.implementation.main"
         )
         original_evaluate = module.evaluate_strategies
         original_allocate = module.allocate_strategy_signals
@@ -133,7 +133,7 @@ class StrategySignalScoreToTradeThresholdTests(unittest.TestCase):
 
     def test_only_paper_exact_approved_candidate_gets_suppression_bypass_identity(self) -> None:
         module = importlib.import_module(
-            "app.heartbeat.steps.26_strategy_signals.implementation.main"
+            "app.heartbeat.steps.23_strategy_signals.implementation.main"
         )
         original_evaluate = module.evaluate_strategies
         original_allocate = module.allocate_strategy_signals
@@ -232,7 +232,7 @@ class StrategySignalScoreToTradeThresholdTests(unittest.TestCase):
 
     def test_live_process_uses_paper_strategy_lane_when_only_paper_is_armed(self) -> None:
         module = importlib.import_module(
-            "app.heartbeat.steps.26_strategy_signals.implementation.main"
+            "app.heartbeat.steps.23_strategy_signals.implementation.main"
         )
         original_evaluate = module.evaluate_strategies
         original_allocate = module.allocate_strategy_signals

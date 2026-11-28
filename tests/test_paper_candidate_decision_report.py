@@ -16,7 +16,7 @@ from app.framework.reporting.paper_candidate_decision_report import (
 from app.framework.runtime.models import TickContext
 
 execution_paper_module = importlib.import_module(
-    "app.heartbeat.steps.30_execution_paper.implementation.main"
+    "app.heartbeat.steps.27_execution_paper.implementation.main"
 )
 run_implementation = execution_paper_module.run_implementation
 

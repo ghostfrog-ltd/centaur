@@ -73,10 +73,10 @@ class LiveRiskGuard:
         allowed_live_brokers.discard("")
         if normalized_broker_id not in allowed_live_brokers:
             raise LiveRiskGuardError("broker_not_live_enabled")
-        if normalized_broker_id == "trading212_live":
-            if not bool(getattr(config, "trading212_live_execution_enabled", False)):
-                raise LiveRiskGuardError("trading212_live_disabled")
-            raise LiveRiskGuardError("trading212_live_not_approved")
+        # Alpaca Live is the only approved real-money lane (CONSTRAINTS.md).
+        # Any other broker id fails closed here even if mis-set in LIVE_* dials.
+        if normalized_broker_id != "alpaca_live":
+            raise LiveRiskGuardError("broker_not_approved_live")
 
         normalized_action = str(action or "").strip().lower()
         if normalized_action in {"entry", "exit", "flatten"}:
@@ -239,8 +239,6 @@ def _venue_for_broker(broker_id: str) -> str:
         return "coinbase"
     if "ig" in normalized:
         return "ig"
-    if "trading212" in normalized:
-        return "trading212"
     return ""
 
 

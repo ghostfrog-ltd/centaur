@@ -13,7 +13,7 @@ node ownership surface.
   - Shows every control tick step in the actual runtime order.
   - Groups nodes by runtime ownership lane and labels each node with its
     heartbeat step-pipeline reference, such as
-    `app/heartbeat/steps/23_market_scan/pipeline.py::run`.
+    `app/heartbeat/steps/20_market_scan/pipeline.py::run`.
 
 - `docs/visuals/current_langgraph_bridge.mmd`
   - Generated from

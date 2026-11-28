@@ -106,7 +106,7 @@ This means the real learning path is working and writing replay-backed evidence,
 - Research cadence: `60` minutes when `RESEARCH_CYCLE_ENABLED=true`
 - Operations store: PostgreSQL
 - Dashboard: DDEV/OrbStack web dashboard at `https://ghostfrog-centaur.ddev.site`
-- Paper lanes: Alpaca Paper and eligible Trading 212 Paper equity lane
+- Paper lane: Alpaca Paper
 - Live lane: separate `LIVE_*`-dial lane that remains manual-gated and must not be inferred as active from documentation alone
 - Trade size: `$10` paper notional by default
 - Base paper slots: `10`

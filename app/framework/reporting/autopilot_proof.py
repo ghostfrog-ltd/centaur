@@ -569,7 +569,6 @@ class AutopilotProofRunner:
             paper_execution_limit_buffer_bps=5.0,
             paper_execution_crypto_limit_buffer_bps=25.0,
             paper_execution_default_notional_usd=10.0,
-            trading212_paper_execution_default_notional_gbp=5.0,
         )
 
     def _any_approved(

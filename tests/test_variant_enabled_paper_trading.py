@@ -174,8 +174,6 @@ class VariantEnabledPaperTradingTests(unittest.TestCase):
             paper_execution_default_notional_usd=10.0,
             paper_execution_equity_broker_id="alpaca_paper",
             paper_execution_crypto_broker_id="alpaca_paper",
-            trading212_paper_execution_enabled=False,
-            trading212_paper_api_configured=False,
         )
 
     def _proposal(self, *, variant_id=""):

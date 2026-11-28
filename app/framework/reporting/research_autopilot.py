@@ -42,8 +42,6 @@ ALLOWED_PRIMARY_FLAGS = {
 FORBIDDEN_FLAGS = {
     "--promotion-approve-paper",
     "--promotion-reject",
-    "--trading212-seed-prices",
-    "--confirm-trading212-paper-seed",
     "--loop",
     "--heartbeat-service",
     "--backfill",

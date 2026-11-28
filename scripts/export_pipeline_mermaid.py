@@ -53,7 +53,7 @@ PIPELINE_LANES: tuple[PipelineLane, ...] = (
         key="broker",
         title="Broker sync / app.heartbeat.steps + app.framework.adapters",
         class_name="broker",
-        prefixes=("alpaca.", "alpaca_live.", "trading212_paper."),
+        prefixes=("alpaca.", "alpaca_live."),
     ),
     PipelineLane(
         key="risk",
@@ -71,7 +71,7 @@ PIPELINE_LANES: tuple[PipelineLane, ...] = (
         key="market",
         title="Market data + FX / app.heartbeat.steps + app.framework.adapters",
         class_name="market",
-        prefixes=("market.", "crypto.", "fx.", "trading212."),
+        prefixes=("market.", "crypto.", "fx."),
     ),
     PipelineLane(
         key="execution",

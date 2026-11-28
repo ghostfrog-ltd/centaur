@@ -12,63 +12,57 @@ flowchart TD
   n04 --> n05
   n06["alpaca_live.sync"]
   n05 --> n06
-  n07["trading212_paper.sync"]
+  n07["risk.daily_protection"]
   n06 --> n07
-  n08["risk.daily_protection"]
+  n08["risk.live_daily_protection"]
   n07 --> n08
-  n09["risk.live_daily_protection"]
+  n09["risk.trailing_drawdown_observer"]
   n08 --> n09
-  n10["risk.trailing_drawdown_observer"]
+  n10["maintenance.stale_orders"]
   n09 --> n10
-  n11["maintenance.stale_orders"]
+  n11["maintenance.live_stale_orders"]
   n10 --> n11
-  n12["maintenance.live_stale_orders"]
+  n12["market.gate"]
   n11 --> n12
-  n13["market.gate"]
+  n13["fx.gbp_reference"]
   n12 --> n13
-  n14["fx.gbp_reference"]
+  n14["market.latest_bars"]
   n13 --> n14
-  n15["risk.trading212_paper_daily_protection"]
+  n15["crypto.latest_bars"]
   n14 --> n15
-  n16["market.latest_bars"]
+  n16["execution.paper_exits"]
   n15 --> n16
-  n17["trading212.latest_bars"]
+  n17["execution.live_exits"]
   n16 --> n17
-  n18["crypto.latest_bars"]
+  n18["shadow.outcomes"]
   n17 --> n18
-  n19["execution.paper_exits"]
+  n19["strategy.fitness"]
   n18 --> n19
-  n20["execution.live_exits"]
+  n20["market.scan"]
   n19 --> n20
-  n21["shadow.outcomes"]
+  n21["slow.enrichment_queue"]
   n20 --> n21
-  n22["strategy.fitness"]
+  n22["context.enrichment"]
   n21 --> n22
-  n23["market.scan"]
+  n23["strategy.signals"]
   n22 --> n23
-  n24["slow.enrichment_queue"]
+  n24["analysis.gemini"]
   n23 --> n24
-  n25["context.enrichment"]
+  n25["shadow.proposals"]
   n24 --> n25
-  n26["strategy.signals"]
+  n26["risk.cfo"]
   n25 --> n26
-  n27["analysis.gemini"]
+  n27["execution.paper"]
   n26 --> n27
-  n28["shadow.proposals"]
+  n28["risk.live_cfo"]
   n27 --> n28
-  n29["risk.cfo"]
+  n29["execution.live"]
   n28 --> n29
-  n30["execution.paper"]
+  n30["evaluation.post_trade"]
   n29 --> n30
-  n31["risk.live_cfo"]
+  n31["notifications.slack"]
   n30 --> n31
-  n32["execution.live"]
-  n31 --> n32
-  n33["evaluation.post_trade"]
-  n32 --> n33
-  n34["notifications.slack"]
-  n33 --> n34
   done(["heartbeat complete"])
-  n34 --> done
+  n31 --> done
   classDef typed fill:#eef7f4,stroke:#28705f,color:#10231f
-  class n01,n02,n03,n04,n05,n06,n07,n08,n09,n10,n11,n12,n13,n14,n15,n16,n17,n18,n19,n20,n21,n22,n23,n24,n25,n26,n27,n28,n29,n30,n31,n32,n33,n34 typed
+  class n01,n02,n03,n04,n05,n06,n07,n08,n09,n10,n11,n12,n13,n14,n15,n16,n17,n18,n19,n20,n21,n22,n23,n24,n25,n26,n27,n28,n29,n30,n31 typed

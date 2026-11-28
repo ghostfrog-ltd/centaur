@@ -426,7 +426,6 @@ require __DIR__ . '/navigation.php';
           <select id="broker-select" aria-label="Broker">
             <option value="alpaca_paper">Alpaca Paper</option>
             <option value="alpaca_live">Alpaca Live</option>
-            <option value="trading212_paper">Trading 212 Paper</option>
           </select>
         </div>
         <button id="refresh-button" class="button primary" type="button">Refresh</button>

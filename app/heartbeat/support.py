@@ -209,34 +209,6 @@ def _empty_live_broker_state(context: TickContext, *, reason: str) -> dict[str, 
     }
     return result
 
-def _empty_trading212_paper_state(
-    context: TickContext,
-    *,
-    reason: str,
-    mode: str = "skipped",
-) -> dict[str, Any]:
-    result = {
-        "broker_id": "trading212_paper",
-        "mode": mode,
-        "reason": reason,
-    }
-    context.state["trading212_paper_account"] = {
-        "broker_id": "trading212_paper",
-        "summary": {},
-        "raw": {},
-    }
-    context.state["trading212_paper_positions"] = {
-        "broker_id": "trading212_paper",
-        "summary": {"open_positions": 0, "symbols": []},
-        "raw": [],
-    }
-    context.state["trading212_paper_orders"] = {
-        "broker_id": "trading212_paper",
-        "summary": {"open_orders": 0, "open_order_symbols": []},
-        "raw": [],
-    }
-    return result
-
 def _equity_no_overnight_carry_enabled(config: Any) -> bool:
     return bool(
         getattr(config, "paper_execution_equity_no_weekend_carry_enabled", False)
@@ -419,116 +391,7 @@ def _broker_equity_market_snapshots(
             "next_close": alpaca_clock.get("next_close"),
         }
     }
-    if _paper_trading212_enabled(context):
-        trading212_account_ready, trading212_account_reason = (
-            _trading212_paper_account_trade_ready(context)
-        )
-        configured_window = _configured_weekday_market_window(
-            as_of=context.started_at,
-            market_timezone=getattr(
-                context.config,
-                "trading212_paper_market_timezone",
-                "Europe/London",
-            ),
-            open_time=getattr(
-                context.config,
-                "trading212_paper_market_open_time",
-                "08:00",
-            ),
-            close_time=getattr(
-                context.config,
-                "trading212_paper_market_close_time",
-                "16:30",
-            ),
-        )
-        trading212_ready = trading212_account_ready and bool(configured_window["market_open"])
-        snapshots["trading212_paper"] = {
-            **configured_window,
-            "broker_id": "trading212_paper",
-            "equity_scan_ready": trading212_ready,
-            "reason": "market_open" if trading212_ready else (
-                trading212_account_reason
-                if not trading212_account_ready
-                else configured_window["reason"]
-            ),
-            "source": "configured_weekday_window",
-        }
     return snapshots
-
-def _trading212_paper_account_trade_ready(context: TickContext) -> tuple[bool, str]:
-    account_state = context.state.get("trading212_paper_account", {})
-    summary = account_state.get("summary", {}) if isinstance(account_state, dict) else {}
-    if not isinstance(summary, dict) or not summary:
-        return False, "trading212_paper_account_unavailable"
-    status = str(summary.get("status", "")).upper()
-    account_ready = status in {"ACTIVE", "DEMO"}
-    trading_blocked = bool(
-        summary.get("trading_blocked") or summary.get("account_blocked")
-    )
-    user_suspended = bool(summary.get("trade_suspended_by_user"))
-    if not account_ready:
-        return False, "trading212_paper_account_not_active"
-    if trading_blocked:
-        return False, "trading212_paper_account_blocked"
-    if user_suspended:
-        return False, "trading212_paper_user_trade_suspension"
-    return True, "account_trade_ready"
-
-def _configured_weekday_market_window(
-    *,
-    as_of: datetime,
-    market_timezone: str,
-    open_time: str,
-    close_time: str,
-) -> dict[str, Any]:
-    market_tz = ZoneInfo(str(market_timezone or "Europe/London"))
-    local_now = as_of.astimezone(market_tz)
-    open_at_time = _parse_clock_time(open_time, default=time(hour=8, minute=0))
-    close_at_time = _parse_clock_time(close_time, default=time(hour=16, minute=30))
-    today_open = local_now.replace(
-        hour=open_at_time.hour,
-        minute=open_at_time.minute,
-        second=0,
-        microsecond=0,
-    )
-    today_close = local_now.replace(
-        hour=close_at_time.hour,
-        minute=close_at_time.minute,
-        second=0,
-        microsecond=0,
-    )
-    if today_close <= today_open:
-        today_close = today_close + timedelta(days=1)
-    is_weekday = local_now.weekday() < 5
-    market_open = is_weekday and today_open <= local_now < today_close
-    if market_open:
-        next_open = today_open
-        next_close = today_close
-        reason = "market_open"
-    else:
-        next_open = _next_weekday_open(
-            local_now=local_now,
-            today_open=today_open,
-        )
-        next_close = next_open.replace(
-            hour=close_at_time.hour,
-            minute=close_at_time.minute,
-            second=0,
-            microsecond=0,
-        )
-        if next_close <= next_open:
-            next_close = next_close + timedelta(days=1)
-        reason = "market_closed"
-    return {
-        "market_open": market_open,
-        "timezone": str(market_timezone or "Europe/London"),
-        "session_date": local_now.date().isoformat(),
-        "open_time": f"{open_at_time.hour:02d}:{open_at_time.minute:02d}",
-        "close_time": f"{close_at_time.hour:02d}:{close_at_time.minute:02d}",
-        "next_open": next_open.isoformat(),
-        "next_close": next_close.isoformat(),
-        "reason": reason,
-    }
 
 def _parse_clock_time(value: str, *, default: time) -> time:
     parts = str(value or "").strip().split(":")
@@ -542,92 +405,6 @@ def _parse_clock_time(value: str, *, default: time) -> time:
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         return default
     return time(hour=hour, minute=minute)
-
-def _next_weekday_open(*, local_now: datetime, today_open: datetime) -> datetime:
-    if local_now.weekday() < 5 and local_now < today_open:
-        return today_open
-    candidate = today_open + timedelta(days=1)
-    while candidate.weekday() >= 5:
-        candidate = candidate + timedelta(days=1)
-    return candidate
-
-def _trading212_position_price_bars(
-    *,
-    context: TickContext,
-    allowed_symbols: list[str],
-) -> dict[str, dict[str, Any]]:
-    allowed = {
-        str(symbol).strip().upper()
-        for symbol in allowed_symbols
-        if str(symbol).strip()
-    }
-    positions = list(context.state.get("trading212_paper_positions", {}).get("raw", []))
-    bars: dict[str, dict[str, Any]] = {}
-    for position in positions:
-        if not isinstance(position, dict):
-            continue
-        ticker = _trading212_position_ticker(position)
-        symbol = (
-            _trading212_config_symbol_from_ticker(context.config, ticker)
-            or _trading212_symbol_from_ticker(ticker)
-        )
-        if not symbol or (allowed and symbol not in allowed):
-            continue
-        quantity = _as_float(position.get("quantity"))
-        current_price = _as_float(position.get("currentPrice"))
-        if quantity in (None, 0.0) or current_price is None or current_price <= 0:
-            continue
-        quote_currency = _trading212_position_currency(position)
-        bars[symbol] = {
-            "t": str(position.get("updatedAt") or position.get("createdAt") or context.started_at.isoformat()),
-            "o": current_price,
-            "h": current_price,
-            "l": current_price,
-            "c": current_price,
-            "v": None,
-            "n": None,
-            "vw": current_price,
-            "asset_class": "equity",
-            "canonical_instrument_id": str(
-                position.get("canonical_instrument_id") or f"{symbol}-TRADING212-EQUITY"
-            ),
-            "venue": "trading212",
-            "venue_symbol": ticker,
-            "quote_currency": quote_currency,
-            "source": "trading212_market_data",
-            "data_provider": "trading212_market_data",
-            "market_data_provider": "trading212_market_data",
-        }
-    return bars
-
-def _trading212_position_ticker(position: dict[str, Any]) -> str:
-    instrument = position.get("instrument")
-    if isinstance(instrument, dict):
-        ticker = str(instrument.get("ticker") or "").strip()
-        if ticker:
-            return ticker
-    return str(position.get("ticker") or position.get("venue_symbol") or "").strip()
-
-def _trading212_symbol_from_ticker(ticker: str) -> str:
-    normalized = str(ticker or "").strip()
-    if not normalized:
-        return ""
-    prefix = normalized.split("_", 1)[0]
-    if prefix.lower().endswith("l") and len(prefix) > 1:
-        prefix = prefix[:-1]
-    return prefix.upper()
-
-def _trading212_position_currency(position: dict[str, Any]) -> str:
-    instrument = position.get("instrument")
-    if isinstance(instrument, dict):
-        currency = str(
-            instrument.get("currencyCode")
-            or instrument.get("currency")
-            or ""
-        ).strip().upper()
-        if currency:
-            return currency
-    return str(position.get("currencyCode") or position.get("currency") or "GBP").strip().upper() or "GBP"
 
 def _count_reason_occurrences(items: list[dict[str, Any]], *, key: str = "reason") -> dict[str, int]:
     counts: dict[str, int] = {}
@@ -1828,8 +1605,6 @@ def _paper_execution_broker_ids_for_asset_class(
         asset_class=asset_class,
     )
     broker_ids = [primary] if primary else []
-    if normalized == "equity" and _paper_trading212_enabled(context):
-        broker_ids.append("trading212_paper")
     deduped: list[str] = []
     for broker_id in broker_ids:
         if broker_id and broker_id not in deduped:
@@ -1846,12 +1621,6 @@ def _active_paper_broker_ids(context: TickContext) -> list[str]:
             if broker_id not in broker_ids:
                 broker_ids.append(broker_id)
     return broker_ids
-
-def _paper_trading212_enabled(context: TickContext) -> bool:
-    return bool(
-        getattr(context.config, "trading212_paper_execution_enabled", True)
-        and getattr(context.config, "trading212_paper_api_configured", False)
-    )
 
 def _live_execution_broker_id_for_asset_class(*, config: Any, asset_class: str) -> str:
     normalized = str(asset_class or "").strip().lower()
@@ -1931,8 +1700,6 @@ def _account_state_key_for_broker(broker_id: str) -> str:
         return "alpaca_live_account"
     if normalized == "alpaca_paper":
         return "alpaca_account"
-    if normalized == "trading212_paper":
-        return "trading212_paper_account"
     return f"{normalized}_account"
 
 def _positions_state_key_for_broker(broker_id: str) -> str:
@@ -1958,16 +1725,7 @@ def _paper_protection_state_key_for_broker(broker_id: str) -> str:
     return f"{normalized}_daily_protection"
 
 def _slot_size_native_for_broker(context: TickContext, broker_id: str) -> float:
-    slot_size_usd = float(context.config.paper_execution_default_notional_usd)
-    if str(broker_id or "").strip().lower() == "trading212_paper":
-        return float(
-            getattr(
-                context.config,
-                "trading212_paper_default_notional_native",
-                10.0,
-            )
-        )
-    return slot_size_usd
+    return float(context.config.paper_execution_default_notional_usd)
 
 def _position_symbol_for_broker(
     position: dict[str, Any],
@@ -1982,78 +1740,7 @@ def _position_symbol_for_broker(
     instrument = position.get("instrument")
     if isinstance(instrument, dict) and not venue_symbol:
         venue_symbol = str(instrument.get("ticker") or "").strip()
-    if str(broker_id or "").strip().lower() == "trading212_paper":
-        configured_symbol = _trading212_config_symbol_from_ticker(config, venue_symbol)
-        if configured_symbol:
-            return configured_symbol
-        return _trading212_symbol_from_ticker(venue_symbol)
     return _symbol_from_broker_payload({**position, "ticker": venue_symbol})
-
-def _trading212_config_symbol_from_ticker(config: Any | None, ticker: str) -> str:
-    normalized_ticker = str(ticker or "").strip().upper()
-    if not normalized_ticker or config is None:
-        return ""
-    overrides = getattr(config, "trading212_paper_ticker_overrides", {}) or {}
-    for symbol, venue_ticker in overrides.items():
-        if str(venue_ticker or "").strip().upper() == normalized_ticker:
-            return str(symbol or "").strip().upper()
-    return ""
-
-def _trading212_price_seed_symbols(config: Any) -> set[str]:
-    configured = getattr(config, "trading212_paper_price_seed_symbols", None)
-    if configured is None:
-        configured = getattr(config, "trading212_paper_equity_symbols", ())
-    return {str(symbol).strip().upper() for symbol in configured or () if str(symbol).strip()}
-
-def _has_managed_entry_order(
-    *,
-    symbol: str,
-    broker_id: str,
-    orders: list[dict[str, Any]],
-) -> bool:
-    symbol_upper = str(symbol or "").strip().upper()
-    symbol_key = _normalized_symbol_key(symbol_upper)
-    broker_filter = str(broker_id or "").strip().lower()
-    for order in orders:
-        if broker_filter and str(order.get("broker_id", "")).strip().lower() != broker_filter:
-            continue
-        if str(order.get("side", "")).strip().lower() != "buy":
-            continue
-        order_symbol = str(order.get("symbol", "")).strip().upper()
-        if order_symbol != symbol_upper and _normalized_symbol_key(order_symbol) != symbol_key:
-            continue
-        if _order_filled_qty(order) <= 0:
-            continue
-        if _order_has_managed_exit_plan(order):
-            return True
-    return False
-
-def _is_trading212_price_seed_position(
-    *,
-    context: TickContext,
-    position: dict[str, Any],
-    broker_id: str,
-    symbol: str,
-    recent_orders: list[dict[str, Any]],
-) -> bool:
-    if str(broker_id or "").strip().lower() != "trading212_paper":
-        return False
-    symbol_upper = str(symbol or "").strip().upper()
-    if not symbol_upper or symbol_upper not in _trading212_price_seed_symbols(context.config):
-        return False
-    quantity = _as_float(position.get("qty"))
-    if quantity is None:
-        quantity = _as_float(position.get("quantity"))
-    if quantity is not None and quantity <= 0:
-        return False
-    # Seed positions are a Trading 212 API price-feed workaround. Once Centaur
-    # has a filled managed buy for the same broker/symbol, the aggregated broker
-    # position is managed normally and no longer exempt from exits or slot use.
-    return not _has_managed_entry_order(
-        symbol=symbol_upper,
-        broker_id=broker_id,
-        orders=recent_orders,
-    )
 
 def _paper_lane_position_state(
     context: TickContext,
@@ -2061,89 +1748,22 @@ def _paper_lane_position_state(
     *,
     recent_orders: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    """Return the open-position count and symbols used for paper slot gates."""
     state_key = _positions_state_key_for_broker(broker_id)
     positions_state = context.state.get(state_key, {})
     summary = positions_state.get("summary", {}) if isinstance(positions_state, dict) else {}
-    raw_positions = positions_state.get("raw", []) if isinstance(positions_state, dict) else []
-    normalized_broker = str(broker_id or "").strip().lower()
-    orders = recent_orders if recent_orders is not None else []
-
-    if normalized_broker != "trading212_paper" or not isinstance(raw_positions, list):
-        symbols = {
-            str(symbol).strip().upper()
-            for symbol in summary.get("symbols", [])
-            if str(symbol).strip()
-        }
-        return {
-            "open_positions": int(summary.get("open_positions", 0) or 0),
-            "symbols": symbols,
-            "price_seed_positions": 0,
-            "price_seed_symbols": set(),
-        }
-
-    managed_symbols: set[str] = set()
-    seed_symbols: set[str] = set()
-    open_positions = 0
-    price_seed_positions = 0
-    for position in raw_positions:
-        if not isinstance(position, dict):
-            continue
-        symbol = _position_symbol_for_broker(
-            position,
-            normalized_broker,
-            config=context.config,
-        )
-        if not symbol:
-            continue
-        symbol_upper = symbol.upper()
-        if _is_trading212_price_seed_position(
-            context=context,
-            position=position,
-            broker_id=normalized_broker,
-            symbol=symbol_upper,
-            recent_orders=orders,
-        ):
-            price_seed_positions += 1
-            seed_symbols.add(symbol_upper)
-            continue
-        open_positions += 1
-        managed_symbols.add(symbol_upper)
-
+    symbols = {
+        str(symbol).strip().upper()
+        for symbol in summary.get("symbols", [])
+        if str(symbol).strip()
+    }
     return {
-        "open_positions": open_positions,
-        "symbols": managed_symbols,
-        "price_seed_positions": price_seed_positions,
-        "price_seed_symbols": seed_symbols,
+        "open_positions": int(summary.get("open_positions", 0) or 0),
+        "symbols": symbols,
     }
 
 def _notional_usd_for_broker(context: TickContext, broker_id: str) -> float:
-    if str(broker_id or "").strip().lower() == "trading212_paper":
-        native_notional = float(
-            getattr(
-                context.config,
-                "trading212_paper_default_notional_native",
-                10.0,
-            )
-        )
-        usd_to_gbp = _as_float(context.state.get("fx_gbp_reference", {}).get("usd_to_gbp"))
-        if usd_to_gbp is not None and usd_to_gbp > 0:
-            return round(native_notional / usd_to_gbp, 2)
     return round(float(context.config.paper_execution_default_notional_usd), 2)
-
-def _native_equity_to_usd(
-    value: float | None,
-    *,
-    currency: str,
-    usd_to_gbp: float | None,
-) -> float | None:
-    if value is None:
-        return None
-    if str(currency or "").strip().upper() == "GBP":
-        rate = float(usd_to_gbp or 0.0)
-        if rate <= 0:
-            return None
-        return round(float(value) / rate, 6)
-    return float(value)
 
 def _build_trailing_drawdown_observation(
     *,
@@ -2224,7 +1844,6 @@ def _latest_bars_by_symbol(context: TickContext) -> dict[str, dict[str, Any]]:
     for state_key in (
         "market_data_latest_bars",
         "crypto_data_latest_bars",
-        "trading212_data_latest_bars",
     ):
         raw = context.state.get(state_key, {}).get("raw", {})
         if isinstance(raw, dict):
@@ -2275,7 +1894,6 @@ def _latest_raw_bars_by_key(context: TickContext) -> dict[tuple[str, str], dict[
     source_map = {
         "market_data_latest_bars": "alpaca_market_data",
         "crypto_data_latest_bars": "alpaca_crypto_data",
-        "trading212_data_latest_bars": "trading212_market_data",
     }
     for state_key, source in source_map.items():
         raw = context.state.get(state_key, {}).get("raw", {})

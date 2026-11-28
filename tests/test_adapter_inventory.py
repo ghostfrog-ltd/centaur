@@ -30,33 +30,8 @@ class AdapterInventoryReportTests(unittest.TestCase):
             records[("market_data", "binance")]["status"],
             "not_implemented",
         )
-        self.assertEqual(
-            records[("broker_account", "trading212_paper")]["status"],
-            "active_paper",
-        )
-        self.assertEqual(
-            records[("execution", "trading212_paper")]["status"],
-            "active_bridge",
-        )
-        self.assertEqual(
-            records[("broker_account", "trading212_live")]["status"],
-            "disabled_live",
-        )
-        self.assertEqual(
-            records[("execution", "trading212_live")]["status"],
-            "disabled_live",
-        )
-        self.assertEqual(
-            records[("market_data", "trading212_live")]["status"],
-            "disabled_live",
-        )
-        self.assertEqual(
-            records[("market_data", "trading212_paper")]["status"],
-            "metadata_only",
-        )
-        self.assertIn(
-            "configured_price_provider=disabled",
-            records[("market_data", "trading212_paper")]["behavior"],
+        self.assertFalse(
+            any("trading212" in provider_id for _kind, provider_id in records)
         )
         self.assertFalse(report["non_alpaca_active"])
 

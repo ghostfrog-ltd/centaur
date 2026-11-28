@@ -8,7 +8,7 @@ import unittest
 class ContextEnrichmentFastPathTests(unittest.TestCase):
     def test_enriches_only_selected_candidates_from_discovery_target(self) -> None:
         enrichment = importlib.import_module(
-            "app.heartbeat.steps.25_context_enrichment.implementation.main"
+            "app.heartbeat.steps.22_context_enrichment.implementation.main"
         )
         ranked_candidates = [
             {"symbol": "AAPL", "source": "alpaca_market_data", "selected": True},

@@ -32,9 +32,9 @@
 - Narrow paper-only exception: the exact paper-approved candidate bypasses generic allocation suppression even when process mode is `live`; all downstream paper CFO, market, duplicate, slot, sizing, spread/contract, and broker gates still apply. Live never inherits this: live CFO rejects `allocation_status=exact_paper_candidate` as `paper_only_allocation_bypass_not_live_authority`.
 
 ## Active Paper Envelope
-- Paper lanes: `alpaca_paper` plus separate `trading212_paper` equities where enabled/eligible.
+- Paper lane: `alpaca_paper` only.
 - Assets: equities and crypto.
-- Notional: `$10` unless approved; Trading 212 paper currently uses `£5` native sizing for the reset £100 demo account.
+- Notional: `$10` unless approved.
 - Max orders/tick `1`; base slots `10`; earned slots +1 per full `$10` tracked P/L above baseline and can fall away.
 - Daily equity drawdown protector `$10.00`; baseline uses the more protective of first Centaur-seen session equity and broker-reported `last_equity`/previous equity, then latches once breached. Long-only.
 - Allowed strategies: `mean_reversion.snapback`, `crypto_momentum.trend`, `momentum.volatility_breakout`.
@@ -59,11 +59,10 @@ The final live guard is a real-money safety boundary, not a strategy engine. The
 Crypto momentum has separate paper/live env keys for audit clarity. The live keys are authoritative for live decisions.
 
 ## Broker Routing
-- Active paper: Alpaca Paper and separate Trading 212 Paper equity lane.
+- Active paper: Alpaca Paper only.
 - Approved live runtime: Alpaca Live independent lane controlled exactly by `LIVE_*` `.env` dials.
 - IG: scaffold/shadow only; no trade above `$10` notional or above `1x` leverage.
-- Trading 212 Paper: paper/equity-only; 10 slots; broker-specific protection/evidence; duplicate client-order-id guard. No crypto, live money, shorts, or widened notional. Entries require configured UK symbol, real venue ticker, trusted latest-price/proposal provider, and GBX-to-GBP conversion before sizing. `positions_api` price seeds are only demo holdings: the seed command may place capped tiny paper buys, but seeds must not consume strategy slots, block same-symbol entries, or be auto-sold unless a filled Centaur managed buy exists.
-- Trading 212 Live: readiness/config may exist, but real-money mutation is not approved. `TRADING212_LIVE_EXECUTION_ENABLED` must remain false unless separately approved with evidence/reporting/latest-price/final-live-guard review.
+- Trading 212 (paper and live): removed on 2026-11-28. Re-adding it is a new broker lane and needs explicit approval.
 - Other providers: fail closed.
 
 ## Evidence / Storage

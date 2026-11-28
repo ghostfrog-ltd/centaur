@@ -722,30 +722,6 @@ function commandGroups(): array
                 ],
             ],
         ],
-        [
-            'title' => 'Trading 212 Helpers',
-            'description' => 'Specialized support commands for the Trading 212 paper lane. Read these carefully before using the mutating seed flow.',
-            'items' => [
-                [
-                    'command' => 'Instrument readiness report',
-                    'example' => '.venv-mac/bin/python main.py --trading212-instruments',
-                    'tone' => 'read',
-                    'what' => 'Fetches Trading 212 instrument metadata and reports UK ticker readiness.',
-                ],
-                [
-                    'command' => 'Seed price discovery dry run',
-                    'example' => '.venv-mac/bin/python main.py --trading212-seed-prices --equity-symbols VOD,SHEL',
-                    'tone' => 'warn',
-                    'what' => 'Previews tiny Trading 212 paper seed orders for price discovery without actually submitting them.',
-                ],
-                [
-                    'command' => 'Seed price discovery submit',
-                    'example' => '.venv-mac/bin/python main.py --trading212-seed-prices --confirm-trading212-paper-seed --equity-symbols VOD,SHEL --trading212-seed-quantity 0.01',
-                    'tone' => 'danger',
-                    'what' => 'Actually submits capped tiny Trading 212 paper seed market orders for the chosen symbols.',
-                ],
-            ],
-        ],
     ];
 }
 

@@ -281,8 +281,8 @@ class CentaurAIContextReportTests(unittest.TestCase):
         ):
             self.assertIn(heading, markdown)
 
-        self.assertIn("order=29 | name=risk.cfo", markdown)
-        self.assertIn("order=30 | name=execution.paper", markdown)
+        self.assertIn("order=26 | name=risk.cfo", markdown)
+        self.assertIn("order=27 | name=execution.paper", markdown)
         self.assertIn("behaviour=paper_cfo_approval", markdown)
         self.assertIn("lane_detail_level: summary_only", markdown)
         self.assertIn("behaviour=paper_position_exit_management", markdown)
@@ -444,10 +444,6 @@ class CentaurAIContextReportTests(unittest.TestCase):
             "alpaca_api_key",
             "alpaca_live_api_key",
             "gemini_api_key",
-            "trading212_paper_api_key",
-            "trading212_paper_api_secret",
-            "trading212_live_api_key",
-            "trading212_live_api_secret",
         ):
             value = str(getattr(config, attr, "") or "")
             if value:
