@@ -24,9 +24,12 @@
 - Generated visuals must show source module/function or typed graph ownership and group by relevant `app/` domain.
 - LangGraph/Pydantic migration must be behaviour-preserving unless a separate trading-policy change is approved.
 
-## Token Discipline
-- Load only context needed for the task; prefer compact docs, search results, and precise source slices over full logs.
-- Put durable explanations in docs or generated visuals so future turns can link instead of re-explaining.
+## Paper Authority
+- Before changing paper execution, inspect `risk_cfo_gate()` and `_build_paper_trade_approval()`.
+- Paper/live admission is fitness-only on the fast path; raw score is ranking/reporting/shadow evidence only. Crypto suppress threshold is fixed; the equity threshold may adapt within paper-only rails.
+- Paper entry requires the exact enabled `strategy/profile/timeframe/variant` row in `strategy_variant_definitions` (`enabled=0` blocks) plus a persisted `strategy_promotions.paper_approved` record. No canary/middle stage. Replay or paper-sim evidence may recommend but must never auto-enable broker paper or live.
+- Exact generated candidates must pass `main.py --candidate-paper-readiness` before manual approval; unresolved stop/target/hold or replay-vs-paper mismatch blocks approval.
+- Narrow paper-only exception: the exact paper-approved candidate bypasses generic allocation suppression even when process mode is `live`; all downstream paper CFO, market, duplicate, slot, sizing, spread/contract, and broker gates still apply. Live never inherits this: live CFO rejects `allocation_status=exact_paper_candidate` as `paper_only_allocation_bypass_not_live_authority`.
 
 ## Active Paper Envelope
 - Paper lanes: `alpaca_paper` plus separate `trading212_paper` equities where enabled/eligible.
