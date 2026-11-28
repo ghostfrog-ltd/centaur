@@ -9,12 +9,21 @@ Universes:
                from stored 15Min bars, anchored at 09:30 (the last bucket,
                15:30-16:00, is a half hour). Extended-hours bars are dropped
                because equity paper never holds overnight or trades pre-market.
+    equity_1d  Stored Alpaca 1Day equity bars (slow research: holds of days to
+               months). RESEARCH ONLY: holding equities overnight conflicts with
+               the CONSTRAINTS.md no-overnight-carry rule, so a daily equity
+               result can never be traded without an explicit human change to
+               that constraint.
+    crypto_1d  UTC-day bars built from merged 1Hour crypto bars (days with < 20
+               hourly bars are dropped as incomplete).
+Daily universes are judged against buy-and-hold of the same symbol over the
+same holding window (see engine.backtest `benchmark_hold`).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
@@ -22,7 +31,8 @@ NEW_YORK = ZoneInfo("America/New_York")
 SESSION_OPEN = time(9, 30)
 SESSION_CLOSE = time(16, 0)
 
-UNIVERSES = ("crypto_1h", "equity_1h")
+UNIVERSES = ("crypto_1h", "equity_1h", "equity_1d", "crypto_1d")
+DAILY_UNIVERSES = ("equity_1d", "crypto_1d")
 
 
 @dataclass(frozen=True)
@@ -106,6 +116,32 @@ def resample_equity_session_hours(rows: Iterable[dict[str, Any]]) -> dict[str, l
     return series
 
 
+def resample_daily_utc(series: dict[str, list[Bar]], *, min_hours: int = 20) -> dict[str, list[Bar]]:
+    """Aggregate hourly bars into UTC calendar days; incomplete days are dropped."""
+
+    output: dict[str, list[Bar]] = {}
+    for symbol, bars in series.items():
+        days: dict[str, list[Bar]] = {}
+        for bar in bars:
+            days.setdefault(bar.ts.astimezone(timezone.utc).date().isoformat(), []).append(bar)
+        daily: list[Bar] = []
+        for day, parts in sorted(days.items()):
+            if len(parts) < min_hours:
+                continue
+            parts.sort(key=lambda item: item.ts)
+            daily.append(Bar(
+                ts=datetime.fromisoformat(day).replace(tzinfo=timezone.utc),
+                open=parts[0].open,
+                high=max(part.high for part in parts),
+                low=min(part.low for part in parts),
+                close=parts[-1].close,
+                volume=sum(part.volume for part in parts),
+                session_day=day,
+            ))
+        output[symbol] = daily
+    return output
+
+
 def load_universe(connection: Any, universe: str, *, start_at: datetime | None = None) -> dict[str, list[Bar]]:
     """Load one universe with a bounded, index-backed query (symbol/timeframe/timestamp)."""
 
@@ -115,6 +151,20 @@ def load_universe(connection: Any, universe: str, *, start_at: datetime | None =
     if universe == "equity_1h":
         rows = _fetch(connection, source="alpaca_market_data", timeframe="15Min", start_at=start_at)
         return resample_equity_session_hours(rows)
+    if universe == "crypto_1d":
+        # The crypto backfill has no 1Day timeframe; build UTC days from merged 1Hour bars.
+        rows = _fetch(connection, source="alpaca_crypto_data", timeframe="1Hour", start_at=start_at)
+        return resample_daily_utc(merge_crypto_rows(rows))
+    if universe == "equity_1d":
+        rows = _fetch(connection, source="alpaca_market_data", timeframe="1Day", start_at=start_at)
+        series: dict[str, list[Bar]] = {}
+        for row in rows:
+            bar = _bar_from_row(row, session_day=row["bar_timestamp"].astimezone(NEW_YORK).date().isoformat())
+            if bar is not None:
+                series.setdefault(str(row["symbol"]), []).append(bar)
+        for bars in series.values():
+            bars.sort(key=lambda item: item.ts)
+        return series
     raise ValueError(f"unknown research lab universe: {universe}")
 
 

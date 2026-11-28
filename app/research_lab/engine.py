@@ -14,6 +14,10 @@ Fill model (deliberately conservative, no lookahead):
     * One position per symbol at a time. A trade that has not finished by the
       end of the evaluated window is dropped rather than marked to market.
     * Net return = gross return minus the universe's round-trip cost.
+    * Daily universes (`benchmark_hold=True`): net is *excess* over buying and
+      holding the same symbol from the entry open to the exit bar (exit price
+      point for open exits, close otherwise), so a rule only scores if its
+      timing beats simply being long.
 
 Context inputs (added 2026-11-28; every one is known at the signal bar's close):
     * session_slot: when the signal bar starts. Equity uses NY session hours
@@ -26,6 +30,8 @@ Context inputs (added 2026-11-28; every one is known at the signal bar's close):
       their own 200-bar average. Uses only bars at or before the signal.
     * daily_trend: signal close vs the average of the previous 20 *completed*
       session closes for that symbol (the current day is never in the average).
+    trend_exit (daily universes): also exit at the next open after a close
+    below the 200-bar average (classic slow trend-following).
     Defaults are "any"; a default context field is left out of the fingerprint
     so rules judged before these inputs existed keep their fingerprints (and
     their one-shot lockbox records).
@@ -43,6 +49,7 @@ from typing import Any
 from .data import NEW_YORK, Bar
 
 LOOKBACKS = (1, 3, 6, 24)
+DAILY_LOOKBACKS = (1, 5, 20, 60, 120, 250)
 RSI_PERIOD = 14
 VOLUME_PERIOD = 20
 TREND_PERIOD = 200
@@ -67,7 +74,15 @@ WEEKDAYS = {
 }
 MARKET_TRENDS = ("any", "up", "down")
 DAILY_TRENDS = ("any", "up", "down")
-CONTEXT_DEFAULTS = {"session_slot": "any", "weekday": "any", "market_trend": "any", "daily_trend": "any"}
+SESSION_SLOTS.update({"equity_1d": ("any",), "crypto_1d": ("any",)})
+WEEKDAYS.update({"equity_1d": ("any", "mon", "midweek", "fri"), "crypto_1d": ("any", "weekday", "weekend")})
+CONTEXT_DEFAULTS = {
+    "session_slot": "any", "weekday": "any", "market_trend": "any", "daily_trend": "any", "trend_exit": False,
+}
+DAILY_MOVE_BANDS = (
+    (-60.0, -20.0), (-30.0, -10.0), (-15.0, -5.0), (-6.0, -2.0), (-3.0, -1.0),
+    (1.0, 3.0), (2.0, 6.0), (5.0, 15.0), (10.0, 30.0), (20.0, 60.0), (30.0, 300.0),
+)
 
 EXIT_GRID = {
     "crypto_1h": {
@@ -80,7 +95,30 @@ EXIT_GRID = {
         "target_pct": (0.5, 1.0, 1.5, 2.0, 3.0),
         "hold_bars": (1, 2, 3, 4, 7),
     },
+    # stop 99% / target 900% are effectively "none" (exit by hold or trend only).
+    "equity_1d": {
+        "stop_pct": (5.0, 10.0, 15.0, 25.0, 99.0),
+        "target_pct": (5.0, 10.0, 20.0, 40.0, 900.0),
+        "hold_bars": (5, 10, 20, 60, 120),
+    },
+    "crypto_1d": {
+        "stop_pct": (10.0, 15.0, 25.0, 40.0, 99.0),
+        "target_pct": (10.0, 20.0, 40.0, 80.0, 900.0),
+        "hold_bars": (5, 10, 20, 60, 120),
+    },
 }
+
+
+def is_daily(universe: str) -> bool:
+    return universe.endswith("_1d")
+
+
+def lookbacks_for(universe: str) -> tuple[int, ...]:
+    return DAILY_LOOKBACKS if is_daily(universe) else LOOKBACKS
+
+
+def move_bands_for(universe: str) -> tuple[tuple[float, float], ...]:
+    return DAILY_MOVE_BANDS if is_daily(universe) else MOVE_BANDS
 
 
 @dataclass(frozen=True)
@@ -100,6 +138,7 @@ class Rule:
     weekday: str = "any"
     market_trend: str = "any"
     daily_trend: str = "any"
+    trend_exit: bool = False
     label: str = ""  # human-readable seed name; not part of the fingerprint
 
     def as_dict(self) -> dict[str, Any]:
@@ -132,6 +171,8 @@ class Rule:
             parts.append(f"market breadth {self.market_trend}")
         if self.daily_trend != "any":
             parts.append(f"daily trend {self.daily_trend} (vs {DAILY_TREND_DAYS}-day avg)")
+        if self.trend_exit:
+            parts.append(f"exit when close < {TREND_PERIOD}-bar avg")
         parts.append(f"stop {self.stop_pct:g}% target {self.target_pct:g}% hold {self.hold_bars} bars")
         return "; ".join(parts)
 
@@ -240,7 +281,7 @@ def compute_features(bars: list[Bar], *, universe: str = "crypto_1h") -> SymbolF
     closes = [bar.close for bar in bars]
     count = len(bars)
     returns: dict[int, list[float | None]] = {}
-    for lookback in LOOKBACKS:
+    for lookback in sorted(set(LOOKBACKS) | set(DAILY_LOOKBACKS)):
         series: list[float | None] = [None] * count
         for index in range(lookback, count):
             previous = closes[index - lookback]
@@ -302,6 +343,7 @@ def backtest(
     end_at: datetime,
     cost_pct: float,
     equity_session_rules: bool,
+    benchmark_hold: bool = False,
 ) -> list[Trade]:
     """Simulate `rule`; keep trades whose entry and exit both fall in [start_at, end_at)."""
 
@@ -361,7 +403,9 @@ def backtest(
             for k in range(index + 1, last + 1):
                 bar = bars[k]
                 exit_index = k
-                if k > index + 1 and bar.open <= stop:
+                if rule.trend_exit and k > index + 1 and feats.trend_up[k - 1] is False:
+                    exit_price, exit_reason = bar.open, "trend_exit"
+                elif k > index + 1 and bar.open <= stop:
                     exit_price, exit_reason = bar.open, "stop_gap"
                 elif bar.low <= stop:
                     exit_price, exit_reason = stop, "stop"
@@ -379,6 +423,11 @@ def backtest(
             if exit_bar.ts >= end_at:
                 break
             gross = (exit_price / entry - 1.0) * 100.0
+            net = gross - cost_pct
+            if benchmark_hold:
+                at_open = exit_reason in ("stop_gap", "trend_exit")
+                hold_price = exit_bar.open if at_open else exit_bar.close
+                net -= (hold_price / entry - 1.0) * 100.0
             trades.append(
                 Trade(
                     symbol=symbol,
@@ -387,7 +436,7 @@ def backtest(
                     exit_ts=exit_bar.ts,
                     exit_day=exit_bar.session_day,
                     gross_pct=gross,
-                    net_pct=gross - cost_pct,
+                    net_pct=net,
                     exit_reason=exit_reason,
                 )
             )
@@ -396,12 +445,12 @@ def backtest(
 
 
 def random_rule(universe: str, rng: random.Random) -> Rule:
-    move_min, move_max = rng.choice(MOVE_BANDS)
+    move_min, move_max = rng.choice(move_bands_for(universe))
     rsi_min, rsi_max = rng.choice(RSI_BANDS)
     grid = EXIT_GRID[universe]
     return Rule(
         universe=universe,
-        lookback=rng.choice(LOOKBACKS),
+        lookback=rng.choice(lookbacks_for(universe)),
         move_min=move_min,
         move_max=move_max,
         trend=rng.choice(TRENDS),
@@ -415,12 +464,15 @@ def random_rule(universe: str, rng: random.Random) -> Rule:
         session_slot=_maybe(rng, SESSION_SLOTS[universe]),
         weekday=_maybe(rng, WEEKDAYS[universe]),
         market_trend=_maybe(rng, MARKET_TRENDS),
-        daily_trend=_maybe(rng, DAILY_TRENDS),
+        daily_trend=_maybe(rng, DAILY_TRENDS) if not is_daily(universe) else "any",
+        trend_exit=is_daily(universe) and rng.random() < 0.4,
     )
 
 
 def _maybe(rng: random.Random, choices: tuple[str, ...]) -> str:
-    return "any" if rng.random() < 0.5 else rng.choice(choices[1:])
+    if len(choices) < 2 or rng.random() < 0.5:
+        return "any"
+    return rng.choice(choices[1:])
 
 
 def mutate_rule(rule: Rule, rng: random.Random) -> Rule:
@@ -429,8 +481,10 @@ def mutate_rule(rule: Rule, rng: random.Random) -> Rule:
     grid = EXIT_GRID[rule.universe]
     field = rng.choice((
         "lookback", "move", "trend", "volume", "rsi", "stop", "target", "hold",
-        "slot", "weekday", "market", "daily",
+        "slot", "weekday", "market", "daily", "trend_exit",
     ))
+    if field == "trend_exit":
+        return replace(rule, trend_exit=not rule.trend_exit, label="")
     if field == "slot":
         return replace(rule, session_slot=rng.choice(SESSION_SLOTS[rule.universe]), label="")
     if field == "weekday":
@@ -440,9 +494,9 @@ def mutate_rule(rule: Rule, rng: random.Random) -> Rule:
     if field == "daily":
         return replace(rule, daily_trend=rng.choice(DAILY_TRENDS), label="")
     if field == "lookback":
-        return replace(rule, lookback=rng.choice(LOOKBACKS), label="")
+        return replace(rule, lookback=rng.choice(lookbacks_for(rule.universe)), label="")
     if field == "move":
-        low, high = rng.choice(MOVE_BANDS)
+        low, high = rng.choice(move_bands_for(rule.universe))
         return replace(rule, move_min=low, move_max=high, label="")
     if field == "trend":
         return replace(rule, trend=rng.choice(TRENDS), label="")
@@ -474,4 +528,15 @@ def seed_rules() -> list[Rule]:
              hold_bars=4, label="seed: equity volatility breakout (momentum)"),
         Rule("equity_1h", 6, -5.0, -2.0, trend="up", rsi_max=30.0, stop_pct=2.0, target_pct=2.0,
              hold_bars=7, label="seed: equity oversold in uptrend"),
+        # Published slow ideas (daily bars; net is excess over holding the same symbol).
+        Rule("equity_1d", 250, 10.0, 300.0, trend="up", stop_pct=99.0, target_pct=900.0, hold_bars=20,
+             label="seed: 12-month momentum, monthly rebalance"),
+        Rule("equity_1d", 1, -60.0, 300.0, trend="up", stop_pct=99.0, target_pct=900.0, hold_bars=120,
+             trend_exit=True, label="seed: 200-day trend filter (hold while above)"),
+        Rule("equity_1d", 5, -30.0, -5.0, trend="up", stop_pct=99.0, target_pct=900.0, hold_bars=5,
+             label="seed: weekly dip in uptrend"),
+        Rule("crypto_1d", 1, -60.0, 300.0, trend="up", stop_pct=99.0, target_pct=900.0, hold_bars=120,
+             trend_exit=True, label="seed: crypto 200-day trend filter"),
+        Rule("crypto_1d", 20, 10.0, 300.0, trend="up", stop_pct=25.0, target_pct=900.0, hold_bars=20,
+             label="seed: crypto 1-month momentum"),
     ]

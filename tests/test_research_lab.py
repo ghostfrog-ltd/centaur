@@ -113,7 +113,7 @@ class ContextInputTests(unittest.TestCase):
         rule = Rule("equity_1h", 1, -3.0, -1.0, stop_pct=1.0, target_pct=1.0, hold_bars=4)
         import hashlib, json
         legacy = {k: v for k, v in rule.as_dict().items()
-                  if k not in ("label", "session_slot", "weekday", "market_trend", "daily_trend")}
+                  if k not in ("label", "session_slot", "weekday", "market_trend", "daily_trend", "trend_exit")}
         expected = hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest()[:16]
         self.assertEqual(rule.fingerprint, expected)
         self.assertNotEqual(Rule("equity_1h", 1, -3.0, -1.0, stop_pct=1.0, target_pct=1.0, hold_bars=4,
@@ -163,6 +163,38 @@ class ContextInputTests(unittest.TestCase):
         attach_market_breadth(feats)
         self.assertTrue(feats["C"].market_up[255])
         self.assertIsNone(feats["C"].market_up[10])  # trend not yet defined anywhere
+
+
+class DailyUniverseTests(unittest.TestCase):
+    def _bars(self, closes):
+        start = datetime(2020, 1, 1, tzinfo=UTC)
+        return [_bar(start + timedelta(days=i), c, c, c, c) for i, c in enumerate(closes)]
+
+    def test_daily_net_is_excess_over_holding_the_same_symbol(self):
+        closes = [100.0 + 0.1 * i for i in range(300)]  # steady riser: timing adds nothing
+        bars = self._bars(closes)
+        rule = Rule("equity_1d", 1, -5.0, 5.0, stop_pct=99.0, target_pct=900.0, hold_bars=10)
+        trades = backtest(rule, {"X": compute_features(bars)}, start_at=bars[0].ts, end_at=bars[-1].ts + timedelta(days=1),
+                          cost_pct=0.1, equity_session_rules=False, benchmark_hold=True)
+        self.assertTrue(trades)
+        for trade in trades:
+            self.assertGreater(trade.gross_pct, 0)
+            self.assertAlmostEqual(trade.net_pct, -0.1, places=6)
+
+    def test_trend_exit_leaves_at_next_open_after_close_below_average(self):
+        closes = [100.0] * 260 + [101.0] * 5 + [50.0] + [50.0] * 30
+        bars = self._bars(closes)
+        rule = Rule("equity_1d", 1, 0.5, 5.0, stop_pct=99.0, target_pct=900.0, hold_bars=60, trend_exit=True)
+        trades = backtest(rule, {"X": compute_features(bars)}, start_at=bars[0].ts, end_at=bars[-1].ts + timedelta(days=1),
+                          cost_pct=0.0, equity_session_rules=False)
+        self.assertEqual(trades[0].exit_reason, "trend_exit")
+        self.assertEqual(trades[0].exit_ts, bars[266].ts)  # close below avg on bar 265 -> exit at the open of 266
+
+    def test_daily_crypto_uses_crypto_costs(self):
+        config = SimpleNamespace(simulated_crypto_spread_bps=12.0, simulated_crypto_slippage_bps=4.0,
+                                 shadow_execution_spread_bps=4.0, shadow_entry_slippage_bps=2.0, shadow_exit_slippage_bps=2.0)
+        self.assertEqual(universe_cost_pct(config, "crypto_1d"), universe_cost_pct(config, "crypto_1h"))
+        self.assertEqual(universe_cost_pct(config, "equity_1d"), universe_cost_pct(config, "equity_1h"))
 
 
 class JudgeTests(unittest.TestCase):

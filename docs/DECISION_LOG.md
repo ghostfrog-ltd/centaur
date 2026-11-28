@@ -6,6 +6,21 @@ Last updated: 2026-11-28
 
 ## 2026-11-28
 
+### Research Lab Adds Slow Daily Strategies Judged Against Buy-and-Hold
+Decision:
+- add lab universes `equity_1d` (stored Alpaca 1Day bars, backfilled to 2018 for the 101 equity symbols; upsert only) and `crypto_1d` (UTC days built from merged 1Hour bars, because the crypto backfill has no 1Day timeframe)
+- daily rules use slower lookbacks (1-250 days), wider stops/targets, holds of 5-120 days and an optional `trend_exit` (leave at the next open after a close below the 200-day average); seeds cover 12-month momentum, the 200-day trend filter, weekly dips in uptrends and crypto trend/momentum
+- a daily trade's net is its excess over buying and holding the same symbol over the same window, after costs, so a rule only scores if its timing beats simply being long
+- `--research-lab-universes` selects universes for a run; the nightly script also tops up equity 1Day bars
+
+Why:
+- about 150,000 hourly rules produced no survivor; decades of published evidence favour slow trend/momentum rules over intraday ones, and fewer trades mean costs matter less
+- judging against buy-and-hold answers the real question (does the system beat doing nothing clever?)
+
+Constraint note:
+- daily equity holds are overnight holds, which `CONSTRAINTS.md` forbids for equity execution; `equity_1d` is research-only, and any result would need an explicit human change to the no-overnight-carry rule before paper use. Daily crypto has no such conflict (hard max-hold backstop only), though a hold longer than the configured crypto max hold would also need a reviewed contract
+- the 101 equity symbols are today's list, so the history has survivorship bias; buy-and-hold of the same symbols shares that bias, which is another reason to judge excess rather than raw return
+
 ### Research Lab Adds Context Inputs
 Decision:
 - lab rules can also filter on `session_slot` (equity open/mid/late NY session hours; crypto asia/europe/us UTC blocks), `weekday` (mon/midweek/fri; crypto also weekday/weekend), `market_trend` (universe breadth: more than half of symbols above their 200-bar average at the signal timestamp) and `daily_trend` (close vs the previous 20 completed session closes)

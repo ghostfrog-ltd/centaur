@@ -46,7 +46,7 @@ EQUITY_REGULATORY_FEE_BPS = 2.0
 def universe_cost_pct(config: RuntimeConfig, universe: str) -> float:
     """Round-trip cost in percent for the lab (see the cost model note above)."""
 
-    if universe == "crypto_1h":
+    if universe.startswith("crypto"):
         bps = 2 * CRYPTO_TAKER_FEE_BPS + config.simulated_crypto_spread_bps + 2 * config.simulated_crypto_slippage_bps
     else:
         bps = (
@@ -125,7 +125,10 @@ class ResearchLabRunner:
         lockbox_start = data_end - timedelta(days=LOCKBOX_DAYS)
         lockbox_end = data_end + timedelta(hours=1)
         cost = universe_cost_pct(self.config, universe)
-        equity_rules = universe.startswith("equity")
+        daily = universe.endswith("_1d")
+        # Hourly equity flattens at the session close; daily equity is research-only
+        # (overnight holds conflict with CONSTRAINTS.md) and is judged vs buy-and-hold.
+        equity_rules = universe.startswith("equity") and not daily
         gaps = self._coverage_gaps(series, lockbox_start)
         self.log(
             f"[research_lab] {universe}: {len(features)} symbols, data {data_start:%Y-%m-%d}..{data_end:%Y-%m-%d}, "
@@ -134,7 +137,8 @@ class ResearchLabRunner:
         )
 
         def evaluate(rule: Rule, start: datetime, end: datetime, folds: bool = True) -> dict[str, Any]:
-            trades = backtest(rule, features, start_at=start, end_at=end, cost_pct=cost, equity_session_rules=equity_rules)
+            trades = backtest(rule, features, start_at=start, end_at=end, cost_pct=cost,
+                              equity_session_rules=equity_rules, benchmark_hold=daily)
             return judge.metrics(trades, start_at=start if folds else None, end_at=end if folds else None)
 
         tested: dict[str, tuple[Rule, dict[str, Any]]] = {}

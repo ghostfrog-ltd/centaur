@@ -412,6 +412,12 @@ def parse_args() -> argparse.Namespace:
         help="Show the read-only Research Lab report (latest run, shadow candidates, rules ready for review).",
     )
     parser.add_argument(
+        "--research-lab-universes",
+        default="",
+        help="Comma-separated Research Lab universes for --research-lab-run (default: all; "
+        "crypto_1h,equity_1h,equity_1d,crypto_1d).",
+    )
+    parser.add_argument(
         "--strategy-variant-forward-validation-watch",
         action="store_true",
         help="Show a read-only forward shadow validation watch for frozen strategy variant filters.",
@@ -2506,7 +2512,11 @@ def main() -> None:
 
         lab = ResearchLabRunner()
         if args.research_lab_run:
-            lab.run(max_runtime_minutes=float(args.max_runtime_minutes or 30))
+            universes = tuple(_parse_csv_argument(args.research_lab_universes) or ())
+            if universes:
+                lab.run(max_runtime_minutes=float(args.max_runtime_minutes or 30), universes=universes)
+            else:
+                lab.run(max_runtime_minutes=float(args.max_runtime_minutes or 30))
         lab_report = build_lab_report(lab.store)
         if args.json:
             print(json.dumps(lab_report, default=str, indent=2), flush=True)

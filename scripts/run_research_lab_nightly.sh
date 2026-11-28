@@ -31,7 +31,7 @@ quiet() { grep -v -E "_db_diagnostic" | tail -5; }
 echo "[$(date)] research_lab: topping up crypto 1Hour bars"
 "$PY" main.py --backfill-crypto-historical-bars --timeframes 1Hour --years 3 2>&1 | quiet
 echo "[$(date)] research_lab: topping up equity 15Min bars"
-"$PY" main.py --backfill-alpaca-equity-bars --timeframes 15Min --years 1 2>&1 | quiet
+"$PY" main.py --backfill-alpaca-equity-bars --timeframes 15Min,1Day --years 1 2>&1 | quiet
 echo "[$(date)] research_lab: running lab for up to ${RUNTIME_MINUTES} minutes"
 "$PY" main.py --research-lab-run --max-runtime-minutes "$RUNTIME_MINUTES" 2>&1 | grep -v -E "_db_diagnostic"
 echo "[$(date)] research_lab: done"
