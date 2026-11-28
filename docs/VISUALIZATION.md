@@ -26,9 +26,6 @@ node ownership surface.
     fitness allocation, paper execution, and the independent live lane. Paper
     obeys `PAPER_*`; live obeys `LIVE_*`.
 
-- `TICK_DECISION_FLOW.md`
-  - Plain-English guide with inline Mermaid diagrams and code references.
-
 ## Update Mermaid Visuals
 
 Run:

@@ -12,11 +12,9 @@ from .status import StatusReporter
 APP_BUILD = "2026-04-22-live-readiness"
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 RELIABILITY_STACK_FILES = [
-    ("AGENTS", REPO_ROOT / "AGENTS.md"),
+    ("CLAUDE", REPO_ROOT / "CLAUDE.md"),
     ("CONSTRAINTS", REPO_ROOT / "CONSTRAINTS.md"),
-    ("DECISION_LOG", REPO_ROOT / "DECISION_LOG.md"),
-    ("SKILL", REPO_ROOT / "SKILL.md"),
-    ("PROGRESS", REPO_ROOT / "PROGRESS.txt"),
+    ("DECISION_LOG", REPO_ROOT / "docs" / "DECISION_LOG.md"),
 ]
 CHECKLIST_FILES = [
     ("STRATEGY_CHECK", REPO_ROOT / "docs" / "STRATEGY_SELECTION_CHECKLIST.md"),

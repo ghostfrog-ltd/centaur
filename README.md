@@ -123,11 +123,9 @@ API keys alone must not activate live trading.
 
 Read these before changing behavior:
 
-- [AGENTS.md](AGENTS.md)
+- [CLAUDE.md](CLAUDE.md)
 - [CONSTRAINTS.md](CONSTRAINTS.md)
-- [DECISION_LOG.md](DECISION_LOG.md)
-- [SKILL.md](SKILL.md)
-- [PROGRESS.txt](PROGRESS.txt)
+- [docs/DECISION_LOG.md](docs/DECISION_LOG.md)
 
 Important current constraints:
 
@@ -884,7 +882,7 @@ To run the host dashboard API directly:
 
 Long-lived project history lives in:
 
-- [docs/PROJECT_RECORD.md](docs/PROJECT_RECORD.md)
+- [docs/RESEARCH_TOOLING.md](docs/RESEARCH_TOOLING.md)
 - [docs/DECISION_LOG.md](docs/DECISION_LOG.md)
 - [docs/GO_LIVE_CHECKLIST.md](docs/GO_LIVE_CHECKLIST.md)
 - [docs/STRATEGY_SELECTION_CHECKLIST.md](docs/STRATEGY_SELECTION_CHECKLIST.md)

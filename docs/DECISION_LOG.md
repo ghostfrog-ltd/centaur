@@ -2,7 +2,17 @@
 
 This file records important decisions so the project does not depend on chat memory alone.
 
-Last updated: 2026-06-05
+Last updated: 2026-11-28
+
+## 2026-11-28
+
+### Replace Codex Instruction Files With CLAUDE.md
+Decision:
+- `CLAUDE.md` is the single read-first project instruction and current-truth file, replacing `AGENTS.md`, `CODEX_CONTEXT.md`, and `SKILL.md`
+- detailed research/replay/God Cycle report behaviour moved verbatim to `docs/RESEARCH_TOOLING.md`
+- deleted stale or duplicate docs: `CURRENT_STATE.md`, `project.md`, `PROGRESS.txt`, root `DECISION_LOG.md`, `TICK_DECISION_FLOW.md`, `docs/PROJECT_RECORD.md`, `docs/FIFTY_DOLLAR_DAY_PLAN.md`, heartbeat step READMEs, and `app/framework/strategies/review/*.txt`; all remain in git history
+- this file (`docs/DECISION_LOG.md`) is the only decision log
+- no runtime, risk, broker, or execution behaviour changed
 
 ## 2026-06-05
 

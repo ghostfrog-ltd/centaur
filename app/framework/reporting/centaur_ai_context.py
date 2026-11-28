@@ -569,7 +569,7 @@ class CentaurAIContextReport:
             ),
             "capital_preservation": "Preserve capital first; optimise risk-adjusted, measurable growth.",
             "sources": [
-                "CODEX_CONTEXT.md: Identity / Prime Rules",
+                "CLAUDE.md: Identity / Prime Rules",
                 "CONSTRAINTS.md: Hard Nos",
             ],
         }
@@ -592,7 +592,7 @@ class CentaurAIContextReport:
                 "Research and replay evidence can recommend, but broker paper/live execution requires runtime gates and manual approval records.",
             ],
             "sources": [
-                "CODEX_CONTEXT.md: Current Truth / Strategy / Fitness",
+                "CLAUDE.md: Current Truth / Strategy / Fitness",
                 "CONSTRAINTS.md: Architecture Contracts / Evidence / Storage",
                 "app/framework/engine/research_cycle.py",
                 "app/framework/reporting/strategy_variant_research.py: StrategyVariantResearchService",
@@ -605,7 +605,7 @@ class CentaurAIContextReport:
             "terms": [
                 self._term("Strategy", "A rule-based trading logic family/profile that emits auditable long-only StrategySignal objects.", "app/framework/strategies/base.py: StrategyDefinition/StrategySignal"),
                 self._term("Template", "A reusable strategy family or generated research idea shape used to produce variants for replay.", "app/framework/reporting/research_expansion_planner.py / strategy registry"),
-                self._term("Variant", "A specific strategy/profile/timeframe parameter row in strategy_variant_definitions; enabled=1 is the exact paper runtime authority.", "app/framework/storage/usage.py: list_strategy_variant_definitions; CODEX_CONTEXT.md"),
+                self._term("Variant", "A specific strategy/profile/timeframe parameter row in strategy_variant_definitions; enabled=1 is the exact paper runtime authority.", "app/framework/storage/usage.py: list_strategy_variant_definitions; CLAUDE.md"),
                 self._term("Candidate", "A strategy/profile/timeframe/variant under research review or promotion consideration.", "app/framework/reporting/strategy_portfolio_research_planner.py"),
                 self._term("Profile", "A StrategyProfile with strategy_id, profile_id, asset classes, holding window, stop, target, score floor, and params.", "app/framework/strategies/base.py: StrategyProfile"),
                 self._term("Proposal", "A shadow/replay/paper trade intent derived from a strategy signal and later filtered by gates.", "app/framework/engine/shadow.py; app/framework/engine/execution_planner.py"),
@@ -617,7 +617,7 @@ class CentaurAIContextReport:
                 self._term("Live approved", "A persisted live_approved state plus independent live lane gates; live does not inherit paper dials.", "CONSTRAINTS.md: Live Lane; app/heartbeat/steps/32_execution_live/implementation/main.py"),
                 self._term("God Cycle", "Top-level safe research loop that runs bounded replay-only/autopilot research and writes operator reports without approving paper/live.", "app/framework/reporting/research_god_cycle.py: ResearchGodCycleRunner"),
                 self._term("Autopilot", "Bounded research-only executor for allowlisted next research commands; it parks/replans rather than changing paper/live approval.", "app/framework/reporting/research_autopilot.py: ResearchAutopilotRunner"),
-                self._term("Canary", "Obsolete on the active runtime path; exact enabled variant plus manual promotion replaced any canary/middle stage.", "CODEX_CONTEXT.md: 'No canary or middle stage remains on the active runtime path.'"),
+                self._term("Canary", "Obsolete on the active runtime path; exact enabled variant plus manual promotion replaced any canary/middle stage.", "CLAUDE.md: 'No canary or middle stage remains on the active runtime path.'"),
             ]
         }
 
@@ -722,7 +722,7 @@ class CentaurAIContextReport:
                 "recent_paper_exits": trade_diagnostics.get("recent_paper_exits", UNKNOWN),
                 "recent_live_exits": trade_diagnostics.get("recent_live_exits", UNKNOWN),
             },
-            "source": "CODEX_CONTEXT.md; CONSTRAINTS.md; main.py; app/framework/runtime/control.py; app/heartbeat/pipeline.py",
+            "source": "CLAUDE.md; CONSTRAINTS.md; main.py; app/framework/runtime/control.py; app/heartbeat/pipeline.py",
             "database_evidence": [
                 "UsageLedger.list_recent_tick_runs(limit=200)",
                 "UsageLedger.list_strategy_variant_definitions()",
@@ -876,7 +876,7 @@ class CentaurAIContextReport:
                     name="research_only_guardrail",
                     what_happens="Research flows may recommend paper candidates but must not approve paper, enable exact variants, change live config, or submit broker orders.",
                     when_it_happens="All research-only commands and heartbeat autonomous research handoff.",
-                    source="CODEX_CONTEXT.md: Strategy / Fitness; CONSTRAINTS.md: Active Paper Envelope; app/framework/reporting/research_god_cycle.py",
+                    source="CLAUDE.md: Strategy / Fitness; CONSTRAINTS.md: Active Paper Envelope; app/framework/reporting/research_god_cycle.py",
                     input_state=["research evidence"],
                     output_state=["reports and evidence only"],
                     blocker_reason_codes=["manual_paper_approval_missing", "enabled_exact_variant_missing"],
@@ -3564,7 +3564,7 @@ class CentaurAIContextReport:
             },
             "sources": [
                 "CONSTRAINTS.md: Hard Nos / Active Paper Envelope / Live Lane",
-                "CODEX_CONTEXT.md: Execution Envelope",
+                "CLAUDE.md: Execution Envelope",
                 "app/framework/storage/usage.py: list_recent_execution_lane_trade_orders",
             ],
         }

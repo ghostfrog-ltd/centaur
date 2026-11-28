@@ -174,7 +174,7 @@ Rollback action:
 - if needed, set `LIVE_EXECUTION_ENABLED=false`
 - do not submit new live entries
 - inspect and manage any live positions deliberately; after activation, guarded sell exits may still be used for protection
-- record the rollback reason in this checklist, `CONSTRAINTS.md`, `DECISION_LOG.md`, `docs/DECISION_LOG.md`, `docs/PROJECT_RECORD.md`, and `PROGRESS.txt`
+- record the rollback reason in this checklist, `CONSTRAINTS.md`, `docs/DECISION_LOG.md`, and `CLAUDE.md`
 
 ## Next Steps Before Activation
 Before activating live entries, do this in order:
@@ -184,7 +184,7 @@ Before activating live entries, do this in order:
 3. Confirm the live readiness envelope still matches the intended first phase: `$10` notional, one order per tick, `10` base slots, `$2.00` daily protector, same paper strategy allowlist, equities plus crypto, and the same projected-gain/limit-buffer settings. The `$132.05` balance does not widen the `$10 x 10` envelope.
 4. Confirm the active independent live lane still obeys `LIVE_*` `.env` dials exactly and that status/reporting labels live decisions, skips, and final guard outcomes without blurring them with paper.
 5. Run one final paper tick/status check and confirm paper execution is not showing unresolved broker, order, stale-exit, or accounting alerts.
-6. Update this checklist, `CONSTRAINTS.md`, `DECISION_LOG.md`, `docs/DECISION_LOG.md`, `docs/PROJECT_RECORD.md`, and `PROGRESS.txt` with the explicit go-live override.
+6. Update this checklist, `CONSTRAINTS.md`, `docs/DECISION_LOG.md`, and `CLAUDE.md` with the explicit go-live override.
 7. Only after that documentation exists, set `LIVE_EXECUTION_ENABLED=true`, set `LIVE_EXECUTION_ACTIVATION_ACK=LIVE_TRADING_APPROVED`, and clear `LIVE_EXECUTION_KILL_SWITCH=false`.
 8. Watch the first live tick manually. If anything is surprising, turn the live kill switch back on and record the rollback.
 
