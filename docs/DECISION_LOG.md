@@ -6,6 +6,26 @@ Last updated: 2026-11-28
 
 ## 2026-11-28
 
+### Research Lab Replaces the God Cycle as the Self-Running Research Loop
+Decision:
+- add `app/research_lab/` (`--research-lab-run`, `--research-lab-report`, `scripts/run_research_lab_nightly.sh`): a self-running search over simple long-only bar rules (move over 1/3/6/24 bars, trend vs 200-bar average, volume ratio, RSI band, stop/target/hold) for `crypto_1h` and `equity_1h`
+- judge every rule strictly on the search window: >=150 trades, average net >= 0.05%, walk-forward 3 of 4 folds positive including the latest, >=55% of months and symbols positive, and a daily-P&L t-statistic above a Bonferroni bar that rises with the rules tried in the trailing 90 days
+- hold back the latest 182 days as a lockbox the search never sees; a survivor is tested on it once (never again), at most 3 per run and 10 per universe per 30 days, and lockbox tests pause when the lockbox window has data gaps
+- lockbox passes become `shadow_candidate` and are tracked on data that arrives after the lockbox test; `ready_for_review` only means the evidence warrants a human look
+- the God Cycle stays paused (`RESEARCH_CYCLE_ENABLED=false`); its code is untouched
+
+Why:
+- the old loop optimised against a replay with entry-bar lookahead (fixed today in `6cee1ef`), then picked the best of many variants on the same data with no held-out test, so it repeatedly surfaced noise; the corrected replay shows the flagged candidates (snapback `7bb2d5e1c655`, crypto_pullback `14996a7d95f1`) lose money
+- 1Hour crypto history was split across `BTC/USD` (one year) and `BTCUSD` (2023+); the lab merges both spellings, so it sees the full series
+
+Safety and evidence:
+- research-only: never enables `strategy_variant_definitions`, never writes `strategy_promotions`, creates no proposals or orders, and is not called from the heartbeat; paper still needs an exact enabled variant plus manual approval
+- fills are conservative: entry at the next bar's open, the stop wins when a bar touches both stop and target, gaps through the stop exit at the open, equities flatten at the session close and never carry a signal overnight
+- costs come from existing config knobs: equity 0.38% round trip (shadow spread/slippage + `$0.03` fixed on `$10`), crypto 0.78% (simulated crypto fee x2 + spread + slippage x2, plus the fixed cost)
+- the engine agrees with the corrected replay on crypto_pullback `14996a7d95f1` (-0.40% vs -0.39% per trade in the year before freeze)
+- evidence is stored in the bounded `research_lab` schema (runs, kept candidates, trial counts; near-misses capped at 20 per universe); the lab creates its own schema, never via the heartbeat bootstrap
+- equity 15Min bars had no data for Aug-Oct 2026; refilled with `--backfill-alpaca-equity-bars --timeframes 15Min --years 1 --backfill-from-start` (upsert only)
+
 ### Revoke Paper Approval for Snapback Variant 7bb2d5e1c655
 Decision:
 - operator revoked paper approval via `main.py --promotion-reject` for `mean_reversion.snapback/snapback_generated_equity_6ac8a2d355`; `strategy_promotions` now shows `stage=rejected`, `paper_approved=0`, and no strategy is paper- or live-approved

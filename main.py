@@ -401,6 +401,17 @@ def parse_args() -> argparse.Namespace:
         help="Show a read-only robustness validation report for loss-informed strategy variant filters.",
     )
     parser.add_argument(
+        "--research-lab-run",
+        action="store_true",
+        help="Research-only: run the Research Lab search -> strict judge -> one-shot lockbox -> forward watch "
+        "(no orders, no approvals). Uses --max-runtime-minutes (default 30).",
+    )
+    parser.add_argument(
+        "--research-lab-report",
+        action="store_true",
+        help="Show the read-only Research Lab report (latest run, shadow candidates, rules ready for review).",
+    )
+    parser.add_argument(
         "--strategy-variant-forward-validation-watch",
         action="store_true",
         help="Show a read-only forward shadow validation watch for frozen strategy variant filters.",
@@ -2486,6 +2497,21 @@ def main() -> None:
             ),
             flush=True,
         )
+        return
+
+    if args.research_lab_run or args.research_lab_report:
+        # Research-only; see app/research_lab/__init__.py for the safety boundary.
+        from app.research_lab.report import build_report as build_lab_report, render as render_lab_report
+        from app.research_lab.runner import ResearchLabRunner
+
+        lab = ResearchLabRunner()
+        if args.research_lab_run:
+            lab.run(max_runtime_minutes=float(args.max_runtime_minutes or 30))
+        lab_report = build_lab_report(lab.store)
+        if args.json:
+            print(json.dumps(lab_report, default=str, indent=2), flush=True)
+        else:
+            print(render_lab_report(lab_report), flush=True)
         return
 
     if args.historical_bars_status:

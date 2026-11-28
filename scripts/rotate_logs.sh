@@ -21,6 +21,7 @@ LOGS=(
   "$HOME/.centaur/runtime/control_tick.log"
   "$HOME/.centaur/runtime/dashboard_api.log"
   "$PROJECT_ROOT/logs/test_monitor.log"
+  "$PROJECT_ROOT/logs/research_lab.log"
   "$PROJECT_ROOT/.runtime/autonomous_learning_worker/worker.log"
   "$PROJECT_ROOT/.runtime/threshold_advisor_worker/worker.log"
   "$PROJECT_ROOT/.runtime/slow_enrichment_queue/worker.log"
